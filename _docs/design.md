@@ -14,6 +14,8 @@ A scenario has 3 limits: `allowed_builtin_tools`, `max_turns`, and `effort`. The
 | `max_turns` | Applied: SDK `max_turns` (`claude.py:292`). | Not applied: Codex has no turn cap. The value only shows as `max_iterations` in the agent manifest (`base.py:469`). | Applied: the runner stops pi above the cap (`pi.py:98-100`). |
 | `effort` | Applied: `low`, `medium`, `high`, `xhigh`, `max`; another value makes the run fail (`claude.py:1048-1053`). | Not applied: `codex.py:159-183` sends no effort. | Applied as `--thinking`: `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`; another value logs a warning (`pi.py:199`, `:836-841`). |
 
+The Codex `effort` gap is an omission in the runner code, not a limit of the SDK: in `openai-codex` 0.171.0, `AsyncThread.run()` accepts `effort: ReasoningEffort` (`openai_codex/api.py:687-712`). The SDK has no turn cap parameter on `run()`; a cap needs `thread.turn()` and an interrupt.
+
 The README lists only `low` / `medium` / `high` for `effort` (`README.md:257`) and has no Codex caveat. `AGENTS.md:142` says that effort is "passed to the SDKs".
 
 **Why it matters.** The main use of Airedale is to compare providers. When an `openai/` cell and an `anthropic/` cell of the same scenario run with different limits, the score difference can come from the limits and not from the model. Users cannot see this from the docs.
@@ -25,9 +27,10 @@ A CI job needs an exit code that fails when quality drops. Today:
 1. **The exit code ignores the scores.** After `run_experiments` returns, `src/airedale/cli.py:163` always returns `0`. Without `--fail-fast`, a run where tasks fail also exits `0` (`src/airedale/experiment.py:295`).
 2. **The easy data source is wrong for repeated runs.** `ExperimentRunSummary.rows` comes from `result["rows"]` (`experiment.py:305`). This holds only the first repetition (ddtrace `_build_result`). `result["runs"]` holds all repetitions. A gate on `rows` can pass when later repetitions fail.
 3. **A Ctrl+C can exit `0`.** A first Ctrl+C during the matrix discards the results and returns normally, so the CLI exits `0` (`experiment.py:184-186`). A Ctrl+C during startup (workspaces and managed MCP servers) is lost: the handler only cancels `matrix_task`, which does not exist yet (`experiment.py:130-142`, `:173`). The matrix then runs, and the CLI exits `0`.
-4. **There is no CI recipe.** The README does not explain the runner network, the secrets, the credential cache times, or the exit codes (`README.md:560` lists only `0`, `1`, `2`).
+4. **A failed startup leaves a server process alive.** When a managed MCP server does not become healthy in time, `ManagedMcpServer.__aenter__` raises (`src/airedale/mcp.py:983-985`) but does not stop the process that it started (`mcp.py:951`). `managed_servers` registers the teardown only after `__aenter__` returns (`mcp.py:1068-1070`), so `__aexit__` does not run. The same is true when `__aenter__` is cancelled. This happens with or without a Ctrl+C.
+5. **There is no CI recipe.** The README does not explain the runner network, the secrets, the credential cache times, or the exit codes (`README.md:560` lists only `0`, `1`, `2`).
 
-**Why it matters.** Without a score-based exit code, a CI job cannot block a regression. A gate that reads only the first repetition, or that exits `0` after a cancelled job, gives a false pass. A false pass is worse than no gate, because users then trust a broken result.
+**Why it matters.** Without a score-based exit code, a CI job cannot block a regression. A gate that reads only the first repetition, or that exits `0` after a cancelled job, gives a false pass. A false pass is worse than no gate, because users then trust a broken result. A server process that stays alive after a failed or cancelled run can keep its port, so the next run on the same CI runner can fail or connect to the old server.
 
 ### 1.3 Scope
 
@@ -35,6 +38,7 @@ In scope:
 - Docs for the 3 limits on each engine, in `README.md` and `AGENTS.md`.
 - A CI recipe in `README.md`.
 - An opt-in `--min-score` flag that uses the scores of all repetitions, and an interrupt exit code that is always `130`.
+- A managed MCP server that fails or is cancelled during startup stops its own process, so the cleanup after an interrupt is complete.
 
 Not in scope:
 - Changes to the Codex engine (`src/airedale/harness/codex.py`). [DataDog/airedale#31](https://github.com/DataDog/airedale/issues/31) owns them (see section 3.1).
@@ -46,14 +50,14 @@ Not in scope:
 
 ### 2.1 Overview
 
-The CLI gets 1 new flag, `--min-score X`. When it is set, the CLI compares the mean score of each cell, over all repetitions, with `X`. The SIGINT handling changes, so that any first Ctrl+C before the matrix finishes gives exit `130`. The docs get 1 table for the engine limits and 1 CI section.
+The CLI gets 1 new flag, `--min-score X`. When it is set, the CLI compares the mean score of each cell, over all repetitions, with `X`. The SIGINT handling changes, so that any first Ctrl+C while the run is in progress gives exit `130`, and a managed MCP server that fails to start stops its own process. The docs get 1 table for the engine limits and 1 CI section.
 
 ```mermaid
 flowchart TD
     start([airedale CONFIG ...]) --> load{Config and flags valid?}
     load -- no --> exit2[exit 2]
     load -- yes --> run[run_experiments]
-    run -- "Ctrl+C before the matrix finished" --> exit130[exit 130]
+    run -- "Ctrl+C during the run" --> exit130[exit 130]
     run -- "runtime error, or the first error with --fail-fast" --> exit1[exit 1]
     run -- summaries --> gate{"--min-score set, and not --dry-run?"}
     gate -- no --> exit0[exit 0]
@@ -70,7 +74,7 @@ Exit codes after this change:
 | `1` | Runtime error (also the first error with `--fail-fast`). |
 | `2` | Configuration error or a bad flag value. |
 | `3` | The `--min-score` gate failed: a cell mean is below `X`, a score is missing, or no cell ran. |
-| `130` | Interrupted (Ctrl+C) before the matrix finished. |
+| `130` | Interrupted: a first Ctrl+C while the run was in progress, also during cleanup. |
 
 ### 2.2 Score gate
 
@@ -162,7 +166,11 @@ def main(argv: list[str] | None = None) -> int:
 
 ### 2.3 Interrupt handling
 
-**Goal.** A first Ctrl+C at any time before the matrix finishes gives exit `130`, no cell starts after it, and the cleanup of workspaces and managed MCP servers still runs. A second Ctrl+C still force-quits.
+**Goal.** A first Ctrl+C at any time while `run_experiments` runs gives exit `130`. No cell starts after it, and the cleanup of workspaces and managed MCP servers runs completely. A second Ctrl+C still force-quits.
+
+**Rule.** A request counts as soon as the handler records it. The exit code does not depend on whether a cancel succeeded, or on how far the run got: when `shutdown_requested` is true at the end of `run_experiments`, the run is interrupted, and the results are discarded. This rule also covers these 2 cases:
+- A Ctrl+C during the last cell, when the cell returns before the cancel runs. Then `matrix_task.cancel()` returns `False`, and the matrix completes normally, but the run is still interrupted.
+- A Ctrl+C during cleanup, after the matrix finished.
 
 **Mechanism.** `run_experiments` replaces `loop.add_signal_handler` with a Python-level SIGINT handler (`signal.signal`). This is the same pattern that `asyncio.Runner` uses for its own SIGINT handler. CPython runs a Python-level handler in the main thread, between 2 bytecode instructions, soon after the signal. So the handler sets its flag before the next check in the code runs. With `loop.add_signal_handler`, the callback is only queued, so a check can run before it.
 
@@ -171,22 +179,22 @@ The handler does only 3 things, all safe in a signal handler:
 2. It restores `signal.default_int_handler`, so a second Ctrl+C raises `KeyboardInterrupt` (force-quit, exit `130`).
 3. It calls `loop.call_soon_threadsafe(_stop_matrix)`. `_stop_matrix` runs in the event loop: it writes the existing message ("Interrupt received - cancelling in-flight runs ..."), and cancels `matrix_task` when it exists and is not done.
 
-`run_experiments` checks `shutdown_requested` at 2 points:
-1. **After startup, before the matrix.** Inside the `async with` block, before `matrix_task` is created. When the flag is set, no matrix is created, and `interrupted` is set.
+**No new work after a request.** `run_experiments` checks `shutdown_requested` at 2 points. These checks stop new work; they do not decide the exit code (the rule above does).
+1. **After startup, before the matrix.** Inside the `async with` block, before `matrix_task` is created. When the flag is set, no matrix is created.
 2. **At the start of each cell.** In `_bounded`, after the semaphore is acquired and before `_run_cell`. When the flag is set, the cell raises `asyncio.CancelledError`, so it does not start.
 
 The second check closes the gap where a signal comes just after the first check: `_bounded` runs only after a new function entry, and the handler runs at the latest there.
 
-**Errors after a request.** After a recorded request, an `Exception` can leave the `async with` block, for example when a managed MCP server stops or times out during startup (`src/airedale/mcp.py:965-985`). Then the run counts as interrupted, not as a runtime error. After cleanup, `run_experiments` writes 1 line, `Error after the interrupt: <summary>`, where `<summary>` is `exception_summary(error)` (type and place only, never the raw text, `src/airedale/safe_log.py:33`). Without a recorded request, errors propagate as today (exit `1`).
+**Errors after a request.** After a recorded request, an `Exception` can leave the `async with` block, for example when a managed MCP server times out during startup (`src/airedale/mcp.py:964-985`). Then the run counts as interrupted, not as a runtime error. After cleanup, `run_experiments` writes 1 line, `Error after the interrupt: <summary>`, where `<summary>` is `exception_summary(error)` (type and place only, never the raw text, `src/airedale/safe_log.py:33`). Without a recorded request, errors propagate as today (exit `1`).
 
-**End of the run.** When `interrupted` is set, `run_experiments` writes "Evaluation interrupted; partial results discarded." as today, then raises `EvaluationInterrupted` instead of `return summaries` (`experiment.py:184-186`). The `finally` block restores the SIGINT handler that was there before.
+**End of the run.** When `shutdown_requested` is true, or when the matrix was cancelled without a recorded request (for example by the handler of `asyncio.run` on Windows), `run_experiments` writes "Evaluation interrupted; partial results discarded." as today, then raises `EvaluationInterrupted` instead of `return summaries` (`experiment.py:184-186`). The `finally` block restores the SIGINT handler that was there before.
 
 ```python
 async def run_experiments(config: ExperimentConfig) -> list[ExperimentRunSummary]:
     # Only the interrupt parts are shown. The other parts do not change.
     loop = asyncio.get_running_loop()
     shutdown_requested = False
-    interrupted = False
+    matrix_cancelled = False
     matrix_task: asyncio.Future[list[ExperimentRunSummary]] | None = None
 
     def _stop_matrix() -> None:
@@ -216,27 +224,40 @@ async def run_experiments(config: ExperimentConfig) -> list[ExperimentRunSummary
     try:
         try:
             async with WorkspaceManager(config_dir=config.config_dir), managed_servers(managed_specs):
-                if shutdown_requested:
-                    interrupted = True  # The request came during startup: the matrix does not start.
-                else:
+                if not shutdown_requested:  # A request during startup: the matrix does not start.
                     matrix_task = asyncio.ensure_future(asyncio.gather(*(_bounded(cell) for cell in matrix)))
                     try:
                         summaries = list(await matrix_task)
                     except asyncio.CancelledError:
-                        interrupted = True
+                        matrix_cancelled = True
         except Exception as error:
             if not shutdown_requested:
                 raise
-            interrupted = True
             print(f"Error after the interrupt: {exception_summary(error)}", file=sys.stderr, flush=True)
     finally:
         if handler_installed:
             signal.signal(signal.SIGINT, previous_handler)
         progress.stop()
-    if interrupted:
+    if shutdown_requested or matrix_cancelled:  # Not "was the cancel successful?": see the rule above.
         print("Evaluation interrupted; partial results discarded.", file=sys.stderr, flush=True)
         raise EvaluationInterrupted
     return summaries
+```
+
+**Cleanup of a managed server that fails to start.** `ManagedMcpServer.__aenter__` puts the part after the process start in a `try` block: the start of the pipe readers and the health wait (`mcp.py:962-985`). On `Exception` or `asyncio.CancelledError`, it runs `await asyncio.shield(self._terminate())`, then raises the same error again. `_terminate` already stops the process group (SIGTERM, then SIGKILL), reaps the process, and stops the pipe readers (`mcp.py:1023-1042`). For a process that already exited, it only reaps it and stops the readers. `KeyboardInterrupt` (force-quit) is not caught, so a force-quit stays fast, as today. This fixes the leak in section 1.2 with or without a Ctrl+C.
+
+```python
+class ManagedMcpServer:
+    async def __aenter__(self) -> ManagedMcpServer:
+        # The checks and the process start do not change (`mcp.py:933-959`).
+        try:
+            self._start_draining()
+            await self._wait_until_healthy()  # The health loop of `mcp.py:964-985`, moved without change.
+        except (Exception, asyncio.CancelledError):
+            # `__aexit__` does not run when `__aenter__` raises, so stop the owned process here.
+            await asyncio.shield(self._terminate())
+            raise
+        return self
 ```
 
 **Behavior at each time of the first Ctrl+C:**
@@ -245,9 +266,10 @@ async def run_experiments(config: ExperimentConfig) -> list[ExperimentRunSummary
 |---|---|---|
 | Before the handler is installed (LLM Observability setup, dataset creation) | The handler of `asyncio.run` cancels the main task, and `asyncio.run` raises `KeyboardInterrupt` (`cli.py:147-151`). No change. | `130` |
 | During startup | The flag is set. Startup finishes. The matrix does not start. Cleanup runs. | `130` |
-| During startup, and startup then fails | Cleanup runs. 1 line with the error type and place. | `130` |
+| During startup, and startup then fails | The server that failed stops its own process. The other servers and the workspaces are cleaned up. 1 line with the error type and place. | `130` |
 | While cells run | `matrix_task` is cancelled. Cells that wait for the semaphore do not start. Cleanup runs. | `130` |
-| After the matrix finished, during cleanup | The results are complete, so the normal exit rules apply. An error during cleanup counts as an interrupt. | normal, or `130` |
+| During the last cell, which returns before the cancel runs | The matrix completes, but the request was recorded, so the results are discarded. Cleanup runs. | `130` |
+| After the matrix finished, during cleanup | The request was recorded, so the results are discarded. Cleanup finishes. | `130` |
 | Second Ctrl+C, at any time | `KeyboardInterrupt` (force-quit). No change. | `130` |
 | Windows | No handler is installed, as today. The handler of `asyncio.run` cancels the main task. | `130` |
 
@@ -274,7 +296,7 @@ async def run_experiments(config: ExperimentConfig) -> list[ExperimentRunSummary
    Then 1 paragraph: "Because of the Codex gaps, an `openai/` cell and an `anthropic/` cell of the same scenario do not run with the same limits. Compare their scores with care."
 4. **CLI reference (`README.md:540-560`).**
    - Add the line `--min-score X  exit 3 when a cell's mean score (all repetitions) is below X (0 to 1)`.
-   - Replace `Exit codes: 0 success, 1 runtime error, 2 configuration error.` with the exit code table from section 2.1, and 1 paragraph on the gate rules (mean per cell over all repetitions, a missing score or a task error fails the cell, no cell fails, `--fail-fast` exits `1` first, a Ctrl+C before the matrix finishes exits `130`).
+   - Replace `Exit codes: 0 success, 1 runtime error, 2 configuration error.` with the exit code table from section 2.1, and 1 paragraph on the gate rules (mean per cell over all repetitions, a missing score or a task error fails the cell, no cell fails, `--fail-fast` exits `1` first, a Ctrl+C at any time during the run exits `130`).
 
 </details>
 
@@ -285,7 +307,8 @@ async def run_experiments(config: ExperimentConfig) -> list[ExperimentRunSummary
 2. **`AGENTS.md:209-223`** (notes): add 1 bullet, "Engine support for `max_turns` and `effort`", with the same facts as the README table. Add the rule: "When you change how an engine applies `allowed_builtin_tools`, `max_turns` or `effort`, update this bullet and the README table 'Engine support for scenario limits'."
 3. **`AGENTS.md:388`** (pi note): keep it; it already matches the code.
 4. **`AGENTS.md:452-503`** (module layout): add `score_gate.py  --min-score gate: mean score per cell over all repetitions`.
-5. **`AGENTS.md:639-661`** (CLI contract): add the `--min-score X` line. Replace "Exit non-zero on config errors or when `--fail-fast` and a cell fails." with the exit code table and the gate rules. Add the interrupt rule: "The SIGINT handler is a Python-level handler that records each request. A request stops the matrix before it starts, and stops each cell before it starts. A first Ctrl+C at any time before the matrix finishes exits `130`."
+5. **`AGENTS.md:639-661`** (CLI contract): add the `--min-score X` line. Replace "Exit non-zero on config errors or when `--fail-fast` and a cell fails." with the exit code table and the gate rules. Add the interrupt rule: "The SIGINT handler is a Python-level handler that records each request. A request stops the matrix before it starts, and stops each cell before it starts. A recorded request always gives exit `130`, also when the cancel came too late or the request came during cleanup."
+6. **`AGENTS.md:469`** (module layout, `mcp.py`): add "a managed server that fails or is cancelled during startup stops its own process".
 
 </details>
 
@@ -316,8 +339,9 @@ A new `README.md` section, `## Run in CI`, goes after "CLI reference" and before
 3. `src/airedale/experiment.py:125-189`: the interrupt handling in section 2.3.
 4. `src/airedale/experiment.py:250-306`: `_collect_scores` and the `scores` field. `rows=` does not change.
 5. `src/airedale/score_gate.py`: new module.
-6. `README.md`, `AGENTS.md`: sections 2.4 and 2.5.
-7. Tests: section 5.1.
+6. `src/airedale/mcp.py:933-985`: the startup cleanup of `ManagedMcpServer.__aenter__` in section 2.3.
+7. `README.md`, `AGENTS.md`: sections 2.4 and 2.5.
+8. Tests: section 5.1.
 
 ## 3. Alternatives considered
 
@@ -325,7 +349,7 @@ A new `README.md` section, `## Run in CI`, goes after "CLI reference" and before
 
 **Chosen:** this change does not touch `src/airedale/harness/codex.py`. It documents the current Codex gaps. [DataDog/airedale#31](https://github.com/DataDog/airedale/issues/31) owns the `effort` pass-through, the `max_turns` warning or cap, and the tool mapping. It updates the Codex column of the README table when it lands.
 
-**Discarded: add the 1-line `effort` pass-through here.** DataDog/airedale#31 must already design the Codex turn cap (`thread.turn()` and `interrupt()`) and an effort check at config load. With the `effort` line here, the Codex behavior changes in 2 PRs, and the docs change 2 times. The line also needs a Codex runner test with a fake client and a check of the `openai-codex` 0.171.0 parameter. That is engine work, not docs and CLI work.
+**Discarded: add the 1-line `effort` pass-through here.** DataDog/airedale#31 must already design the Codex turn cap (`thread.turn()` and `interrupt()`) and an effort check at config load. With the `effort` line here, the Codex behavior changes in 2 PRs, and the docs change 2 times. The SDK parameter exists (section 1.1), but the change also needs a Codex runner test with a fake client, and a check of the effort values: Codex accepts `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, and `ultra`, which is not the same set as Claude or pi. That is engine work, not docs and CLI work.
 
 **Discarded: add a Codex `max_turns` warning here.** The warning is temporary if DataDog/airedale#31 adds a real cap, and it changes the same code.
 
@@ -365,11 +389,19 @@ A new `README.md` section, `## Run in CI`, goes after "CLI reference" and before
 
 ### 3.5 Interrupt handling
 
-**Chosen:** a Python-level SIGINT handler that sets a flag at once, a check before the matrix and at the start of each cell, and errors after a request count as interrupts.
+**Chosen:** a Python-level SIGINT handler that sets a flag at once; a check before the matrix and at the start of each cell; a recorded request always gives exit `130`; errors after a request count as interrupts; and a managed server that fails or is cancelled during startup stops its own process.
 
 **Discarded: keep `loop.add_signal_handler` and add `await asyncio.sleep(0)` before the check.** The loop runs the queued signal callback after the task that waits in `sleep(0)` resumes, so the check can still run first. More `sleep(0)` calls do not make the order certain.
 
-**Discarded: cancel the startup at once (cancel the main task).** When `ManagedMcpServer.__aenter__` is cancelled after it started the server process, its `__aexit__` does not run, because `__aexit__` runs only after `__aenter__` returns (`src/airedale/mcp.py:933-985`). The server process then stays alive. Startup is usually short, and a second Ctrl+C still force-quits.
+**Discarded: decide the exit code by whether the matrix was cancelled.** A Ctrl+C during the last cell can come too late: the cell returns, the gather completes, and `matrix_task.cancel()` returns `False`. The run then exits `0` (or `3`) after a Ctrl+C. The recorded request is the fact that the user asked to stop, so the design uses it.
+
+**Discarded: keep the results when the Ctrl+C comes after the matrix finished.** It needs a precise "matrix finished" time, and a request that comes near that time can fall on either side. 1 rule ("a recorded request gives `130`") has no such window. The cost is small: a user who presses Ctrl+C during the last seconds of cleanup does not get the summary of a complete run.
+
+**Discarded: cancel the startup at once (cancel the main task).** Startup then needs its own task, as the matrix has, or a cancel of the main task that must be undone with `uncancel()` before `EvaluationInterrupted` is raised. Both make the change larger. The gain is only a faster stop during a startup that is usually short, and a second Ctrl+C still force-quits.
+
+**Discarded: leave the startup leak of a managed server to a separate change.** The interrupt design promises a complete cleanup. When a server times out after a Ctrl+C, that promise is false without the fix. The fix is small (1 `try` block in 1 method), and it uses the tested `_terminate`.
+
+**Discarded: also stop the server on `KeyboardInterrupt`.** A force-quit must stay fast. `_terminate` can wait up to `MANAGED_MCP_TERMINATE_TIMEOUT_SECONDS` (3 seconds) before SIGKILL.
 
 **Discarded: report the startup error after a request as a runtime error (exit `1`).** The user asked to stop. A CI job that was cancelled must not look like a crash that a retry can fix.
 
@@ -403,7 +435,9 @@ A new `README.md` section, `## Run in CI`, goes after "CLI reference" and before
 | Risk | How the design reduces it |
 |---|---|
 | A false pass in CI. | Scores come from all runs. A missing score, a task error, or no cell fails the gate. There is no fallback to `rows`. Unit tests cover each case. |
-| A Ctrl+C or a CI cancel is lost, and the run exits `0`. | The handler sets the flag at once. The 2 checks stop the matrix and each cell before they start. Tests send a real SIGINT during startup, when startup fails, and during the matrix. |
+| A Ctrl+C or a CI cancel is lost, and the run exits `0`. | The handler sets the flag at once, and a recorded request always gives `130`, also when the cancel comes too late. The 2 checks stop the matrix and each cell before they start. Tests send a real SIGINT during startup, when startup fails, during the matrix, during the last cell, and during cleanup. |
+| A managed server process stays alive after a failed or cancelled start, and keeps its port on the CI runner. | `ManagedMcpServer.__aenter__` stops its own process on an error or a cancel. Tests start a real child process and check that it is stopped and reaped. |
+| A Ctrl+C during the last seconds of cleanup discards a complete result. | Accepted: the user asked to stop, and `130` says so. The README exit code table says that a Ctrl+C at any time gives `130`. |
 | The SIGINT tests stop the test process. | While the test runs, the handler replaces the default SIGINT action, so the signal does not reach pytest. A test checks that the old handler is back after the run. The tests are skipped on Windows, where no handler is installed. |
 | A Python-level handler runs at an unsafe time. | The handler only sets a bool, calls `signal.signal`, and calls `loop.call_soon_threadsafe`. The print and the cancel run in the event loop. `asyncio.Runner` uses the same pattern. |
 | ddtrace changes the shape of `result["runs"]`. | The version is pinned. If the shape cannot be read, the scores are missing, so the gate fails (no false pass). |
@@ -446,6 +480,13 @@ A new `README.md` section, `## Run in CI`, goes after "CLI reference" and before
 8. No new cell after a request: `jobs = 1` and 2 cells. The first fake `_run_cell` sends SIGINT and returns at once. The second `_run_cell` is never called, and `run_experiments` raises `EvaluationInterrupted`.
 9. The SIGINT handler that was there before the run is there again after the run (`signal.getsignal(signal.SIGINT)`).
 10. Cancelled matrix without a signal (all platforms): the fake `_run_cell` raises `asyncio.CancelledError`. `run_experiments` raises `EvaluationInterrupted`.
+11. SIGINT in the last cell: `jobs = 1` and 1 cell. The fake `_run_cell` sends SIGINT and returns a summary at once, without an `await`, so the matrix completes before the cancel runs. `run_experiments` raises `EvaluationInterrupted`.
+12. SIGINT during cleanup: the matrix completes, then the fake `managed_servers.__aexit__` sends SIGINT. `run_experiments` raises `EvaluationInterrupted`.
+
+`tests/test_mcp.py`, next to the existing `TestManagedMcpServerTermination` tests (`tests/test_mcp.py:384-431`), skipped on Windows like them. Each test starts a real child process (`sys.executable -c "import time; time.sleep(60)"`) through `ManagedMcpServer.__aenter__`, with `_is_healthy` replaced by a function that returns `False`.
+1. Health timeout: `MANAGED_MCP_HEALTH_TIMEOUT_SECONDS` is set to `0.3` and `MANAGED_MCP_HEALTH_POLL_SECONDS` to `0.05`. `__aenter__` raises the timeout `RuntimeError`, the process has a `returncode` (it is stopped and reaped), and the pipe readers are stopped (`_drain_tasks == []`).
+2. Cancel during the health wait: `__aenter__` runs in a task, and the test cancels the task after `process` is set. The task raises `asyncio.CancelledError`, and the process is stopped and reaped.
+3. Process that exits during startup: the child exits at once. `__aenter__` raises the existing "process died" `RuntimeError`, as today, and the pipe readers are stopped.
 
 </details>
 
@@ -473,7 +514,11 @@ Tags: `unit test` = a test in section 5.1 passes; `docs check` = the Reviewer co
 - [ ] `unit test` A SIGINT followed by a startup error gives `EvaluationInterrupted`, and `stderr` has no raw error text.
 - [ ] `unit test` A startup error without SIGINT propagates as before.
 - [ ] `unit test` A SIGINT during the matrix cancels it, and no new cell starts after the request; cleanup runs.
+- [ ] `unit test` A SIGINT during the last cell, which returns before the cancel runs, gives `EvaluationInterrupted`.
+- [ ] `unit test` A SIGINT during cleanup, after the matrix finished, gives `EvaluationInterrupted`.
 - [ ] `unit test` The previous SIGINT handler is restored after the run.
+- [ ] `unit test` A managed server that times out, or is cancelled, during startup has its process stopped and reaped, and the error propagates.
+- [ ] `review` `ManagedMcpServer.__aenter__` does not catch `KeyboardInterrupt`.
 - [ ] `unit test` `_collect_scores` reads `result["runs"]` and never reads `result["rows"]`.
 - [ ] `review` `ExperimentRunSummary.rows` and the summary table do not change.
 - [ ] `review` `src/airedale/harness/codex.py` does not change.
@@ -491,5 +536,5 @@ This check needs network access, so it is not part of CI. In an empty temporary 
 ### 5.4 Review requirements
 
 - Reviewer: the standard review of the PR, with the `docs check` items. Required.
-- Adversarial Reviewer: not required. The gate is opt-in, and the only change for existing users is the exit code after a Ctrl+C.
+- Adversarial Reviewer: not required. The gate is opt-in. The only changes for existing users are the exit code after a Ctrl+C, and the stop of a managed server process that fails to start.
 - Romain: approves this design, then the plan, and merges the PR.
