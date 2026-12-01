@@ -41,6 +41,38 @@ criteria = ["Defines X correctly"]
 """
 
 
+class TestTimeoutSeconds:
+    def test_absent_is_none(self, tmp_path):
+        assert load_experiment(write_toml(tmp_path, MINIMAL)).scenarios[0].timeout_seconds is None
+
+    def test_defaults_value_applies(self, tmp_path):
+        config = MINIMAL.replace("[scenarios.default]", "[defaults]\ntimeout_seconds = 600\n\n[scenarios.default]")
+        assert load_experiment(write_toml(tmp_path, config)).scenarios[0].timeout_seconds == 600.0
+
+    def test_scenario_value_wins_over_defaults(self, tmp_path):
+        config = MINIMAL.replace(
+            "[scenarios.default]", "[defaults]\ntimeout_seconds = 600\n\n[scenarios.default]\ntimeout_seconds = 30"
+        )
+        assert load_experiment(write_toml(tmp_path, config)).scenarios[0].timeout_seconds == 30.0
+
+    @pytest.mark.parametrize("value", ["600", "0.5"])
+    def test_int_and_float_accepted(self, tmp_path, value):
+        config = MINIMAL.replace("[scenarios.default]", f"[scenarios.default]\ntimeout_seconds = {value}")
+        assert load_experiment(write_toml(tmp_path, config)).scenarios[0].timeout_seconds == float(value)
+
+    @pytest.mark.parametrize("value", ["0", "-1", "true", '"600"', "inf", "nan"])
+    def test_invalid_value_in_defaults_is_rejected(self, tmp_path, value):
+        config = MINIMAL.replace("[scenarios.default]", f"[defaults]\ntimeout_seconds = {value}\n\n[scenarios.default]")
+        with pytest.raises(ConfigError, match=r"\[defaults\] timeout_seconds"):
+            load_experiment(write_toml(tmp_path, config))
+
+    @pytest.mark.parametrize("value", ["0", "-1", "true", '"600"', "inf", "nan"])
+    def test_invalid_value_in_scenario_is_rejected(self, tmp_path, value):
+        config = MINIMAL.replace("[scenarios.default]", f"[scenarios.default]\ntimeout_seconds = {value}")
+        with pytest.raises(ConfigError, match="Scenario 'default' timeout_seconds"):
+            load_experiment(write_toml(tmp_path, config))
+
+
 # ---------------------------------------------------------------------------
 # Valid configurations
 # ---------------------------------------------------------------------------
