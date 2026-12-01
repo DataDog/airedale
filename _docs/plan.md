@@ -1,17 +1,15 @@
-# Plan — revision 2
+# Plan — revision 3
 
-### Changes from revision 1
+### Changes from revision 2
 
-- Step 5 now signs the commit with `jj sign` before `jj git push`, and checks
-  the signature. Reason: the local setting `signing.behavior = "drop"` does
-  not sign commits, so the push does not sign them.
-- Step 6 no longer waits for CI. The Implementer reads the checks once and
-  hands off. Reason: the runtime brief does not permit `gh run watch`.
-- New step 8: the Reviewer and the PR readiness gate verify the CI result on
-  the head SHA. The acceptance criteria now point to this step.
-- Step 2 no longer waits for a running scan. If the run is not completed, the
-  Implementer stops and hands off.
-- The brief now gives the values checked on the current head `c781504`.
+- Step 5 checks the signature with `git verify-commit --raw` on the commit
+  SHA before `jj git push`. Reason: the `jj log` signature template failed
+  with `Operation not permitted` in the agent sandbox. The new command printed
+  `1` on the signed head `9b7e045`.
+- Step 5 gets the commit SHA with `jj log -T commit_id`, which does not read
+  the signature, so it does not start GPG.
+- The check after the push (GitHub `verified: true`) does not change.
+- The brief and risk 4 now name the new check. No other step changes.
 
 ## Brief
 
@@ -32,9 +30,10 @@
     CSV on line 16 only, and it has CRLF endings on all 55 lines.
   - The step 3 fallback and the Reviewer checks ran against the earlier head
     `58f3f4c`.
-  - `jj config get signing.behavior` prints `drop`. The step 5 signature
-    template prints `unsigned` for an unsigned commit (test in a scratch
-    repository).
+  - `jj config get signing.behavior` prints `drop`.
+  - On the signed head `9b7e045`, the step 5 command
+    `git verify-commit --raw <sha> 2>&1 | grep -c '^\[GNUPG:\] GOODSIG'`
+    printed `1`. GitHub reports `verified: true` for that head.
   - The `jj sign`, `jj git push` and `gh pr edit` commands did not run.
 
 ## Goal
@@ -116,8 +115,14 @@ file in the checkout in the working-copy commit.
    - Run `jj sign -r @-`. Reason: the local setting
      `signing.behavior = "drop"` does not sign commits, and `jj git push` does
      not sign them.
-   - Check: `jj log -r @- --no-graph -T 'if(signature, signature.status(), "unsigned") ++ "\n"'`
-     prints `good`. If it prints something else, do not push.
+   - Check the signature before the push. `git verify-commit` is read-only,
+     so it is permitted in a jj repository:
+     1. Run `SHA=$(jj log -r @- --no-graph -T commit_id)`. This template does
+        not read the signature, so it does not start GPG.
+     2. Run `git verify-commit --raw "$SHA" 2>&1 | grep -c '^\[GNUPG:\] GOODSIG'`.
+        It must print `1`. Reason for `--raw`: the `GOODSIG` status line does
+        not change with the GPG language setting.
+     3. If it prints `0`, do not push.
    - If `jj sign` fails: the GPG agent signs only when Romain is at the
      machine. Run `pmset -g assertions | grep UserIsActive`.
      - If the value is `1`: run `jj sign -r @-` again, for 3 attempts in total.
@@ -283,8 +288,8 @@ that SHA. No adversarial review. Romain approves this plan and merges.
 3. **jj records the downloaded files in the commit.** Reduction: all downloads
    go to `..`, and step 4 checks `jj diff --stat`.
 4. **The commit is pushed without a signature.** Reduction: step 5 signs with
-   `jj sign`, checks `good` before the push, and checks
-   `verification.verified` is `true` after the push.
+   `jj sign`, checks `GOODSIG` with `git verify-commit` before the push, and
+   checks that `verification.verified` is `true` after the push.
 5. **Open pull requests stay red after merge.** Reduction: the PR description
    already says that each open pull request must update from `main`, and that
    a re-run is not sufficient. Step 5 keeps that paragraph.
