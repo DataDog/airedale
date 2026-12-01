@@ -162,18 +162,27 @@ class TestMainDryRun:
     def test_dry_run_shows_timeout_tag(self, tmp_path, capsys):
         config = write_experiment_toml(tmp_path)
         config.write_text(
-            config.read_text().replace("[scenarios.default]", "[scenarios.default]\ntimeout_seconds = 600")
+            config.read_text()
+            .replace("[scenarios.default]", "[scenarios.default]\ntimeout_seconds = 600")
+            .replace("[tasks.task1]", '[scenarios.unlimited]\ndescription = "No limit"\n\n[tasks.task1]')
         )
         assert main([str(config), "--dry-run"]) == 0
-        assert "[timeout=600s]" in capsys.readouterr().out
+        lines = [line for line in capsys.readouterr().out.splitlines() if " | " in line]
+        assert len(lines) == 2
+        assert "[timeout=600s]" in next(line for line in lines if " | default" in line)
+        assert "[timeout=" not in next(line for line in lines if " | unlimited" in line)
 
     def test_dry_run_cli_timeout_overrides(self, tmp_path, capsys):
         config = write_experiment_toml(tmp_path)
         config.write_text(
-            config.read_text().replace("[scenarios.default]", "[scenarios.default]\ntimeout_seconds = 600")
+            config.read_text()
+            .replace("[scenarios.default]", "[scenarios.default]\ntimeout_seconds = 600")
+            .replace("[tasks.task1]", '[scenarios.unlimited]\ndescription = "No limit"\n\n[tasks.task1]')
         )
         assert main([str(config), "--dry-run", "--run-timeout", "5"]) == 0
-        assert "[timeout=5s]" in capsys.readouterr().out
+        lines = [line for line in capsys.readouterr().out.splitlines() if " | " in line]
+        assert len(lines) == 2
+        assert all("[timeout=5s]" in line for line in lines)
 
     def test_dry_run_returns_zero(self, tmp_path, capsys):
         config = write_experiment_toml(tmp_path)
