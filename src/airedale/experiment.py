@@ -20,7 +20,7 @@ import asyncio
 import contextlib
 import signal
 import sys
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
@@ -73,7 +73,16 @@ def _collect_rows(result: Any) -> tuple[list[dict[str, Any]], str | None]:
         return [], None
     runs = result.get("runs")
     if runs is None or runs == []:
-        return [dict(row) for row in result.get("rows", [])], None
+        fallback = result.get("rows", [])
+        if not isinstance(fallback, Sequence) or isinstance(fallback, (str, bytes, bytearray)):
+            return [], "the top-level rows value is not a sequence, so no rows were counted"
+        rows = [dict(row) for row in fallback if isinstance(row, Mapping)]
+        unreadable = len(fallback) - len(rows)
+        warning = None
+        if unreadable:
+            verb = "was" if unreadable == 1 else "were"
+            warning = f"{unreadable} of {len(fallback)} top-level rows {verb} not counted"
+        return rows, warning
     if not isinstance(runs, list):
         return [], "the runs value is not a list, so no runs were counted"
 

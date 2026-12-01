@@ -75,7 +75,7 @@ class ExperimentSummary:
             self.errors += 1
             return
         value = evaluation.get("value")
-        if isinstance(value, bool) or not isinstance(value, int | float) or not math.isfinite(value):
+        if isinstance(value, bool) or not isinstance(value, int | float) or not 0 <= value <= 1:
             self.errors += 1
             return
         self.scores.append(float(value))
@@ -84,7 +84,6 @@ class ExperimentSummary:
 
 
 def hoeffding_interval(scores: Sequence[float]) -> tuple[float, float] | None:
-    """Return the Hoeffding interval for two or more scores."""
     if len(scores) < 2:
         return None
     mean = fmean(scores)
@@ -247,7 +246,6 @@ def _summary_values(
 
 
 def print_summary(summaries: list[ExperimentSummary]) -> None:
-    """Print the experiment summary."""
     lines = render_summary(summaries)
     if lines:
         print("\n".join(lines))

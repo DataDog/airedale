@@ -260,6 +260,23 @@ class TestCollectRows:
             result["runs"] = runs
         assert _collect_rows(result) == ([{"idx": 1}], None)
 
+    @pytest.mark.parametrize("fallback", [None, 3, "bad", b"bad"])
+    def test_invalid_fallback_reports_warning(self, fallback):
+        from airedale.experiment import _collect_rows
+
+        assert _collect_rows({"rows": fallback}) == (
+            [],
+            "the top-level rows value is not a sequence, so no rows were counted",
+        )
+
+    def test_fallback_keeps_readable_rows_and_warns_about_invalid_rows(self):
+        from airedale.experiment import _collect_rows
+
+        assert _collect_rows({"rows": ({"idx": 1}, 1, {"idx": 3})}) == (
+            [{"idx": 1}, {"idx": 3}],
+            "1 of 3 top-level rows was not counted",
+        )
+
     def test_non_empty_runs_ignore_top_level_rows(self):
         from airedale.experiment import _collect_rows
 

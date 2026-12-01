@@ -32,10 +32,12 @@ class TestRowClasses:
         assert (summary.errors, summary.scores) == (1, [])
         assert summary.usage.input_tokens == 100
 
-    @pytest.mark.parametrize("kind", ["error", "missing", "none-value", "bool", "nan", "infinite"])
+    @pytest.mark.parametrize(
+        "kind", ["error", "missing", "none-value", "bool", "nan", "infinite", "negative", "above-one", "huge-int"]
+    )
     def test_evaluator_failures_count_as_errors(self, kind):
         summary = cell()
-        item = row()
+        item = row(assessment="pass")
         if kind == "error":
             item["evaluations"]["rubric_score"]["error"] = {"message": "failed"}
         elif kind == "missing":
@@ -46,9 +48,14 @@ class TestRowClasses:
                 "bool": True,
                 "nan": float("nan"),
                 "infinite": float("inf"),
+                "negative": -0.1,
+                "above-one": 1.1,
+                "huge-int": 10**1000,
             }[kind]
         summary.add_row(item)
-        assert (summary.errors, summary.scores) == (1, [])
+        assert (summary.errors, summary.scores, summary.passes) == (1, [], 0)
+        values = table_row(render_summary([summary]), "model")
+        assert (values["Errors"], values["Score"], values["Pass"]) == ("1", "-", "0/1")
 
     def test_row_with_both_errors_counts_once(self):
         summary = cell()
