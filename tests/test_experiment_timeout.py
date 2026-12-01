@@ -13,6 +13,7 @@ import pytest
 
 from airedale.config.experiment import ScenarioConfig
 from airedale.experiment import _effective_timeout
+from airedale.summary import ExperimentSummary, print_summary
 from airedale.types import HarnessResult, UsageMetrics
 
 
@@ -128,6 +129,33 @@ async def test_swallowed_cancel_is_still_a_timeout(run_cell):
 
     summary = await asyncio.wait_for(run_cell(lambda cwd: Runner(), timeout_seconds=0.2), timeout=20)
     assert summary.rows[0]["error"]["type"] == "airedale.experiment.RunTimeoutError"
+
+
+class TestTimeoutSummary:
+    def test_block_printed_only_with_timeouts(self, capsys):
+        print_summary([ExperimentSummary(experiment_name="a", model="m", scenario="s", task="t")])
+        assert "TIMEOUTS" not in capsys.readouterr().out
+
+    def test_block_lines(self, capsys):
+        print_summary(
+            [
+                ExperimentSummary(
+                    experiment_name="a",
+                    model="m",
+                    scenario="s",
+                    task="t",
+                    run_attempts=3,
+                    timeouts=1,
+                    timeout_seconds=600,
+                ),
+                ExperimentSummary(experiment_name="b", model="m2", scenario="s", task="t", run_attempts=3),
+            ]
+        )
+        output = capsys.readouterr().out
+        assert "TIMEOUTS - runs stopped by the run timeout (all repetitions)" in output
+        assert "m | s | t: 1 of 3 runs (limit 600s)" in output
+        assert "m2 | s | t:" not in output
+        assert "TOTAL: 1 of 6 runs" in output
 
 
 async def test_progress_line_on_timeout(run_cell, monkeypatch):

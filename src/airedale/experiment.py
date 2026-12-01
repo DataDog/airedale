@@ -123,7 +123,7 @@ async def run_experiments(
     ]
 
     if dry_run:
-        _print_matrix(matrix)
+        _print_matrix(matrix, run_timeout)
         return []
 
     if not matrix:
@@ -430,6 +430,9 @@ def _to_experiment_summaries(summaries: list[ExperimentRunSummary]) -> list[Expe
             scenario=summary.scenario,
             task=summary.task,
             experiment_url=summary.experiment_url,
+            run_attempts=summary.run_attempts,
+            timeouts=summary.timeouts,
+            timeout_seconds=summary.timeout_seconds,
         )
         for row in summary.rows:
             if isinstance(row, dict):
@@ -438,12 +441,14 @@ def _to_experiment_summaries(summaries: list[ExperimentRunSummary]) -> list[Expe
     return rendered
 
 
-def _print_matrix(matrix: list[tuple[ModelSpec, ScenarioConfig, TaskConfig]]) -> None:
+def _print_matrix(matrix: list[tuple[ModelSpec, ScenarioConfig, TaskConfig]], run_timeout: float | None = None) -> None:
     """Print the resolved matrix for a dry run."""
     print(f"Matrix: {len(matrix)} cell(s)")
     for model, scenario, task in matrix:
         harness = "" if scenario.harness == HARNESS_NATIVE else f" [harness={scenario.harness}]"
-        print(f"  {model.label} | {scenario.name}{harness} | {task.id}")
+        limit = _effective_timeout(scenario, run_timeout)
+        timeout = "" if limit is None else f" [timeout={limit:g}s]"
+        print(f"  {model.label} | {scenario.name}{harness}{timeout} | {task.id}")
 
 
 def _experiment_name(scenario: ScenarioConfig, model: ModelSpec, task: TaskConfig) -> str:

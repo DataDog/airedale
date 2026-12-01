@@ -31,6 +31,9 @@ class ExperimentSummary:
     usage: UsageMetrics = field(default_factory=UsageMetrics)
     total_latency_ms: float = 0.0
     tool_calls_total: int = 0
+    run_attempts: int = 0
+    timeouts: int = 0
+    timeout_seconds: float | None = None
 
     def add_run(self, *, usage: UsageMetrics, tool_calls: int = 0, latency_ms: float = 0.0) -> None:
         """Incorporate one experiment run (one dataset row) into the cell."""
@@ -162,6 +165,17 @@ def print_summary(summaries: list[ExperimentSummary]) -> None:
         tool_calls_total=total_tool_calls,
     )
     print(_format_row(columns, total_row))
+    timeouts = sum(summary.timeouts for summary in summaries)
+    if timeouts:
+        print("  TIMEOUTS - runs stopped by the run timeout (all repetitions)")
+        for summary in summaries:
+            if summary.timeouts:
+                assert summary.timeout_seconds is not None
+                print(
+                    f"  {summary.model} | {summary.scenario} | {summary.task}: "
+                    f"{summary.timeouts} of {summary.run_attempts} runs (limit {summary.timeout_seconds:g}s)"
+                )
+        print(f"  TOTAL: {timeouts} of {sum(summary.run_attempts for summary in summaries)} runs")
     print(f"{sep}\n")
 
 

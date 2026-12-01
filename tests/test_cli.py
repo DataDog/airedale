@@ -159,6 +159,22 @@ def test_main_passes_run_timeout(tmp_path, monkeypatch):
 
 
 class TestMainDryRun:
+    def test_dry_run_shows_timeout_tag(self, tmp_path, capsys):
+        config = write_experiment_toml(tmp_path)
+        config.write_text(
+            config.read_text().replace("[scenarios.default]", "[scenarios.default]\ntimeout_seconds = 600")
+        )
+        assert main([str(config), "--dry-run"]) == 0
+        assert "[timeout=600s]" in capsys.readouterr().out
+
+    def test_dry_run_cli_timeout_overrides(self, tmp_path, capsys):
+        config = write_experiment_toml(tmp_path)
+        config.write_text(
+            config.read_text().replace("[scenarios.default]", "[scenarios.default]\ntimeout_seconds = 600")
+        )
+        assert main([str(config), "--dry-run", "--run-timeout", "5"]) == 0
+        assert "[timeout=5s]" in capsys.readouterr().out
+
     def test_dry_run_returns_zero(self, tmp_path, capsys):
         config = write_experiment_toml(tmp_path)
         exit_code = main([str(config), "--dry-run"])
