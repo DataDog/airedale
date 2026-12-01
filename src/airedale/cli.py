@@ -8,7 +8,18 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import math
 import sys
+
+
+def _positive_seconds(text: str) -> float:
+    try:
+        value = float(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError("must be a finite number greater than 0") from None
+    if not math.isfinite(value) or value <= 0:
+        raise argparse.ArgumentTypeError("must be a finite number greater than 0")
+    return value
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
@@ -98,6 +109,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="stop on the first task/evaluator error",
     )
 
+    parser.add_argument(
+        "--run-timeout",
+        type=_positive_seconds,
+        default=None,
+        metavar="SECONDS",
+        help="wall-clock limit for each agent run, in seconds; overrides timeout_seconds in the config",
+    )
+
     return parser
 
 
@@ -141,6 +160,7 @@ def main(argv: list[str] | None = None) -> int:
                 dry_run=args.dry_run,
                 show_progress=not args.no_progress,
                 fail_fast=args.fail_fast,
+                run_timeout=args.run_timeout,
                 agentless=args.agentless,
             )
         )

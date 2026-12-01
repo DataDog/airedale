@@ -79,6 +79,7 @@ async def run_experiments(
     dry_run: bool = False,
     show_progress: bool = True,
     fail_fast: bool = False,
+    run_timeout: float | None = None,
     agentless: bool = True,
 ) -> list[ExperimentRunSummary]:
     """Run the filtered evaluation matrix and return per-cell summaries."""
