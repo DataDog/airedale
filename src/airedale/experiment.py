@@ -20,6 +20,7 @@ import asyncio
 import contextlib
 import signal
 import sys
+import time
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
@@ -54,6 +55,21 @@ class ExperimentTaskError(RuntimeError):
     """
 
 
+class RunTimeoutError(ExperimentTaskError):
+    """A run exceeded its configured wall-clock limit."""
+
+    def __init__(self, limit: float, elapsed: float) -> None:
+        self.limit = limit
+        self.elapsed = elapsed
+        super().__init__(f"run timed out: limit {limit:g}s, runner elapsed {elapsed:.1f}s")
+
+
+@dataclass
+class _CellStats:
+    run_attempts: int = 0
+    timeouts: int = 0
+
+
 @dataclass
 class ExperimentRunSummary:
     """Local summary for one ``(model, scenario, task)`` LLMObs experiment."""
@@ -64,6 +80,13 @@ class ExperimentRunSummary:
     scenario: str
     task: str
     rows: list[dict[str, Any]] = field(default_factory=list)
+    run_attempts: int = 0
+    timeouts: int = 0
+    timeout_seconds: float | None = None
+
+
+def _effective_timeout(scenario: ScenarioConfig, run_timeout: float | None) -> float | None:
+    return run_timeout if run_timeout is not None else scenario.timeout_seconds
 
 
 async def run_experiments(
@@ -165,6 +188,7 @@ async def run_experiments(
                         fail_fast=fail_fast,
                         progress=progress,
                         workspace_manager=workspace_manager,
+                        timeout_seconds=_effective_timeout(cell[1], run_timeout),
                     )
 
             # Run the matrix as a child future we can cancel from the SIGINT
@@ -201,6 +225,7 @@ async def _run_cell(
     fail_fast: bool,
     progress: ProgressReporter,
     workspace_manager: WorkspaceManager,
+    timeout_seconds: float | None = None,
 ) -> ExperimentRunSummary:
     """Run one matrix cell as a single LLMObs experiment.
 
@@ -211,6 +236,7 @@ async def _run_cell(
     by ``experiment_task``, which LLMObs invokes once per (record × run).
     """
     model, scenario, task = cell
+    stats = _CellStats()
     experiment_name = _experiment_name(scenario, model, task)
 
     system_prompt = mcp_system_prompt()
@@ -223,26 +249,45 @@ async def _run_cell(
         await progress.message(f"running {model.label} / {scenario.name} / {task.id}")
         async with workspace_manager.workspace(scenario.workdir) as cwd:
             runner = create_runner(model, scenario=scenario, gateway=gateway, cwd=str(cwd))
-            result = await runner.run(
-                model=model,
-                system_prompt=system_prompt,
-                user_prompt=str(input_data.get("prompt") or ""),
-                prompt_version=scenario.name,
-                harness=scenario.name,
-                progress=progress.message,
-            )
+            started = time.monotonic()
+            deadline = asyncio.timeout(timeout_seconds)
+            result = None
+            try:
+                async with deadline:
+                    result = await runner.run(
+                        model=model,
+                        system_prompt=system_prompt,
+                        user_prompt=str(input_data.get("prompt") or ""),
+                        prompt_version=scenario.name,
+                        harness=scenario.name,
+                        progress=progress.message,
+                    )
+            except Exception:
+                if not deadline.expired():
+                    raise
+            if deadline.expired():
+                assert timeout_seconds is not None
+                elapsed = time.monotonic() - started
+                stats.timeouts += 1
+                await progress.message(
+                    f"timed out after {timeout_seconds:g}s (runner elapsed {elapsed:.1f}s): "
+                    f"{model.label} / {scenario.name} / {task.id}"
+                )
+                raise RunTimeoutError(timeout_seconds, elapsed)
+            assert result is not None
         _annotate_experiment_usage(result, scenario=scenario.name, model=model.label, task=task.id)
         return result.to_output_data()
 
     async def experiment_task(input_data: dict[str, Any], config: dict[str, Any] | None = None) -> dict[str, Any]:
         # ``ddtrace`` reads the parameters of this function, so the signature stays the same.
+        stats.run_attempts += 1
         try:
             return await _task_body(input_data)
         except BaseException as error:  # A cancellation stays a cancellation: ``safe_error`` never swallows it.
             caught = error  # (Only keep it here: ``safe_error`` runs outside the handler, see below.)
         # Everything after this line runs outside the handler. If ``safe_error`` failed inside it, Python would
         # attach the raw error as ``__context__`` of the new error. The frames stay for ``error.stack``.
-        safe = safe_error(caught, ExperimentTaskError)
+        safe = caught if isinstance(caught, RunTimeoutError) else safe_error(caught, ExperimentTaskError)
         del caught
         raise safe
 
@@ -304,6 +349,9 @@ async def _run_cell(
         scenario=scenario.name,
         task=task.id,
         rows=[dict(row) for row in result.get("rows", [])] if isinstance(result, dict) else [],
+        run_attempts=stats.run_attempts,
+        timeouts=stats.timeouts,
+        timeout_seconds=timeout_seconds,
     )
 
 
