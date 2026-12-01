@@ -1,4 +1,17 @@
-# Plan — revision 1
+# Plan — revision 2
+
+### Changes from revision 1
+
+- Step 5 now signs the commit with `jj sign` before `jj git push`, and checks
+  the signature. Reason: the local setting `signing.behavior = "drop"` does
+  not sign commits, so the push does not sign them.
+- Step 6 no longer waits for CI. The Implementer reads the checks once and
+  hands off. Reason: the runtime brief does not permit `gh run watch`.
+- New step 8: the Reviewer and the PR readiness gate verify the CI result on
+  the head SHA. The acceptance criteria now point to this step.
+- Step 2 no longer waits for a running scan. If the run is not completed, the
+  Implementer stops and hands off.
+- The brief now gives the values checked on the current head `c781504`.
 
 ## Brief
 
@@ -10,13 +23,19 @@
   the PR head (step 2), and download its `ddla-output` artifact (step 3).
 - **Main risk:** the fresh scan shows more than the `docstring-parser` row.
   Then the Implementer stops and does not commit (step 4).
-- **Effort:** about 10 minutes for the Implementer, plus about 3 minutes of CI
-  wait. About 5 minutes for the Reviewer.
-- **Already checked:** on 2026-12-01, the read-only `gh` commands of steps 1
-  to 4, the step 3 fallback, and the Reviewer checks ran once against the
-  draft head `58f3f4c`. The artifact
-  of run `46673304969` differs from `main` on line 16 only, and it has CRLF
-  endings on all 55 lines. The `jj` commands and the step 6 wait did not run.
+- **Effort:** about 10 minutes for the Implementer. CI then takes about 3
+  minutes, and the Implementer does not wait for it. About 5 minutes for the
+  Reviewer.
+- **Already checked (2026-12-01):**
+  - The read-only `gh` commands of steps 1 to 4 ran against the head
+    `c781504`. The artifact of run `46692587780` differs from the committed
+    CSV on line 16 only, and it has CRLF endings on all 55 lines.
+  - The step 3 fallback and the Reviewer checks ran against the earlier head
+    `58f3f4c`.
+  - `jj config get signing.behavior` prints `drop`. The step 5 signature
+    template prints `unsigned` for an unsigned commit (test in a scratch
+    repository).
+  - The `jj sign`, `jj git push` and `gh pr edit` commands did not run.
 
 ## Goal
 
@@ -57,8 +76,8 @@ file in the checkout in the working-copy commit.
      `gh pr view 80 -R DataDog/airedale --json headRefOid --jq .headRefOid`.
    - Check: `gh api "repos/DataDog/airedale/compare/main...$(gh pr view 80 -R DataDog/airedale --json headRefOid --jq .headRefOid)" --jq .behind_by` prints `0`.
    - If it prints a number other than `0`: update the branch from `main` with a
-     merge commit (skill `jj-pr-update`), push, and continue from step 2 with
-     the new head. Reason: the scan must use the same dependencies as `main`
+     merge commit (skill `jj-pr-update`), sign it and push it as in step 5,
+     and continue from step 2 with the new head. Reason: the scan must use the same dependencies as `main`
      (design constraint "Base the PR branch on the current `main`").
 2. **Find the newest failed run, and check its log.** Commands are in the
    `Step 2 commands` block below. They must show:
@@ -67,9 +86,9 @@ file in the checkout in the working-copy commit.
    - exactly 2 diff lines, both for `docstring-parser`: the `-` line with
      `Marcin Kurczewski`, and the `+` line with `Laura Kurczewska`.
 
-   If the run status is not `completed`, run
-   `gh run watch "$RUN_ID" -R DataDog/airedale` once, then run the commands
-   again.
+   If the run status is not `completed`, stop, and hand off to the Delivery
+   Lead with `RUN_ID`. Do not wait. Reason: the runtime brief does not permit
+   a wait for CI here.
 
    Write down `RUN_ID`. The Reviewer needs it.
 3. **Download the artifact.** Commands are in the `Step 3 commands` block. The
@@ -90,13 +109,24 @@ file in the checkout in the working-copy commit.
      `wc -l < LICENSE-3rdparty.csv` prints `55`.
    - Check: `jj diff --stat` shows only `LICENSE-3rdparty.csv`, with 1 line
      added and 1 line removed.
-5. **Commit and push.**
+5. **Commit, sign, and push.**
    - Write the commit message (in the `Commit message` block) to
      `../commit-msg.txt`.
    - Run `jj describe --stdin < ../commit-msg.txt`, then `jj new`.
+   - Run `jj sign -r @-`. Reason: the local setting
+     `signing.behavior = "drop"` does not sign commits, and `jj git push` does
+     not sign them.
+   - Check: `jj log -r @- --no-graph -T 'if(signature, signature.status(), "unsigned") ++ "\n"'`
+     prints `good`. If it prints something else, do not push.
+   - If `jj sign` fails: the GPG agent signs only when Romain is at the
+     machine. Run `pmset -g assertions | grep UserIsActive`.
+     - If the value is `1`: run `jj sign -r @-` again, for 3 attempts in total.
+     - If the value is `0`, or 3 attempts fail: stop. Do not push. Tell the
+       Delivery Lead that the commit cannot be signed now.
    - Run `jj bookmark set romain.marcadier/fix-docstring-parser-attribution -r @-`.
    - Run `jj git push --bookmark romain.marcadier/fix-docstring-parser-attribution`.
-     The push signs the commit.
+   - Check: `gh api "repos/DataDog/airedale/commits/$(gh pr view 80 -R DataDog/airedale --json headRefOid --jq .headRefOid)" --jq .commit.verification.verified`
+     prints `true`.
    - Update the PR description. Reason: its sentence "The draft records the
      proposed approach for review; the CSV update will follow after approval."
      is false after this commit.
@@ -106,21 +136,29 @@ file in the checkout in the working-copy commit.
         `docstring-parser` row changes, and the license stays MIT." Keep the
         other paragraphs.
      3. Run `gh pr edit 80 -R DataDog/airedale --body-file ../pr-body.md`.
-6. **Get the CI result.** Commands are in the `Step 6 commands` block.
-   - The license check must end with `success`.
-   - Then read the other checks once with `gh pr checks 80 -R DataDog/airedale`.
-   - Do not wait for `devflow/mergegate`. It is a required status that has
-     been `pending` on the draft since the PR opened
-     (`gh pr checks 80 -R DataDog/airedale --required`). It is not one of the
-     acceptance criteria, and the ship step handles it.
-7. **Hand off.** Give these values in the reply: `RUN_ID` from step 2, the new
-   head SHA, the green license-check run ID from step 6, and the output of the
-   checks in steps 4 and 6.
-8. **Before merge (workflow step "Remove the design and plan files").** After
-   the removal of `_docs/`, the license check runs again on the new head. It
-   must be green. If it is red with a new diff, repeat steps 2 to 6.
-9. **After merge (ship step, Delivery Lead).** Run the check of the
-   criterion "Main is green after merge" in `## Acceptance criteria`.
+6. **Read the CI state once. Do not wait.**
+   - Run `gh pr checks 80 -R DataDog/airedale` one time. `pending` is a normal
+     result at this point.
+   - Reason: the runtime brief does not permit `gh run watch` or a polling
+     loop. `gh pr checks --watch` does not end either, because the required
+     status `devflow/mergegate` has been `pending` on the draft since the PR
+     opened (`gh pr checks 80 -R DataDog/airedale --required`).
+7. **Hand off to the Delivery Lead.** Give these values in the reply:
+   - `RUN_ID` from step 2, and the artifact ID from step 3;
+   - the new head SHA;
+   - the outputs of the step 4 checks and of the step 5 signature checks;
+   - the output of step 6.
+8. **Verify CI (Reviewer, and the PR readiness gate).** Run the checks in
+   `## Acceptance criteria` on the current head SHA. The license check and
+   the other CI checks must be completed and green before
+   `Readiness: READY`. `devflow/mergegate` is not one of the criteria; the
+   ship step handles it. If the license check is red with a new diff, the
+   Implementer repeats steps 2 to 7.
+9. **Before merge (workflow step "Remove the design and plan files").** After
+   the removal of `_docs/`, the license check runs again on the new head. Step
+   8 applies to that head too.
+10. **After merge (ship step, Delivery Lead).** Run the check of the
+    criterion "Main is green after merge" in `## Acceptance criteria`.
 
 File that the work changes: `LICENSE-3rdparty.csv:16`, and no other file.
 
@@ -172,33 +210,14 @@ the docstring-parser row changes, and the license stays MIT.
 
 </details>
 
-<details>
-<summary>Step 6 commands</summary>
-
-```sh
-NEW_SHA=$(gh pr view 80 -R DataDog/airedale --json headRefOid --jq .headRefOid)
-NEW_RUN_ID=$(gh run list -R DataDog/airedale --workflow license-3rdparty.yml \
-  --commit "$NEW_SHA" --limit 1 --json databaseId --jq '.[0].databaseId')
-echo "NEW_RUN_ID=$NEW_RUN_ID"
-# If NEW_RUN_ID is empty, GitHub did not create the run yet:
-# run the 2 lines above again once.
-gh run watch "$NEW_RUN_ID" -R DataDog/airedale --exit-status
-gh run view "$NEW_RUN_ID" -R DataDog/airedale --json conclusion --jq .conclusion
-```
-
-Use `NEW_SHA` from GitHub, not from jj: the push signs the commit, and the
-pushed SHA is the one that CI tests. The `gh run watch` waits of this plan are
-permitted because the acceptance criteria require the CI result.
-
-</details>
-
 ## Tests
 
 - No unit test changes. Reason: no code reads `LICENSE-3rdparty.csv`. Only the
   workflow, `.github/ddla/` and `.github/dependabot.yml` mention it
   (`grep -rn LICENSE-3rdparty --include=*.py --include=*.toml --include=*.yml .`).
 - The test of this change is the CI check `verify LICENSE-3rdparty.csv`
-  (step 6). It compares the committed file with a fresh scan, byte for byte.
+  (verified in step 8). It compares the committed file with a fresh scan,
+  byte for byte.
 - The other CI jobs (`checks (format, lint)`, `test (py3.11)` to
   `test (py3.14)`, `test-windows (py3.13)`) run on each push. No local run is
   necessary, because no Python file changes.
@@ -223,7 +242,8 @@ that makes it true. The Reviewer runs each check on the current PR head
   the Implementer hand-off, and run the `Step 2 commands` from the `JOB_ID=`
   line. The last command prints only the 2 `docstring-parser` lines.
 - [ ] **CSV equals a fresh scan.** The committed CSV is the same, byte for
-  byte, as a fresh scan of the PR branch. Steps 6 and 8. Check:
+  byte, as a fresh scan of the PR branch. Step 5 pushes the file; steps 8
+  and 9 check it. Check:
   `gh run list -R DataDog/airedale --workflow license-3rdparty.yml --commit <head> --limit 1 --json conclusion --jq '.[0].conclusion'`
   prints `success`.
 - [ ] **Value matches upstream.** The copyright value matches upstream, and
@@ -232,15 +252,15 @@ that makes it true. The Reviewer runs each check on the current PR head
   prints `The MIT License (MIT)` and `Copyright (c) 2018 Laura Kurczewska`,
   and the CSV row has `['MIT']`.
 - [ ] **No other files.** No file other than `LICENSE-3rdparty.csv` changes,
-  apart from the temporary `_docs/` files. Steps 4 and 8. Check:
+  apart from the temporary `_docs/` files. Steps 4 and 9. Check:
   `gh api "repos/DataDog/airedale/compare/main...<head>" --jq '.files[].filename'`
   prints `LICENSE-3rdparty.csv`, plus `_docs/design.md` and `_docs/plan.md`
-  only before step 8.
+  only before step 9.
 - [ ] **Other CI checks green.** Format, lint, type check and tests pass.
-  Step 6. Check: `gh pr checks 80 -R DataDog/airedale` shows `pass` for
+  Step 8. Check: `gh pr checks 80 -R DataDog/airedale` shows `pass` for
   `checks (format, lint)`, the 4 `test (py3.11)` to `test (py3.14)` jobs and
   `test-windows (py3.13)`.
-- [ ] **Main is green after merge.** The `push` run on `main` passes. Step 9,
+- [ ] **Main is green after merge.** The `push` run on `main` passes. Step 10,
   by the Delivery Lead. Check:
   `gh run list -R DataDog/airedale --workflow license-3rdparty.yml --branch main --event push --limit 1 --json conclusion,headSha`
   shows `success` for the merge commit SHA.
@@ -252,16 +272,19 @@ that SHA. No adversarial review. Romain approves this plan and merges.
 ## Risks
 
 1. **Upstream edits its default branch again**, and the check is red with a
-   new diff. Reduction: step 2 uses the newest run; step 8 checks the final
-   head. If the new diff is again 1 `docstring-parser` line, repeat steps 2 to
-   6. If not, step 4 stops the work.
-2. **Another package publishes a release**, and the scan has more changed
-   rows. Reduction: step 4 stops the work before any commit.
-3. **The artifact comes from a scan that failed**, and the file is empty or
-   incomplete. Reduction: step 2 requires the `out of date` line, and step 4
-   requires exactly 55 lines.
-4. **jj records the downloaded files in the commit.** Reduction: all downloads
+   new diff. Reduction: step 2 uses the newest run, and steps 8 and 9 check
+   the final head. If the new diff is again 1 `docstring-parser` line, repeat
+   steps 2 to 7. If not, step 4 stops the work.
+2. **The scan output is not usable for this fix:** another package has a new
+   release, or the scan itself failed and the file is empty or incomplete.
+   Reduction: step 2 requires the `out of date` line, and step 4 requires a
+   4-line diff on line 16 and exactly 55 lines. Otherwise step 4 stops the
+   work before any commit.
+3. **jj records the downloaded files in the commit.** Reduction: all downloads
    go to `..`, and step 4 checks `jj diff --stat`.
+4. **The commit is pushed without a signature.** Reduction: step 5 signs with
+   `jj sign`, checks `good` before the push, and checks
+   `verification.verified` is `true` after the push.
 5. **Open pull requests stay red after merge.** Reduction: the PR description
    already says that each open pull request must update from `main`, and that
    a re-run is not sufficient. Step 5 keeps that paragraph.
