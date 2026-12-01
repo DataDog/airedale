@@ -2179,7 +2179,7 @@ FAKE_PI = textwrap.dedent(
             files[name] = handle.read()
     stdin = sys.stdin.read()
     with open(record, "w") as handle:
-        json.dump({"argv": sys.argv[1:], "agent_dir": agent_dir, "files": files, "stdin": stdin,
+        json.dump({"argv": sys.argv[1:], "agent_dir": agent_dir, "files": files, "stdin": stdin, "pid": os.getpid(),
                    "session": os.environ.get("PI_SESSION_ID"), "cwd": os.getcwd(),
                    "env_names": sorted(os.environ),
                    "secret_in_env": any("gateway-secret" in v for v in os.environ.values()),
@@ -2882,6 +2882,37 @@ class TestProcessLifecycle:
         command, _ = fake_pi(_events_tool_run(), FAKE_PI_GARBAGE="1")
         result = _run(PiRunner(cwd=tmp_path, pi_command=command))
         assert "malformed JSONL" in str(result.error)
+
+    def test_deadline_stops_pi_and_removes_agent_dir(self, tmp_path, fake_pi, monkeypatch):
+        import airedale.harness.pi as pi_module
+
+        monkeypatch.setattr(pi_module, "PI_TERMINATE_GRACE_SECONDS", 0.5)
+        command, record = fake_pi([{"type": "turn_start"}], FAKE_PI_HANG="1")
+        runner = PiRunner(cwd=tmp_path, pi_command=command)
+
+        async def scenario():
+            deadline = asyncio.timeout(None)
+
+            async def run():
+                async with deadline:
+                    await runner._run_agent(
+                        model=MODEL, system_prompt="S", user_prompt="Q", trace_headers={}, progress=None
+                    )
+
+            task = asyncio.create_task(run())
+            for _ in range(100):
+                await asyncio.sleep(0.05)
+                if record.exists():
+                    break
+            assert record.exists()
+            deadline.reschedule(asyncio.get_running_loop().time() + 0.5)
+            with pytest.raises(TimeoutError):
+                await task
+
+        asyncio.run(asyncio.wait_for(scenario(), timeout=20))
+        seen = json.loads(record.read_text())
+        assert not Path(seen["agent_dir"]).exists()
+        assert not _pid_alive(seen["pid"])
 
     def test_cancellation_stops_pi_and_removes_agent_dir(self, tmp_path, fake_pi, monkeypatch):
         import airedale.harness.pi as pi_module

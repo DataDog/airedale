@@ -14,7 +14,10 @@ global config).
 
 from __future__ import annotations
 
+import asyncio
 from types import SimpleNamespace
+
+import pytest
 
 from airedale.harness.base import AgentThought, AgentToolCall
 from airedale.harness.codex import (
@@ -23,6 +26,7 @@ from airedale.harness.codex import (
     CodexRunner,
     _codex_output_segments,
 )
+from airedale.types import ModelSpec
 
 
 def _item(**fields):
@@ -42,6 +46,41 @@ def _operator_home_with_auth(tmp_path, monkeypatch, *, with_auth: bool):
     (operator / "config.toml").write_text("[mcp_servers.leaky]\nurl = 'http://x'\n")
     monkeypatch.setenv("CODEX_HOME", str(operator))
     return operator
+
+
+class TestCodexDeadlineCancel:
+    async def test_deadline_exits_codex_context(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("OPENAI_API_KEY", "test")
+        home = tmp_path / "operator"
+        home.mkdir()
+        monkeypatch.setenv("CODEX_HOME", str(home))
+        exits = []
+
+        class Thread:
+            async def run(self, *args, **kwargs):
+                await asyncio.Event().wait()
+
+        class Client:
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                exits.append(True)
+
+            async def thread_start(self, **kwargs):
+                return Thread()
+
+        runner = CodexRunner(cwd=tmp_path, codex_factory=lambda config: Client())
+        with pytest.raises(TimeoutError):
+            async with asyncio.timeout(0.2):
+                await runner.run(
+                    model=ModelSpec.parse("openai/gpt-4o"),
+                    system_prompt="S",
+                    user_prompt="Q",
+                    prompt_version="v",
+                    harness="h",
+                )
+        assert len(exits) == 1
 
 
 class TestCodexOutputSegments:
