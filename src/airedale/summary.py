@@ -12,10 +12,15 @@ counts plus an aggregate row, keyed to :class:`UsageMetrics`.
 
 from __future__ import annotations
 
+import math
+from collections.abc import Sequence
 from dataclasses import dataclass, field
+from statistics import fmean
 from typing import Any
 
 from airedale.types import UsageMetrics, coerce_int
+
+EVALUATOR_NAMES = ("rubric_score", "decisions_rubric_score")
 
 
 @dataclass
@@ -32,6 +37,9 @@ class ExperimentSummary:
     usage: UsageMetrics = field(default_factory=UsageMetrics)
     total_latency_ms: float = 0.0
     tool_calls_total: int = 0
+    scores: list[float] = field(default_factory=list)
+    passes: int = 0
+    errors: int = 0
 
     def add_run(self, *, usage: UsageMetrics, tool_calls: int = 0, latency_ms: float = 0.0) -> None:
         """Incorporate one experiment run (one dataset row) into the cell."""
@@ -51,6 +59,48 @@ class ExperimentSummary:
         tool_calls = output.get("tool_calls") if isinstance(output, dict) else None
         tool_call_count = len(tool_calls) if isinstance(tool_calls, list) else 0
         self.add_run(usage=usage, tool_calls=tool_call_count, latency_ms=_row_latency_ms(row))
+        task_error = row.get("error")
+        if isinstance(task_error, dict) and task_error.get("message"):
+            self.errors += 1
+            return
+        evaluations = row.get("evaluations")
+        evaluation = (
+            next((evaluations[name] for name in EVALUATOR_NAMES if name in evaluations), None)
+            if isinstance(evaluations, dict)
+            else None
+        )
+        if not isinstance(evaluation, dict) or evaluation.get("error"):
+            self.errors += 1
+            return
+        value = evaluation.get("value")
+        if isinstance(value, bool) or not isinstance(value, int | float) or not math.isfinite(value):
+            self.errors += 1
+            return
+        self.scores.append(float(value))
+        if evaluation.get("assessment") == "pass":
+            self.passes += 1
+
+
+def hoeffding_interval(scores: Sequence[float]) -> tuple[float, float] | None:
+    """Return the Hoeffding interval for two or more scores."""
+    if len(scores) < 2:
+        return None
+    mean = fmean(scores)
+    half_width = math.sqrt(math.log(40) / (2 * len(scores)))
+    return max(0.0, mean - half_width), min(1.0, mean + half_width)
+
+
+def total_score(cells: Sequence[ExperimentSummary]) -> tuple[float | None, tuple[float, float] | None, int]:
+    """Return the equally weighted cell mean, its interval, and the cell count."""
+    scored = [cell for cell in cells if cell.scores]
+    count = len(scored)
+    if not count:
+        return None, None, 0
+    mean = fmean(fmean(cell.scores) for cell in scored)
+    if sum(len(cell.scores) for cell in scored) < 2:
+        return mean, None, count
+    half_width = math.sqrt(math.log(40) / 2 * sum(1 / len(cell.scores) for cell in scored) / count**2)
+    return mean, (max(0.0, mean - half_width), min(1.0, mean + half_width)), count
 
 
 def _row_output(row: dict[str, Any]) -> dict[str, Any]:
@@ -112,74 +162,90 @@ def _fmt_duration(ms: float) -> str:
     return f"{ms:.0f}ms"
 
 
-def print_summary(summaries: list[ExperimentSummary]) -> None:
-    """Print a per-cell and aggregate token/latency/tool-call table."""
+def render_summary(summaries: list[ExperimentSummary]) -> list[str]:
+    """Return the table, legend, and warnings for the experiment cells."""
     if not summaries:
-        return
-
-    columns = (
-        ("Model", 24),
-        ("Scenario", 16),
-        ("Task", 18),
-        ("Runs", 5),
-        ("Input", 9),
-        ("Output", 9),
-        ("Total", 9),
-        ("CacheR", 9),
-        ("CacheW", 9),
-        ("Tools", 6),
-        ("Latency", 9),
+        return []
+    headers = (
+        "Model",
+        "Scenario",
+        "Task",
+        "Runs",
+        "Score",
+        "95% CI",
+        "Pass",
+        "Errors",
+        "Latency",
+        "Input",
+        "Output",
+        "Total",
+        "CacheR",
+        "CacheW",
+        "Tools",
     )
-    header = "  ".join(f"{name:<{width}}" for name, width in columns)
-    sep = "=" * len(header)
-    thin = "-" * len(header)
-
-    print(f"\n{sep}")
-    print("  EXPERIMENT SUMMARY - Token Usage / Latency / Tool Calls")
-    print(sep)
-    print(header)
-    print(thin)
-
     aggregate = UsageMetrics()
-    total_runs = 0
-    total_tool_calls = 0
-    total_latency_ms = 0.0
     for summary in summaries:
-        print(_format_row(columns, summary))
         aggregate.add(summary.usage)
-        total_runs += summary.num_runs
-        total_tool_calls += summary.tool_calls_total
-        total_latency_ms += summary.total_latency_ms
-
-    print(thin)
-    total_row = ExperimentSummary(
+    total = ExperimentSummary(
         experiment_name="TOTAL",
         model="TOTAL",
         scenario="",
         task="",
-        num_runs=total_runs,
+        num_runs=sum(s.num_runs for s in summaries),
         usage=aggregate,
-        total_latency_ms=total_latency_ms,
-        tool_calls_total=total_tool_calls,
+        total_latency_ms=sum(s.total_latency_ms for s in summaries),
+        tool_calls_total=sum(s.tool_calls_total for s in summaries),
+        passes=sum(s.passes for s in summaries),
+        errors=sum(s.errors for s in summaries),
     )
-    print(_format_row(columns, total_row))
-    print(f"{sep}\n")
+    score, interval, count = total_score(summaries)
+    rows = [_summary_values(s, fmean(s.scores) if s.scores else None, hoeffding_interval(s.scores)) for s in summaries]
+    rows.append(_summary_values(total, score, interval))
+    widths = [max(len(value) for value in values) for values in zip(headers, *rows)]
+
+    def format_row(values: Sequence[str]) -> str:
+        return "  ".join(f"{value:<{width}}" for value, width in zip(values, widths)).rstrip()
+
+    header = format_row(headers)
+    sep = "=" * len(header)
+    thin = "-" * len(header)
+    lines = ["", sep, "  EXPERIMENT SUMMARY", sep, header, thin]
+    lines.extend(format_row(values) for values in rows[:-1])
+    lines.extend([thin, format_row(rows[-1]), sep])
+    lines.append("Score: mean of runs without errors. 95% CI: Hoeffding interval, assumes independent runs.")
+    lines.append("Pass: passed runs / all runs. Latency: mean per run. TOTAL: same weight for each cell with a score.")
+    if count < len(summaries):
+        lines.append(f"TOTAL Score covers {count} of {len(summaries)} cells.")
+    lines.extend(f"warning: {s.model} / {s.scenario} / {s.task}: {s.warning}" for s in summaries if s.warning)
+    return lines
 
 
-def _format_row(columns: tuple[tuple[str, int], ...], summary: ExperimentSummary) -> str:
+def _summary_values(
+    summary: ExperimentSummary, score: float | None, interval: tuple[float, float] | None
+) -> tuple[str, ...]:
     usage = summary.usage
     total = usage.total_tokens or usage.input_tokens + usage.output_tokens
-    values = (
-        summary.model,
-        summary.scenario,
-        summary.task,
+    return (
+        summary.model[:24],
+        summary.scenario[:16],
+        summary.task[:18],
         str(summary.num_runs),
+        f"{score:.2f}" if score is not None else "-",
+        f"{interval[0]:.2f}-{interval[1]:.2f}" if interval is not None else "-",
+        f"{summary.passes}/{summary.num_runs}",
+        str(summary.errors),
+        _fmt_duration(summary.total_latency_ms / summary.num_runs) if summary.num_runs else "-",
         _fmt_tokens(usage.input_tokens),
         _fmt_tokens(usage.output_tokens),
         _fmt_tokens(total),
         _fmt_tokens(usage.cache_read_input_tokens),
         _fmt_tokens(usage.cache_write_input_tokens),
         str(summary.tool_calls_total),
-        _fmt_duration(summary.total_latency_ms),
     )
-    return "  ".join(f"{str(value)[:width]:<{width}}" for value, (_, width) in zip(values, columns))
+
+
+def print_summary(summaries: list[ExperimentSummary]) -> None:
+    """Print the experiment summary."""
+    lines = render_summary(summaries)
+    if lines:
+        print("\n".join(lines))
