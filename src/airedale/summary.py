@@ -27,6 +27,7 @@ class ExperimentSummary:
     scenario: str
     task: str
     experiment_url: str = ""
+    warning: str | None = None
     num_runs: int = 0
     usage: UsageMetrics = field(default_factory=UsageMetrics)
     total_latency_ms: float = 0.0
