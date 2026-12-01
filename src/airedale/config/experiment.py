@@ -484,9 +484,15 @@ def _resolve_mcp_server_names(
 
 
 def _parse_timeout_seconds(value: object, where: str) -> float:
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ConfigError(f"{where} timeout_seconds must be a finite number greater than 0")
-    return float(value)
+    try:
+        seconds = float(value)
+    except OverflowError:
+        raise ConfigError(f"{where} timeout_seconds must be a finite number greater than 0") from None
+    if not math.isfinite(seconds) or seconds <= 0:
+        raise ConfigError(f"{where} timeout_seconds must be a finite number greater than 0")
+    return seconds
 
 
 def _parse_scenario(

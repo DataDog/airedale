@@ -71,15 +71,16 @@ class TestCodexDeadlineCancel:
                 return Thread()
 
         runner = CodexRunner(cwd=tmp_path, codex_factory=lambda config: Client())
-        with pytest.raises(TimeoutError):
-            async with asyncio.timeout(0.2):
-                await runner.run(
-                    model=ModelSpec.parse("openai/gpt-4o"),
-                    system_prompt="S",
-                    user_prompt="Q",
-                    prompt_version="v",
-                    harness="h",
-                )
+        async with asyncio.timeout(20):
+            with pytest.raises(TimeoutError):
+                async with asyncio.timeout(0.2):
+                    await runner.run(
+                        model=ModelSpec.parse("openai/gpt-4o"),
+                        system_prompt="S",
+                        user_prompt="Q",
+                        prompt_version="v",
+                        harness="h",
+                    )
         assert len(exits) == 1
 
 

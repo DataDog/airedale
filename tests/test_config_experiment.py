@@ -60,13 +60,13 @@ class TestTimeoutSeconds:
         config = MINIMAL.replace("[scenarios.default]", f"[scenarios.default]\ntimeout_seconds = {value}")
         assert load_experiment(write_toml(tmp_path, config)).scenarios[0].timeout_seconds == float(value)
 
-    @pytest.mark.parametrize("value", ["0", "-1", "true", '"600"', "inf", "nan"])
+    @pytest.mark.parametrize("value", ["0", "-1", "true", '"600"', "inf", "nan", "9" * 400, "-" + "9" * 400])
     def test_invalid_value_in_defaults_is_rejected(self, tmp_path, value):
         config = MINIMAL.replace("[scenarios.default]", f"[defaults]\ntimeout_seconds = {value}\n\n[scenarios.default]")
         with pytest.raises(ConfigError, match=r"\[defaults\] timeout_seconds"):
             load_experiment(write_toml(tmp_path, config))
 
-    @pytest.mark.parametrize("value", ["0", "-1", "true", '"600"', "inf", "nan"])
+    @pytest.mark.parametrize("value", ["0", "-1", "true", '"600"', "inf", "nan", "9" * 400, "-" + "9" * 400])
     def test_invalid_value_in_scenario_is_rejected(self, tmp_path, value):
         config = MINIMAL.replace("[scenarios.default]", f"[scenarios.default]\ntimeout_seconds = {value}")
         with pytest.raises(ConfigError, match="Scenario 'default' timeout_seconds"):

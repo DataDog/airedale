@@ -332,11 +332,12 @@ class TestClaudeDeadlineCancel:
 
         monkeypatch.setitem(_claude_runner.__globals__, "_FakeTransport", HangingTransport)
         runner, transport = _claude_runner(tmp_path, path=path)
-        with pytest.raises(TimeoutError):
-            async with asyncio.timeout(0.2):
-                await runner.run(
-                    model=ANTHROPIC_MODEL, system_prompt="S", user_prompt="Q", prompt_version="v", harness="h"
-                )
+        async with asyncio.timeout(20):
+            with pytest.raises(TimeoutError):
+                async with asyncio.timeout(0.2):
+                    await runner.run(
+                        model=ANTHROPIC_MODEL, system_prompt="S", user_prompt="Q", prompt_version="v", harness="h"
+                    )
         assert isinstance(transport, HangingTransport)
         assert transport.close_calls == 1
         assert list(private_report_dir.glob("claude-run-*.log")) == []
