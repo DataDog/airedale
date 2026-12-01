@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import itertools
+from typing import Any, cast
 
 import pytest
 
@@ -15,7 +16,7 @@ def cell(name="model"):
     return ExperimentSummary(experiment_name=name, model=name, scenario="scenario", task="task")
 
 
-def row(value=0.5, assessment="fail", *, name="rubric_score", error=None, task_error=None, latency=1000):
+def row(value=0.5, assessment: str | None = "fail", *, name="rubric_score", error=None, task_error=None, latency=1000):
     return {
         "error": {"message": task_error} if task_error else {},
         "evaluations": {name: {"value": value, "assessment": assessment, "error": error}},
@@ -262,7 +263,9 @@ class TestIssueReproduction:
         from airedale.experiment import ExperimentRunSummary, _collect_rows, _to_experiment_summaries
 
         rows = [row(v, assessment=None, latency=2000) for v in [1.0, 0.0, 0.5]]
-        result = Experiment._build_result([ExperimentRun(_ExperimentRunInfo(i), {}, [r]) for i, r in enumerate(rows)])
+        result = Experiment._build_result(
+            [ExperimentRun(_ExperimentRunInfo(i), {}, cast("Any", [r])) for i, r in enumerate(rows)]
+        )
         collected, warning = _collect_rows(result)
         summary = ExperimentRunSummary("x", "", "model", "scenario", "task", rows=collected, row_warning=warning)
         print_summary(_to_experiment_summaries([summary]))

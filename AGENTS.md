@@ -498,7 +498,7 @@ src/airedale/
   dataset.py             build/sync an LLMObs Dataset from tasks; single-record views
   experiment.py          build & run the matrix; parallelism; ties harness+scoring+dataset together
   progress.py            console/rich progress display
-  summary.py             post-run token/latency summary table
+  summary.py             post-run summary table: score, interval, pass, errors, latency, tokens
 ```
 
 ### Source of truth for the proven implementation

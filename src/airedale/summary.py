@@ -5,20 +5,22 @@
 """Post-run summary table for the evaluation matrix.
 
 One :class:`ExperimentSummary` is accumulated per ``(model, scenario, task)``
-cell from the experiment rows. :func:`print_summary` renders a per-cell table of
-token usage (input/output/total, cache read/write), latency, and tool-call
-counts plus an aggregate row, keyed to :class:`UsageMetrics`.
+cell from the experiment rows. :func:`print_summary` renders scores, intervals,
+pass and error counts, mean latency, token usage, and tool calls for each cell
+and for the aggregate.
 """
 
 from __future__ import annotations
 
 import math
-from collections.abc import Sequence
 from dataclasses import dataclass, field
 from statistics import fmean
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from airedale.types import UsageMetrics, coerce_int
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
 
 EVALUATOR_NAMES = ("rubric_score", "decisions_rubric_score")
 
