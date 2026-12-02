@@ -135,7 +135,7 @@ jobs:
           # Make sure this is cleaned up even if the script fails.
           trap 'rm -f mirrors.json' EXIT
 
-          "${DDLA}" generate-sbom ${FLAGS} --log-level DEBUG --use-mirrors=mirrors.json "${REPO_URL}" > ddla-output.csv
+          "${DDLA}" generate-sbom ${FLAGS} --use-mirrors=mirrors.json "${REPO_URL}" > ddla-output.csv
 
           if ! cmp -s LICENSE-3rdparty.csv ddla-output.csv; then
             echo "::error::LICENSE-3rdparty.csv is out of date."
