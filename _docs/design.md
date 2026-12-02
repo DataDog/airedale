@@ -1,20 +1,12 @@
-# Design — revision 2
-
-### Changes from revision 1
-
-- The document now describes the design first (problem, flow, interfaces, edge cases), and the decision log is gone.
-- A flowchart shows where the new check goes in `run_experiments`.
-- The three decisions are now one short table.
-- The exit-code risk is corrected: today the exit code is `0`, or `1` with `--fail-fast`. The README must document the change to `2` (PR review comment on the risk text).
-- The sections for constraints, changes and review requirements are merged into the design and into the verification.
-
-Tier: `Small`.
+# Pre-matrix Codex effort validation
 
 ## Problem and goal
 
 Today Airedale checks the Codex `effort` value only inside each Codex run (`CodexRunner._check_before_probe`, `src/airedale/harness/codex.py:281-282`). So an unsupported value is found after LLM Observability, the dataset and the managed MCP servers have started, and each Codex cell then fails, one at a time. The goal: refuse the experiment before anything starts, with one configuration error that names the scenario and the model to fix.
 
 ## Proposed design
+
+The design adds one check at the start of `run_experiments`, and one function that tells which engine runs a cell. The other steps of a run do not change.
 
 ### Flow of `run_experiments`
 
@@ -36,11 +28,11 @@ flowchart TD
     class C new
 ```
 
-Only the green step is new. The other steps and their order do not change.
+The check comes after the matrix is built, because it needs the selected `(model, scenario)` pairs. It comes before the `--dry-run` return, because it reads no file, process or network, and users run `--dry-run` to check a configuration: a matrix that cannot run must not pass a dry run. The Pi check stays at its current place after `--dry-run`, because it reads the file system (skill directories).
 
-### Interfaces
+### Engine selection: `runner_engine`
 
-In `src/airedale/harness/__init__.py`:
+Today only `create_runner` knows which engine runs a cell: Pi when `harness = "pi"`, else Claude for an `anthropic/` model and Codex for the other models. The new check needs the same answer. So the rule moves into one function in `src/airedale/harness/__init__.py`, and `create_runner` and the check both call it. This way the two cannot select different engines, and a future change to the rule (for example, a new provider) changes both.
 
 ```python
 Engine = Literal["pi", "claude", "codex"]
@@ -51,8 +43,15 @@ def runner_engine(model: ModelSpec, scenario: ScenarioConfig) -> Engine:
     if scenario.harness == HARNESS_PI:
         return "pi"
     return "claude" if model.provider == "anthropic" else "codex"
+```
 
+`create_runner` calls `runner_engine` once and selects its branch from the result. It returns the same runners, with the same arguments, as today.
 
+### The check: `check_cell_for_codex`
+
+The check is in the same file. It does nothing for a cell that is not a Codex cell. For a Codex cell, it calls `codex_effort` (`src/airedale/harness/codex.py:123-128`), so the list of accepted values stays in one place. It adds the scenario name and the model label to the message, so the user knows what to fix.
+
+```python
 def check_cell_for_codex(model: ModelSpec, scenario: ScenarioConfig) -> None:
     """Raise ConfigError when a Codex cell has an unsupported effort. Other engines: nothing to check."""
     if runner_engine(model, scenario) != "codex":
@@ -65,20 +64,31 @@ def check_cell_for_codex(model: ModelSpec, scenario: ScenarioConfig) -> None:
         ) from error
 ```
 
-- **`create_runner`** calls `runner_engine` once and selects its branch from the result. It returns the same runners, with the same arguments, as today.
-- **`run_experiments`** (`src/airedale/experiment.py`) calls the check after it builds the matrix (`:129-134`) and before `if dry_run:` (`:136`):
+`run_experiments` (`src/airedale/experiment.py`) calls the check after it builds the matrix (`:129-134`) and before `if dry_run:` (`:136`). It checks the same pairs as the matrix, and the first unsupported cell stops the experiment:
 
-  ```python
-  if selected_tasks:  # the same pairs as the matrix
-      for model in selected_models:
-          for scenario in selected_scenarios:
-              check_cell_for_codex(model, scenario)
-  ```
+```python
+if selected_tasks:  # the same pairs as the matrix
+    for model in selected_models:
+        for scenario in selected_scenarios:
+            check_cell_for_codex(model, scenario)
+```
 
-- **Error contract:** `ConfigError` is a subclass of `ValueError`. The CLI prints `error: <message>` and returns `2` (`src/airedale/cli.py:152-153`). The first unsupported cell stops the experiment. Example message: `Scenario 'apm' cannot run with Codex for model 'openai/gpt-5.5': unsupported Codex effort 'bogus' (expected one of: none, minimal, low, medium, high, xhigh, max, ultra)`.
-- **Docs:** `AGENTS.md` gets one line next to "Pi checks before managed servers" (`:716`). The `effort` rows of `README.md` (`:257`, `:273`) say that an unsupported Codex value stops the experiment before it starts (exit code `2`, also with `--dry-run`).
+### Error contract
 
-### Edge cases and invariants
+The check raises `ConfigError`, because an unsupported `effort` is a mistake in the configuration file. The CLI already maps `ConfigError` to exit code `2`, the code of all other configuration mistakes (bad TOML, unknown key, unknown harness; `src/airedale/cli.py:152-153`). So a script can tell a bad configuration (`2`) from a failed run (`1`). `ConfigError` is a subclass of `ValueError`, so code that catches `ValueError` still catches it.
+
+The CLI prints `error: <message>`. Example:
+
+```text
+error: Scenario 'apm' cannot run with Codex for model 'openai/gpt-5.5': unsupported Codex effort 'bogus' (expected one of: none, minimal, low, medium, high, xhigh, max, ultra)
+```
+
+### Documentation
+
+- `AGENTS.md`: one line next to "Pi checks before managed servers" (`:716`).
+- `README.md`: the `effort` rows (`:257`, `:273`) say that an unsupported Codex value stops the experiment before it starts (exit code `2`, also with `--dry-run`).
+
+## Edge cases and invariants
 
 - **Pairs that a filter removes** (`--model`, `--scenario`, `--task`): not checked, because they do not run.
 - **Empty matrix** (no task selected): nothing is checked, and `run_experiments` returns as it does today.
@@ -87,14 +97,6 @@ def check_cell_for_codex(model: ModelSpec, scenario: ScenarioConfig) -> None:
 - **`CodexRunner._check_before_probe` stays.** Code that builds a `CodexRunner` directly still gets a `ValueError` for each run.
 - **One rule for the engine:** `create_runner` and `check_cell_for_codex` have no engine condition of their own. Both use `runner_engine`.
 - **No change** to `CODEX_EFFORTS`, `codex_effort` or `check_scenario_for_pi`.
-
-## Key decisions
-
-| Decision | Choice | Reason |
-|----------|--------|--------|
-| Error type | `ConfigError` (exit code `2`) | An unsupported `effort` is a configuration mistake, and `2` is the exit code of all other configuration mistakes. |
-| Place relative to `--dry-run` | Before the `--dry-run` return | The check reads no file, process or network, and users run `--dry-run` to check a configuration. |
-| Engine selection | Shared `runner_engine` function | The rule is in one place, so the check and `create_runner` cannot select different engines. |
 
 ## Verification and scope
 
