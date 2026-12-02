@@ -279,8 +279,9 @@ generated file, `[docs]` `CONTRIBUTING.md`.
   `CONTRIBUTING.md`, and few mappings (only packages that drift).
 - **The tool upgrade changes other CSV rows.** Mitigation: the CSV comes from
   CI, and each changed row is listed with its reason in the pull request.
-- **The upstream tag moves or is deleted.** The clone fails, and the check is
-  red with a clear error. This is better than a silent change.
+- **The upstream tag is deleted or moved.** A deleted tag makes the clone
+  fail. A moved tag can silently change the scanned source; the CSV check
+  detects it only if the resulting attribution changes.
 - **Conflict with airedale#80 on `LICENSE-3rdparty.csv`.** Mitigation: close
   #80, or take the CSV from CI again after a merge with `main`.
 
