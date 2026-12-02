@@ -18,6 +18,7 @@ import asyncio
 from types import SimpleNamespace
 
 import pytest
+from openai_codex.errors import CodexError, InvalidRequestError
 
 from airedale.harness.base import AgentThought, AgentToolCall
 from airedale.harness.codex import (
@@ -112,6 +113,64 @@ class TestCodexTurnReader:
     def test_missing_completion_fails(self, fake_codex):
         with pytest.raises(RuntimeError, match="turn completed event not received"):
             asyncio.run(read_codex_turn(fake_codex.handle, max_turns=None, drain_seconds=0))
+
+
+def _usage_event(total, *, input_tokens=0, output_tokens=0):
+    total_usage = SimpleNamespace(total_tokens=total, input_tokens=input_tokens, output_tokens=output_tokens)
+    return _event("thread/tokenUsage/updated", turn_id="turn-1", token_usage=SimpleNamespace(total=total_usage))
+
+
+class TestCodexTurnCap:
+    def test_cap_interrupts_and_fails(self, fake_codex, tmp_path):
+        fake_codex.handle.events = [_usage_event(n) for n in (1, 2, 3)] + [_completed("interrupted")]
+        result = _run_fake(CodexRunner(cwd=tmp_path, max_turns=2, codex_factory=fake_codex.factory))
+        assert str(result.error) == "codex exceeded max_turns=2"
+        assert fake_codex.handle.interrupts == 1
+
+    def test_interrupt_race_with_completed_turn(self, fake_codex):
+        fake_codex.handle.interrupt_error = InvalidRequestError(-32600, "no active turn")
+        fake_codex.handle.events = [_usage_event(n) for n in (1, 2, 3)] + [_completed()]
+        result = asyncio.run(read_codex_turn(fake_codex.handle, max_turns=2, drain_seconds=1))
+        assert result.cap_exceeded and result.status == "completed"
+        assert result.model_requests == 3
+
+    def test_other_interrupt_error_stops_at_once(self, fake_codex):
+        fake_codex.handle.interrupt_error = CodexError("boom")
+        fake_codex.handle.events = [_usage_event(n) for n in (1, 2, 3)] + [_completed()]
+        result = asyncio.run(read_codex_turn(fake_codex.handle, max_turns=2, drain_seconds=30))
+        assert result.cap_exceeded and result.status is None
+
+    def test_no_completion_after_interrupt(self, fake_codex):
+        async def stream():
+            for n in (1, 2, 3):
+                yield _usage_event(n)
+            await asyncio.Event().wait()
+
+        fake_codex.handle.stream = stream
+        result = asyncio.run(read_codex_turn(fake_codex.handle, max_turns=2, drain_seconds=0.05))
+        assert result.cap_exceeded and result.status is None
+
+    def test_duplicate_usage_counts_once(self, fake_codex):
+        fake_codex.handle.events = [_usage_event(1), _usage_event(1), _completed()]
+        result = asyncio.run(read_codex_turn(fake_codex.handle, max_turns=2, drain_seconds=1))
+        assert result.model_requests == 1
+
+    def test_usage_without_total_tokens(self, fake_codex):
+        fake_codex.handle.events = [_usage_event(0, input_tokens=n, output_tokens=1) for n in (1, 2, 3)] + [
+            _completed()
+        ]
+        result = asyncio.run(read_codex_turn(fake_codex.handle, max_turns=2, drain_seconds=1))
+        assert result.model_requests == 3 and result.cap_exceeded
+
+    def test_under_the_cap(self, fake_codex):
+        fake_codex.handle.events = [_usage_event(1), _usage_event(2), _completed()]
+        result = asyncio.run(read_codex_turn(fake_codex.handle, max_turns=2, drain_seconds=1))
+        assert not result.cap_exceeded and fake_codex.handle.interrupts == 0
+
+    def test_no_cap(self, fake_codex):
+        fake_codex.handle.events = [_usage_event(n) for n in range(1, 6)] + [_completed()]
+        result = asyncio.run(read_codex_turn(fake_codex.handle, max_turns=None, drain_seconds=1))
+        assert result.model_requests == 5 and fake_codex.handle.interrupts == 0
 
 
 class TestCodexOutputSegments:

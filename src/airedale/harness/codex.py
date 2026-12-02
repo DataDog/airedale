@@ -48,6 +48,7 @@ auth headers on the model API itself may not be fully supported.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 import shutil
@@ -56,6 +57,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from openai_codex import ApprovalMode, AsyncCodex, CodexConfig, Sandbox
+from openai_codex.errors import CodexError, InvalidRequestError
 
 from airedale.harness.base import (
     AgentOutputSegment,
@@ -95,6 +97,7 @@ CODEX_GATEWAY_PROVIDER_ID = "dd_ai_devx_gateway"
 CODEX_BUILTIN_TOOLS: tuple[str, ...] = ("shell", "apply_patch", "update_plan", "web_search")
 # Per-run isolated CODEX_HOME directory name (staged under the run cwd).
 ISOLATED_CODEX_HOME_DIRNAME = ".dd-ai-devx-codex-home"
+INTERRUPT_DRAIN_SECONDS = 30.0
 
 
 @dataclass
@@ -110,20 +113,44 @@ class CodexTurnOutcome:
 async def read_codex_turn(handle: Any, *, max_turns: int | None, drain_seconds: float) -> CodexTurnOutcome:
     outcome = CodexTurnOutcome()
     stream = handle.stream()
+    last_total = 0
+    deadline = None
     try:
-        async for event in stream:
+        while True:
+            try:
+                if deadline is None:
+                    event = await anext(stream)
+                else:
+                    remaining = max(0.0, deadline - asyncio.get_running_loop().time())
+                    event = await asyncio.wait_for(anext(stream), timeout=remaining)
+            except (StopAsyncIteration, TimeoutError):
+                break
             payload = event.payload
             if event.method == "item/completed" and getattr(payload, "turn_id", None) == handle.id:
                 outcome.items.append(payload.item)
             elif event.method == "thread/tokenUsage/updated" and getattr(payload, "turn_id", None) == handle.id:
                 outcome.usage = payload.token_usage
+                total = UsageMetrics.from_codex(outcome.usage).total_tokens
+                if total > last_total:
+                    outcome.model_requests += 1
+                    last_total = total
+                if max_turns is not None and outcome.model_requests > max_turns and not outcome.cap_exceeded:
+                    outcome.cap_exceeded = True
+                    try:
+                        await handle.interrupt()
+                    except InvalidRequestError:
+                        pass
+                    except CodexError as exc:
+                        logger.warning("Codex interrupt failed: %s", exc)
+                        break
+                    deadline = asyncio.get_running_loop().time() + drain_seconds
             elif event.method == "turn/completed" and getattr(payload.turn, "id", None) == handle.id:
                 outcome.status = _enum_value(payload.turn.status)
                 error = getattr(payload.turn, "error", None)
                 outcome.error_message = getattr(error, "message", None)
     finally:
         await stream.aclose()
-    if outcome.status is None:
+    if outcome.status is None and not outcome.cap_exceeded:
         raise RuntimeError("turn completed event not received")
     return outcome
 
@@ -222,10 +249,15 @@ class CodexRunner(DecoratorSpanAgentRunner):
                 model=model.name,
                 sandbox=Sandbox.read_only,
             )
-            result = await read_codex_turn(handle, max_turns=None, drain_seconds=0)
-        if result.status == "failed":
+            result = await read_codex_turn(handle, max_turns=self.max_turns, drain_seconds=INTERRUPT_DRAIN_SECONDS)
+        if result.cap_exceeded:
+            error = RuntimeError(f"codex exceeded max_turns={self.max_turns}")
+        elif result.status == "failed":
             raise RuntimeError(result.error_message or "turn failed with status failed")
-        error = RuntimeError("codex turn interrupted") if result.status == "interrupted" else None
+        elif result.status == "interrupted":
+            error = RuntimeError("codex turn interrupted")
+        else:
+            error = None
         answer = str(_codex_final_answer(result.items) or "Codex did not produce a final response.")
         usage = UsageMetrics.from_codex(result.usage)
         segments = _codex_output_segments(result.items)

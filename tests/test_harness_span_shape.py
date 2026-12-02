@@ -348,6 +348,45 @@ def span_tree(monkeypatch, llmobs):
     return events
 
 
+class TestCodexRunSpans:
+    def test_cap_keeps_partial_transcript(self, span_tree, llmobs, fake_codex, tmp_path):
+        import asyncio
+        from types import SimpleNamespace
+
+        from airedale.harness.codex import CodexRunner
+
+        item = SimpleNamespace(
+            type="commandExecution",
+            id="cmd",
+            command="ls",
+            cwd="/w",
+            aggregated_output="ok",
+            exit_code=0,
+            status="completed",
+        )
+        fake_codex.handle.events = [
+            SimpleNamespace(method="item/completed", payload=SimpleNamespace(turn_id="turn-1", item=item)),
+            *[
+                SimpleNamespace(
+                    method="thread/tokenUsage/updated",
+                    payload=SimpleNamespace(
+                        turn_id="turn-1", token_usage=SimpleNamespace(total=SimpleNamespace(total_tokens=n))
+                    ),
+                )
+                for n in (1, 2, 3)
+            ],
+            SimpleNamespace(
+                method="turn/completed",
+                payload=SimpleNamespace(turn=SimpleNamespace(id="turn-1", status="interrupted")),
+            ),
+        ]
+        runner = CodexRunner(cwd=tmp_path, max_turns=2, codex_factory=fake_codex.factory)
+        with pytest.raises(RuntimeError, match="codex exceeded max_turns=2"):
+            asyncio.run(runner.run(model=MODEL, system_prompt="S", user_prompt="Q", prompt_version="v", harness="h"))
+        assert ("tool:shell", "agent") in span_tree
+        assert any("ls" in str(annotation) for annotation in llmobs.annotations)
+
+
 class TestDefaultRunPath:
     def test_single_llm_span_then_tool_spans(self, span_tree, llmobs):
         import asyncio
