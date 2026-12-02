@@ -16,15 +16,11 @@ name = "airedale-ddla"
 version = "0"
 source = { virtual = "." }
 dependencies = [
-    { name = "dd-license-attribution" },
-    { name = "pluggy" },
+    { name = "datadog-license-attribution" },
 ]
 
 [package.metadata]
-requires-dist = [
-    { name = "dd-license-attribution", git = "https://github.com/DataDog/dd-license-attribution.git?rev=3dc43233d9752e0be4f1cdcf92f4b0bc5cc638ac" },
-    { name = "pluggy", specifier = "<1.7" },
-]
+requires-dist = [{ name = "datadog-license-attribution", specifier = ">=0.10.1" }]
 
 [[package]]
 name = "annotated-doc"
@@ -392,21 +388,27 @@ wheels = [
 ]
 
 [[package]]
-name = "dd-license-attribution"
-version = "0.5.0"
-source = { git = "https://github.com/DataDog/dd-license-attribution.git?rev=3dc43233d9752e0be4f1cdcf92f4b0bc5cc638ac#3dc43233d9752e0be4f1cdcf92f4b0bc5cc638ac" }
+name = "datadog-license-attribution"
+version = "0.10.1"
+source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "agithub" },
     { name = "anthropic" },
     { name = "giturlparse" },
     { name = "license-expression" },
     { name = "openai" },
+    { name = "packaging" },
+    { name = "pluggy" },
     { name = "pytz" },
     { name = "requests" },
     { name = "scancode-toolkit" },
     { name = "semver" },
     { name = "spdx-tools" },
     { name = "typer" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/34/b4/a73c864d92fde62eaf69a44497394eaa4a941e0935d8140875ca004fd92c/datadog_license_attribution-0.10.1.tar.gz", hash = "sha256:68cc255810e98ec54013d2883c552b19384202ee30f659321cc22ecef7101e0c", size = 133242, upload-time = "2026-11-19T14:29:10.756Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/09/02/20909fabe1bb460217fc51596993745a751b11886017afcfd50372b033d4/datadog_license_attribution-0.10.1-py3-none-any.whl", hash = "sha256:aadbd16363078d274d312b1be69ca2e378bc14c9031b6f70cece9c1c89c87734", size = 146781, upload-time = "2026-11-19T14:29:09.459Z" },
 ]
 
 [[package]]
@@ -1440,7 +1442,7 @@ wheels = [
 
 [[package]]
 name = "typer"
-version = "0.27.3"
+version = "0.27.2"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "annotated-doc" },
@@ -1448,9 +1450,9 @@ dependencies = [
     { name = "rich" },
     { name = "shellingham" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/03/51/d33db42cc72ffd8c30777547b42d01f0cbf9d95a770457698d0174b3ed71/typer-0.27.3.tar.gz", hash = "sha256:d0396f770a560ab1b0a8504e13b5f254b728cedb05c61cf0359e944e50ce8901", size = 205303, upload-time = "2026-10-06T17:24:16.61Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/16/f7/57713ba479fd405eb76de31404b2c744c289e336b2d999511ebf51e496f7/typer-0.27.2.tar.gz", hash = "sha256:269b7eb9d3c202ca84b4bc9618cb04ebb43d3d4d1e567e4c768607232c05f945", size = 204045, upload-time = "2026-08-28T10:26:55.046Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/07/ea/2e31b67051e91a133189e9c000c222502ddc6969856416de0d095de4c0b0/typer-0.27.3-py3-none-any.whl", hash = "sha256:e50022f28b82a86313e54501317a1db64bf8f8d036ff8cfe5ca7e47675454aff", size = 123312, upload-time = "2026-10-06T17:24:15.054Z" },
+    { url = "https://files.pythonhosted.org/packages/dc/bf/205d0004930ede8f542fb58f601526fccf4ae7626075ca1e6c4de5d3d652/typer-0.27.2-py3-none-any.whl", hash = "sha256:b3a5fc4342d5fc8fda8fc3010b1cf117e9249aab7fae800c2eff62fd3842d97d", size = 123130, upload-time = "2026-08-28T10:26:53.752Z" },
 ]
 
 [[package]]
