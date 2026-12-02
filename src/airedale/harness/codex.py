@@ -58,6 +58,7 @@ from typing import TYPE_CHECKING, Any
 
 from openai_codex import ApprovalMode, AsyncCodex, CodexConfig, Sandbox
 from openai_codex.errors import CodexError, InvalidRequestError
+from openai_codex.types import ReasoningEffort
 
 from airedale.harness.base import (
     AgentOutputSegment,
@@ -81,6 +82,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 SDK_NAME = "openai-codex"
+CODEX_EFFORTS: tuple[str, ...] = ("none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra")
 # Framework label surfaced in the agent-span manifest (mirrors the Claude path's
 # "Claude Agent SDK").
 CODEX_FRAMEWORK = "OpenAI Codex"
@@ -98,6 +100,14 @@ CODEX_BUILTIN_TOOLS: tuple[str, ...] = ("shell", "apply_patch", "update_plan", "
 # Per-run isolated CODEX_HOME directory name (staged under the run cwd).
 ISOLATED_CODEX_HOME_DIRNAME = ".dd-ai-devx-codex-home"
 INTERRUPT_DRAIN_SECONDS = 30.0
+
+
+def codex_effort(effort: str | None) -> ReasoningEffort | None:
+    if effort is None:
+        return None
+    if effort not in CODEX_EFFORTS:
+        raise ValueError(f"unsupported Codex effort '{effort}' (expected one of: {', '.join(CODEX_EFFORTS)})")
+    return ReasoningEffort(effort)
 
 
 @dataclass
@@ -202,6 +212,12 @@ class CodexRunner(DecoratorSpanAgentRunner):
         self.gateway_headers = dict(gateway_headers or {})
         self._codex_factory = codex_factory or AsyncCodex
 
+    def _check_before_probe(self, trace_headers: Mapping[str, str]) -> None:
+        codex_effort(self.effort)
+
+    def _run_metadata(self) -> dict[str, Any]:
+        return {"effort": self.effort} if self.effort is not None else {}
+
     def _effective_builtin_tools(self) -> tuple[str, ...]:
         """Return the built-in tools to report as available for this run.
 
@@ -242,12 +258,15 @@ class CodexRunner(DecoratorSpanAgentRunner):
                 sandbox=Sandbox.read_only,
             )
             await _notify(progress, f"{SDK_NAME}/{model.label}: thread {getattr(thread, 'id', '<unknown>')}")
+            effort = codex_effort(self.effort)
+            turn_kwargs = {"effort": effort} if effort is not None else {}
             handle = await thread.turn(
                 user_prompt,
                 approval_mode=ApprovalMode.auto_review,
                 cwd=self.cwd,
                 model=model.name,
                 sandbox=Sandbox.read_only,
+                **turn_kwargs,
             )
             result = await read_codex_turn(handle, max_turns=self.max_turns, drain_seconds=INTERRUPT_DRAIN_SECONDS)
         if result.cap_exceeded:

@@ -349,6 +349,27 @@ def span_tree(monkeypatch, llmobs):
 
 
 class TestCodexRunSpans:
+    def test_effort_in_agent_metadata(self, span_tree, llmobs, fake_codex, tmp_path):
+        import asyncio
+        from types import SimpleNamespace
+
+        from airedale.harness.codex import CodexRunner
+
+        fake_codex.handle.events = [
+            SimpleNamespace(
+                method="thread/tokenUsage/updated",
+                payload=SimpleNamespace(
+                    turn_id="turn-1", token_usage=SimpleNamespace(total=SimpleNamespace(total_tokens=1))
+                ),
+            ),
+            SimpleNamespace(
+                method="turn/completed", payload=SimpleNamespace(turn=SimpleNamespace(id="turn-1", status="completed"))
+            ),
+        ]
+        runner = CodexRunner(cwd=tmp_path, effort="low", codex_factory=fake_codex.factory)
+        asyncio.run(runner.run(model=MODEL, system_prompt="S", user_prompt="Q", prompt_version="v", harness="h"))
+        assert any(annotation.get("metadata", {}).get("effort") == "low" for annotation in llmobs.annotations)
+
     def test_cap_keeps_partial_transcript(self, span_tree, llmobs, fake_codex, tmp_path):
         import asyncio
         from types import SimpleNamespace

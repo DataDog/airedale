@@ -19,10 +19,12 @@ from types import SimpleNamespace
 
 import pytest
 from openai_codex.errors import CodexError, InvalidRequestError
+from openai_codex.types import ReasoningEffort
 
 from airedale.harness.base import AgentThought, AgentToolCall
 from airedale.harness.codex import (
     CODEX_BUILTIN_TOOLS,
+    CODEX_EFFORTS,
     ISOLATED_CODEX_HOME_DIRNAME,
     CodexRunner,
     _codex_output_segments,
@@ -171,6 +173,36 @@ class TestCodexTurnCap:
         fake_codex.handle.events = [_usage_event(n) for n in range(1, 6)] + [_completed()]
         result = asyncio.run(read_codex_turn(fake_codex.handle, max_turns=None, drain_seconds=1))
         assert result.model_requests == 5 and fake_codex.handle.interrupts == 0
+
+
+class TestCodexEffort:
+    @pytest.mark.parametrize("effort", ["low", "medium"])
+    def test_effort_sent(self, fake_codex, tmp_path, effort):
+        fake_codex.handle.events = [_completed()]
+        _run_fake(CodexRunner(cwd=tmp_path, effort=effort, codex_factory=fake_codex.factory))
+        assert fake_codex.thread.turn_kwargs["effort"] == ReasoningEffort(effort)
+
+    def test_no_effort_sends_nothing(self, fake_codex, tmp_path):
+        fake_codex.handle.events = [_completed()]
+        _run_fake(CodexRunner(cwd=tmp_path, codex_factory=fake_codex.factory))
+        assert "effort" not in fake_codex.thread.turn_kwargs
+
+    def test_unknown_effort_refused(self, fake_codex, tmp_path):
+        runner = CodexRunner(cwd=tmp_path, effort="hgih", codex_factory=fake_codex.factory)
+        with pytest.raises(ValueError, match="unsupported Codex effort 'hgih'"):
+            asyncio.run(
+                runner.run(
+                    model=ModelSpec.parse("openai/gpt-5.5"),
+                    system_prompt="S",
+                    user_prompt="Q",
+                    prompt_version="v",
+                    harness="h",
+                )
+            )
+        assert fake_codex.config is None
+
+    def test_effort_list_matches_sdk(self):
+        assert CODEX_EFFORTS == tuple(member.value for member in ReasoningEffort)
 
 
 class TestCodexOutputSegments:
