@@ -4,21 +4,19 @@
 
 Airedale runs a `model × scenario × task` matrix and scores each run. Two problems stop users from trusting the results and from using Airedale in CI.
 
-### 1.1 The scenario limits do not work the same way on each engine, and the docs do not say so
+### 1.1 The scenario limits do not work the same way on each engine, and the docs do not show it in one place
 
-A scenario has 3 limits: `allowed_builtin_tools`, `max_turns`, and `effort`. The README describes them as general settings. On `main` (`e2b6d18`), each engine handles them differently:
+A scenario has 3 limits: `allowed_builtin_tools`, `max_turns`, and `effort`. On `main` (`0a25ea0`, after DataDog/airedale#82 for [DataDog/airedale#31](https://github.com/DataDog/airedale/issues/31)), all 3 engines apply them, but each engine does it in its own way:
 
 | Limit | Claude (`anthropic/` models) | Codex (`openai/` models) | Pi (`harness = "pi"`) |
 |---|---|---|---|
-| `allowed_builtin_tools` | Applied: the tools are pre-approved under the `dontAsk` permission mode (`src/airedale/harness/claude.py:283`). | Not applied: Codex keeps its own built-in tools. | Applied: the list becomes `--tools`. |
-| `max_turns` | Applied: SDK `max_turns` (`claude.py:292`). | Not applied: Codex has no turn cap. The value only shows as `max_iterations` in the agent manifest (`base.py:469`). | Applied: the runner stops pi above the cap (`pi.py:98-100`). |
-| `effort` | Applied: `low`, `medium`, `high`, `xhigh`, `max`; another value makes the run fail (`claude.py:1048-1053`). | Not applied: `codex.py:159-183` sends no effort. | Applied as `--thinking`: `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`; another value logs a warning (`pi.py:199`, `:836-841`). |
+| `allowed_builtin_tools` | The tools are pre-approved under the `dontAsk` permission mode (`src/airedale/harness/claude.py:283`). | Each Codex tool group that the list does not allow is turned off; `apply_patch` cannot be removed, and `request_user_input` is always off (`codex.py:140-168`). | The list becomes `--tools`. |
+| `max_turns` | SDK `max_turns` (`claude.py:292`). | Codex counts model requests from usage updates, interrupts the turn above the cap, and the run fails (`codex.py:181-230`, `:336-338`). | The runner counts `turn_start` events and stops pi above the cap (`pi.py:98-100`). |
+| `effort` | `low`, `medium`, `high`, `xhigh`, `max`; another value makes the run fail (`claude.py:1048-1053`). | `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, `ultra`; another value makes the run fail; Codex can change a value that the model does not support (`codex.py:88`, `:123-128`). | Sent as `--thinking`: `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`; another value logs a warning, and pi uses its default (`pi.py:199`, `:836-841`). |
 
-The Codex `effort` gap is an omission in the runner code, not a limit of the SDK: in `openai-codex` 0.171.0, `AsyncThread.run()` accepts `effort: ReasoningEffort` (`openai_codex/api.py:687-712`). The SDK has no turn cap parameter on `run()`; a cap needs `thread.turn()` and an interrupt.
+The README describes the Codex rules in the rows of the `[defaults]` and scenario tables and in "Codex built-in tools" (`README.md:256-291`). It does not give the effort values of Claude and pi, and it has no place that compares the 3 engines.
 
-The README lists only `low` / `medium` / `high` for `effort` (`README.md:257`) and has no Codex caveat. `AGENTS.md:142` says that effort is "passed to the SDKs".
-
-**Why it matters.** The main use of Airedale is to compare providers. When an `openai/` cell and an `anthropic/` cell of the same scenario run with different limits, the score difference can come from the limits and not from the model. Users cannot see this from the docs.
+**Why it matters.** The main use of Airedale is to compare providers. The same value of a limit does not mean the same thing on each engine (for example, `max_turns = 64` counts model requests on Codex and turns on Claude and pi, and `effort = "off"` is valid only for pi). Users who do not see this can read a difference that comes from the limits as a difference between the models.
 
 ### 1.2 The CLI cannot be used as a CI gate
 
@@ -44,7 +42,7 @@ In scope:
 - A complete cleanup: no cell runs, and no process of a managed MCP server stays alive, when `run_experiments` ends. This includes a server that fails or is cancelled during startup, and the children of a launcher that already exited.
 
 Not in scope:
-- Changes to the Codex engine (`src/airedale/harness/codex.py`). [DataDog/airedale#31](https://github.com/DataDog/airedale/issues/31) owns them (see section 3.1).
+- Changes to the Codex engine (`src/airedale/harness/codex.py`). DataDog/airedale#82 delivered them for [DataDog/airedale#31](https://github.com/DataDog/airedale/issues/31) (see section 3.1).
 - Changes to `_collect_rows`, the summary table, its columns, or its rules. DataDog/airedale#79 delivered them for [DataDog/airedale#39](https://github.com/DataDog/airedale/issues/39), and the gate reuses them as they are (see section 2.2).
 - A non-zero exit code by default when tasks fail and `--min-score` is not set (see section 3.4).
 - A CI workflow file in this repository's `.github/workflows`. The recipe is an example in `README.md`.
@@ -182,7 +180,7 @@ def main(argv: list[str] | None = None) -> int:
 **Goal.** A first Ctrl+C at any time while `run_experiments` runs gives exit `130`. No cell starts after it. The cleanup is complete: all cells end before the workspaces and the managed MCP servers close, and no server process stays alive. A second Ctrl+C still force-quits.
 
 **Rule.** A request counts as soon as the handler records it. The exit code does not depend on whether a cancel succeeded, on how far the run got, or on the type of the error that follows: when `shutdown_requested` is true at the end of `run_experiments`, the run is interrupted, and the results are discarded. This rule also covers these 3 cases:
-- A Ctrl+C during the last cell, when the cell returns before the cancel runs. Then `matrix_task.cancel()` returns `False`, and the matrix completes normally, but the run is still interrupted.
+- A Ctrl+C during the last cell, when the cell returns before the event loop handles the request. Then the matrix completes normally, but the run is still interrupted.
 - A Ctrl+C during cleanup, after the matrix finished.
 - A Ctrl+C, then an error of any type, also a `BaseExceptionGroup` that holds a cancellation. The runners keep such groups (`src/airedale/safe_log.py:136`), and ddtrace raises them with `--fail-fast` (`tests/test_experiment_errors.py:319-342`). The only exception is a force-quit (see "Errors after a request").
 
@@ -191,16 +189,20 @@ def main(argv: list[str] | None = None) -> int:
 The handler does only 3 things, all safe in a signal handler:
 1. It sets `shutdown_requested = True`.
 2. It restores `signal.default_int_handler`, so a second Ctrl+C raises `KeyboardInterrupt` (force-quit, exit `130`).
-3. It calls `loop.call_soon_threadsafe(_stop_matrix)`. `_stop_matrix` runs in the event loop: it writes the existing message ("Interrupt received - cancelling in-flight runs ..."), and cancels `matrix_task` when it exists and is not done.
+3. It calls `loop.call_soon_threadsafe(_stop_matrix)`. `_stop_matrix` runs in the event loop: it writes the existing message ("Interrupt received - cancelling in-flight runs ..."), and sets the event `stop_requested`. It does not cancel anything itself: `_stop_cells` does that, with its grace periods.
 
 **No new work after a request.** `run_experiments` checks `shutdown_requested` at 2 points. These checks stop new work; they do not decide the exit code (the rule above does).
-1. **After startup, before the matrix.** Inside the `async with` block, before `matrix_task` is created. When the flag is set, no matrix is created.
+1. **After startup, before the matrix.** Inside the `async with` block, before the cell tasks are created. When the flag is set, no matrix is created.
 2. **At the start of each cell.** In `_bounded`, after the semaphore is acquired and before `_run_cell`. When the flag is set, the cell raises `asyncio.CancelledError`, so it does not start.
 
 The second check closes the gap where a signal comes just after the first check: `_bounded` runs only after a new function entry, and the handler runs at the latest there.
 
-**All cells end before the cleanup.** `run_experiments` keeps the task of each cell (`cell_tasks`, made with `asyncio.create_task(..., name="<model> / <scenario> / <task>")`), and `matrix_task` is `asyncio.gather(*cell_tasks)`. `asyncio.gather` gives the first error of a cell at once and does not stop the other cells; this is also true when one cell is cancelled alone. So a `finally` block, inside the `async with` block, calls `_stop_cells(cell_tasks)` before the workspaces and servers close. `_stop_cells` has 3 phases:
-1. **1 cancel for each cell that has none.** It cancels each cell task that still runs **and has no cancel request yet** (`not task.done() and task.cancelling() == 0`). After a Ctrl+C, `matrix_task.cancel()` already sent 1 cancel to each cell, so no cell gets a second cancel here. A second cancel at this time would stop a slower cell in the middle of its own cleanup (a local check with 2 cells, on Python 3.12 and 3.14, showed exactly this).
+**All cells end before the cleanup.** `run_experiments` keeps the task of each cell (`cell_tasks`, made with `asyncio.create_task(..., name="<model> / <scenario> / <task>")`), and `matrix_task` is `asyncio.gather(*cell_tasks)`. `asyncio.gather` gives the first error of a cell at once and does not stop the other cells; this is also true when one cell is cancelled alone.
+
+**The wait on the cells ends on the first of 2 events.** `run_experiments` does not `await matrix_task`. It waits with `asyncio.wait({matrix_task, stop_wait}, return_when=FIRST_COMPLETED)`, where `stop_wait` waits for the event `stop_requested`. So the wait ends when the matrix ends (normally, with the first error of a cell, or when a cell cancels itself), or at once after a Ctrl+C. When the matrix ended, `matrix_task.result()` gives the summaries, or raises the same error as `await matrix_task` would. This is necessary because a cancelled gather ends only when all its cells end: with `matrix_task.cancel()`, 1 cell that catches every cancel kept `await matrix_task` open forever, and `_stop_cells` never started (reproduced on Python 3.12 and 3.14 with a real SIGINT). A done callback (`_read_outcome`) reads the error of the gather, also when nobody reads its result.
+
+**Then `_stop_cells` stops the cells.** A `finally` block, inside the `async with` block, calls `_stop_cells(cell_tasks)` before the workspaces and servers close. `_stop_cells` has 3 phases:
+1. **1 cancel for each cell that has none.** It cancels each cell task that still runs **and has no cancel request yet** (`not task.done() and task.cancelling() == 0`). After a Ctrl+C, nothing has cancelled a cell before this point, so each running cell gets exactly 1 cancel here, and its cleanup starts. The `cancelling()` check also keeps this rule when other code already cancelled a cell: a second cancel at this time would stop a slower cell in the middle of its own cleanup (a local check with 2 cells, on Python 3.12 and 3.14, showed exactly this).
 2. **A grace period for the cleanup of each cell.** It waits for the cells that still run, up to `CELL_CLEANUP_GRACE_SECONDS` (30 seconds), with `asyncio.wait(pending, timeout=...)`. This wait does not cancel anything. A cell that ends its cleanup in this time is never cancelled again.
 3. **1 more cancel, then go on.** A cell that still runs after the grace period has caught its cancel without stopping (it caught `CancelledError` and did not raise it again, so `task.cancelling()` stays `1` and `task.done()` stays false). `_stop_cells` writes a warning with the names of these cells, cancels each of them 1 more time, and waits again, up to `CELL_CLEANUP_GRACE_SECONDS`. If a cell still runs after that, `_stop_cells` writes a second warning and returns, so the shared cleanup goes on. `run_experiments` never waits longer than 2 grace periods (60 seconds) for the cells.
 
@@ -218,15 +220,15 @@ Then `_stop_cells` reads the error of each cell that ended with one (`task.excep
 async def run_experiments(config: ExperimentConfig) -> list[ExperimentRunSummary]:
     # Only the interrupt and cleanup parts are shown. The other parts do not change.
     loop = asyncio.get_running_loop()
+    summaries: list[ExperimentRunSummary] = []
     shutdown_requested = False
     matrix_cancelled = False
-    matrix_task: asyncio.Future[list[ExperimentRunSummary]] | None = None
+    stop_requested = asyncio.Event()  # Set in the event loop after the first Ctrl+C.
 
     def _stop_matrix() -> None:
-        # Runs in the event loop, so it can write to stderr and cancel safely.
+        # Runs in the event loop, so it can write to stderr and set the event safely.
         print("\nInterrupt received - cancelling in-flight runs ...", file=sys.stderr, flush=True)
-        if matrix_task is not None and not matrix_task.done():
-            matrix_task.cancel()
+        stop_requested.set()  # Ends the wait on the cells; `_stop_cells` then cancels them.
 
     def _on_sigint(signum: int, frame: FrameType | None) -> None:
         nonlocal shutdown_requested
@@ -251,11 +253,18 @@ async def run_experiments(config: ExperimentConfig) -> list[ExperimentRunSummary
                 if not shutdown_requested:  # A request during startup: the matrix does not start.
                     cell_tasks = [asyncio.create_task(_bounded(cell), name=_cell_name(cell)) for cell in matrix]
                     matrix_task = asyncio.gather(*cell_tasks)
+                    matrix_task.add_done_callback(_read_outcome)  # Its error is read, also when nobody awaits it.
+                    stop_wait = asyncio.create_task(stop_requested.wait())
                     try:
-                        summaries = list(await matrix_task)
+                        # The matrix or a Ctrl+C, whichever comes first. A cell that catches its cancel
+                        # cannot keep this wait open, because nothing here waits for the cells to end.
+                        await asyncio.wait({matrix_task, stop_wait}, return_when=asyncio.FIRST_COMPLETED)
+                        if matrix_task.done():
+                            summaries = list(matrix_task.result())  # Raises the first error, as `await` does.
                     except asyncio.CancelledError:
                         matrix_cancelled = True
                     finally:
+                        stop_wait.cancel()
                         # `gather` does not stop the other cells when 1 cell fails or is cancelled alone.
                         await _stop_cells(cell_tasks)
         except BaseException as error:
@@ -270,6 +279,12 @@ async def run_experiments(config: ExperimentConfig) -> list[ExperimentRunSummary
         print("Evaluation interrupted; partial results discarded.", file=sys.stderr, flush=True)
         raise EvaluationInterrupted
     return summaries
+
+
+def _read_outcome(future: asyncio.Future[list[ExperimentRunSummary]]) -> None:
+    """Read the error of the gather, so that `asyncio` does not log "exception was never retrieved"."""
+    if not future.cancelled():
+        future.exception()
 
 
 def _is_force_quit(error: BaseException) -> bool:
@@ -352,7 +367,7 @@ class ManagedMcpServer:
 | Before the handler is installed (LLM Observability setup, dataset creation) | The handler of `asyncio.run` cancels the main task, and `asyncio.run` raises `KeyboardInterrupt` (`cli.py:147-151`). No change. | `130` |
 | During startup | The flag is set. Startup finishes. The matrix does not start. Cleanup runs. | `130` |
 | During startup, and startup then fails | The server that failed stops its whole process group. The other servers and the workspaces are cleaned up. 1 line with the error types and place. | `130` |
-| While cells run | `matrix_task` is cancelled. Cells that wait for the semaphore do not start. All cells end (a cell that catches its cancel gets 1 more cancel after the grace period), then cleanup runs. | `130` |
+| While cells run | The wait on the cells ends at once. `_stop_cells` cancels each cell 1 time. Cells that wait for the semaphore do not start. All cells end (a cell that catches its cancel gets 1 more cancel after the grace period; a cell that catches every cancel is left after 2 grace periods, with a warning), then cleanup runs. | `130` |
 | While cells run, and a cell then raises a group that holds a cancellation | All cells end, then cleanup runs. 1 line with the error types and place. | `130` |
 | During the last cell, which returns before the cancel runs | The matrix completes, but the request was recorded, so the results are discarded. Cleanup runs. | `130` |
 | After the matrix finished, during cleanup | The request was recorded, so the results are discarded. Cleanup finishes. | `130` |
@@ -369,20 +384,20 @@ Without a Ctrl+C, the cleanup changes too: with `--fail-fast`, the other cells a
 <summary>README.md changes</summary>
 
 1. **`[defaults]` table (`README.md:256-260`).**
-   - `max_turns` row: "Default outer agent loop cap (default `64`). Not applied by every engine: see [Engine support for scenario limits](#engine-support-for-scenario-limits)."
-   - `effort` row: replace `"low"` / `"medium"` / `"high"` with "Reasoning effort hint (default `"medium"`). The valid values depend on the engine: see [Engine support for scenario limits](#engine-support-for-scenario-limits)."
+   - `max_turns` row: "Default outer agent loop cap (default `64`). Each engine counts it in its own way: see [Engine support for scenario limits](#engine-support-for-scenario-limits)." This replaces the Codex note in the row, because the new table has it.
+   - `effort` row: "Reasoning effort hint (default `"medium"`). The valid values depend on the engine: see [Engine support for scenario limits](#engine-support-for-scenario-limits)." This replaces the list of Codex values in the row, for the same reason.
    - `allowed_builtin_tools` row: add the same link.
-2. **Scenario fields table (`README.md:271-273`).** Add the same link to the 3 rows.
-3. **New subsection after the scenario fields table: `#### Engine support for scenario limits`.**
+2. **Scenario fields table (`README.md:271-273`).** In the 3 rows, replace the Codex notes with the same link. Keep the pi text of the `allowed_builtin_tools` row.
+3. **New subsection after the scenario fields table and before "Codex built-in tools" (`README.md:277`): `#### Engine support for scenario limits`.** "Codex built-in tools" stays as it is, and the new table links to it.
 
    | Field | Claude (`anthropic/` models, native) | Codex (`openai/` models, native) | Pi (`harness = "pi"`) |
    |---|---|---|---|
-   | `allowed_builtin_tools` | Applied. The tools are pre-approved under the `dontAsk` permission mode; other built-in tools cannot run. Omitted = the full Claude built-in set. | **Not applied.** Codex keeps its own built-in tools. The value is informational. | Applied. The list becomes `--tools` (Claude names are mapped to pi names). |
-   | `max_turns` | Applied (SDK `max_turns`). | **Not applied.** Codex has no turn cap. The value only shows as `max_iterations` in the LLM Observability agent manifest. | Applied. The runner stops pi when the turns go above the cap. |
-   | `effort` | Applied. Values: `low`, `medium`, `high`, `xhigh`, `max`. Another value makes the run fail. | **Not applied.** Codex uses its default reasoning effort. | Applied as `--thinking`. Values: `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`. Another value logs a warning, and pi uses its default. |
+   | `allowed_builtin_tools` | The tools are pre-approved under the `dontAsk` permission mode; other built-in tools cannot run. Omitted = the full Claude built-in set. | Each Codex tool group that the list does not allow is turned off (see [Codex built-in tools](#codex-built-in-tools)). `apply_patch` cannot be removed (the read-only sandbox and denied approvals prevent writes), and `request_user_input` is always off. | The list becomes `--tools` (Claude names are mapped to pi names). |
+   | `max_turns` | Counts SDK turns (SDK `max_turns`). | Counts model requests from usage updates, interrupts the turn above the cap, and the run fails. The count needs usage in each response, so it is not an exact request limit. | Counts `turn_start` events; the runner stops pi above the cap. |
+   | `effort` | Values: `low`, `medium`, `high`, `xhigh`, `max`. Another value makes the run fail. | Values: `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, `ultra`. Another value makes the run fail. Codex can change a value that the model does not support. | Sent as `--thinking`. Values: `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`. Another value logs a warning, and pi uses its default. |
 
-   Then 1 paragraph: "Because of the Codex gaps, an `openai/` cell and an `anthropic/` cell of the same scenario do not run with the same limits. Compare their scores with care."
-4. **CLI reference (`README.md:540-560`).**
+   Then 1 paragraph: "The same value does not mean the same thing on each engine: `max_turns` counts SDK turns, model requests, or pi turns, and each engine accepts its own effort values. Compare the scores of different engines with care."
+4. **CLI reference (`README.md:556-578`).**
    - Add the line `--min-score X  exit 3 when a cell's mean score (all repetitions) is below X (0 to 1)`.
    - Replace `Exit codes: 0 success, 1 runtime error, 2 configuration error.` with the exit code table from section 2.1, and 1 paragraph on the gate rules (mean per cell over all repetitions; the gate uses the same rows and rules as the Score and Errors columns of the summary table; an error row, a summary warning, fewer rows than repetitions, or no cell fails the gate; `--fail-fast` exits `1` first, a Ctrl+C at any time during the run exits `130`).
 
@@ -391,12 +406,12 @@ Without a Ctrl+C, the cleanup changes too: with `--fail-fast`, the other cells a
 <details>
 <summary>AGENTS.md changes</summary>
 
-1. **`AGENTS.md:141-142`** (`[defaults]` example comments): the `max_turns` comment becomes "outer agent loop cap (Claude, pi; not Codex)". The `effort` comment becomes "reasoning effort hint (Claude, pi; not Codex)".
-2. **`AGENTS.md:209-223`** (notes): add 1 bullet, "Engine support for `max_turns` and `effort`", with the same facts as the README table. Add the rule: "When you change how an engine applies `allowed_builtin_tools`, `max_turns` or `effort`, update this bullet and the README table 'Engine support for scenario limits'."
-3. **`AGENTS.md:388`** (pi note): keep it; it already matches the code.
-4. **`AGENTS.md:452-503`** (module layout): add `score_gate.py  --min-score gate: same rows and rules as summary.py; mean per cell, 0 errors, all repetitions counted`.
-5. **`AGENTS.md:639-661`** (CLI contract): add the `--min-score X` line. Replace "Exit non-zero on config errors or when `--fail-fast` and a cell fails." with the exit code table and the gate rules. Add the interrupt rule: "The SIGINT handler is a Python-level handler that records each request. A request stops the matrix before it starts, and stops each cell before it starts. The handler is installed on all platforms. A recorded request always gives exit `130`, also when the cancel came too late, when the request came during cleanup, or when an error of any type follows (a force-quit stays a force-quit). All cell tasks are cancelled and awaited before the workspaces and the managed servers close."
-6. **`AGENTS.md:469`** (module layout, `mcp.py`): add "stops the whole process group of a managed server (also after the launcher exited, and also when startup fails or is cancelled)".
+1. **`AGENTS.md:141`** (`[defaults]` example comment): the `max_turns` comment becomes "outer agent loop cap (each engine counts it in its own way)". The `effort` comment (`AGENTS.md:142`, "checked and sent by each engine") already matches the code and stays.
+2. **`AGENTS.md:209-227`** (notes): keep the Codex text of DataDog/airedale#82. Add 1 bullet, "Engine support for `max_turns` and `effort`": Claude uses SDK turns and accepts `low`/`medium`/`high`/`xhigh`/`max` (another value raises); Codex counts model requests and accepts `none` to `ultra` (another value raises); pi counts `turn_start` events and maps effort to `--thinking` (another value logs a warning). Add the rule: "When you change how an engine applies `allowed_builtin_tools`, `max_turns` or `effort`, update this bullet and the README table 'Engine support for scenario limits'."
+3. **`AGENTS.md:390-396`** (pi and Codex notes): keep them; they already match the code.
+4. **`AGENTS.md:458-509`** (module layout): add `score_gate.py  --min-score gate: same rows and rules as summary.py; mean per cell, 0 errors, all repetitions counted`.
+5. **`AGENTS.md:646-668`** (CLI contract): add the `--min-score X` line. Replace "Exit non-zero on config errors or when `--fail-fast` and a cell fails." with the exit code table and the gate rules. Add the interrupt rule: "The SIGINT handler is a Python-level handler that records each request. A request stops the matrix before it starts, and stops each cell before it starts. The handler is installed on all platforms. A recorded request always gives exit `130`, also when the cancel came too late, when the request came during cleanup, or when an error of any type follows (a force-quit stays a force-quit). All cell tasks are cancelled and awaited before the workspaces and the managed servers close."
+6. **`AGENTS.md:476`** (module layout, `mcp.py`): add "stops the whole process group of a managed server (also after the launcher exited, and also when startup fails or is cancelled)".
 
 </details>
 
@@ -435,11 +450,11 @@ A new `README.md` section, `## Run in CI`, goes after "CLI reference" and before
 
 ### 3.1 Codex `effort` and `max_turns`: fix them here, or leave them to the Codex engine work
 
-**Chosen:** this change does not touch `src/airedale/harness/codex.py`. It documents the current Codex gaps. [DataDog/airedale#31](https://github.com/DataDog/airedale/issues/31) owns the `effort` pass-through, the `max_turns` warning or cap, and the tool mapping. It updates the Codex column of the README table when it lands.
+**Chosen:** this change does not touch `src/airedale/harness/codex.py`. The Codex controls are the work of [DataDog/airedale#31](https://github.com/DataDog/airedale/issues/31), which DataDog/airedale#82 delivered on `main` (`0a25ea0`). This change documents them in the engine table, next to Claude and pi.
 
-**Discarded: add the 1-line `effort` pass-through here.** DataDog/airedale#31 must already design the Codex turn cap (`thread.turn()` and `interrupt()`) and an effort check at config load. With the `effort` line here, the Codex behavior changes in 2 PRs, and the docs change 2 times. The SDK parameter exists (section 1.1), but the change also needs a Codex runner test with a fake client, and a check of the effort values: Codex accepts `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, and `ultra`, which is not the same set as Claude or pi. That is engine work, not docs and CLI work.
+**Discarded: add the 1-line `effort` pass-through here.** It would split the Codex behavior across 2 PRs, and DataDog/airedale#31 also needed the turn cap (`thread.turn()` and `interrupt()`), the effort check, and the tool controls. DataDog/airedale#82 now does all of them in 1 change.
 
-**Discarded: add a Codex `max_turns` warning here.** The warning is temporary if DataDog/airedale#31 adds a real cap, and it changes the same code.
+**Discarded: add a Codex `max_turns` warning here.** DataDog/airedale#82 added a real cap, so a warning would be wrong.
 
 ### 3.2 Exit code for a failed gate
 
@@ -513,6 +528,8 @@ A new `README.md` section, `## Run in CI`, goes after "CLI reference" and before
 
 **Discarded: cancel each cell again in the `finally` block, without the `cancelling()` check.** After a Ctrl+C, each cell already has a cancel request. A second cancel stops a slower cell in the middle of its cleanup, and the shared teardown then runs while that cleanup is not complete.
 
+**Discarded: cancel the gather (`matrix_task.cancel()`) on a Ctrl+C, then `await matrix_task`.** A cancelled gather ends only when all its cells have ended. With 1 cell that catches every cancel, `await matrix_task` never returns, so the `finally` block and `_stop_cells` never run (reproduced on Python 3.12 and 3.14 with a real SIGINT). The design waits for the gather or the `stop_requested` event, whichever comes first, and lets `_stop_cells` send the cancels.
+
 **Discarded: skip the cells that have a cancel request, then wait for all cells without a time limit.** A cell that caught its cancel and goes on waiting keeps `task.cancelling() == 1` and `task.done() == False` (reproduced on Python 3.12.15 and 3.14.7). It never gets a new cancel, so `run_experiments` waits forever.
 
 **Discarded: decide by `task.cancelling()` alone whether a cell is in its cleanup or ignores its cancel.** Both cases have the same state from outside the task (`cancelling() == 1`, not done). Only time can tell them apart, so the design uses a grace period.
@@ -561,13 +578,13 @@ A new `README.md` section, `## Run in CI`, goes after "CLI reference" and before
 | The SIGINT tests stop the test process. | While the test runs, the handler replaces the default SIGINT action, so the signal does not reach pytest. A test checks that the old handler is back after the run. |
 | On Windows, a console Ctrl+C also reaches the child processes (agent CLIs, managed servers), and they can fail at once. | The rule covers it: after a recorded request, an error of any type counts as an interrupt, so the exit is still `130`. Windows is not a supported platform yet (`README.md:103`); the Windows CI job is not required, but a failure there is a regression. |
 | A second cancel stops a cell in the middle of its cleanup. | `_stop_cells` cancels only cells without a cancel request, and the second cancel comes only after a grace period of 30 seconds (2.5 times the longest bounded cleanup of a cell). A SIGINT test with 2 cells checks that both cells finish their awaited cleanup before the shared teardown. |
-| A cell that catches its cancel makes `run_experiments` wait forever. | `_stop_cells` waits at most 2 grace periods (60 seconds), with a second cancel between them, then goes on with a warning. Tests check a cell that catches 1 cancel (it stops after the second cancel) and a cell that catches every cancel (`run_experiments` goes on after 2 grace periods). |
+| A cell that catches its cancel makes `run_experiments` wait forever. | After a Ctrl+C, the wait on the cells ends on the `stop_requested` event, not on the gather, so `_stop_cells` always starts. `_stop_cells` waits at most 2 grace periods (60 seconds), with a second cancel between them, then goes on with a warning. Tests check a cell that catches 1 cancel (it stops after the second cancel) and a cell that catches every cancel (`run_experiments` goes on after 2 grace periods). |
 | A cell that catches every cancel keeps the process alive after `run_experiments` ends. | Accepted limit: `asyncio.run` waits for all tasks when it closes. The warning names the cell, and the second Ctrl+C force-quits. The cells of Airedale raise `CancelledError` again (`tests/test_experiment_errors.py:379-414`). |
 | A Python-level handler runs at an unsafe time. | The handler only sets a bool, calls `signal.signal`, and calls `loop.call_soon_threadsafe`. The print and the cancel run in the event loop. `asyncio.Runner` uses the same pattern. |
 | ddtrace changes the shape of `result["runs"]`. | The version is pinned. If a run cannot be read, `_collect_rows` sets a row warning and counts fewer rows, so the gate fails (no false pass). |
 | The gate and the summary table disagree. | The gate uses the same `ExperimentSummary` objects as the table (`_to_experiment_summaries`, `ExperimentSummary.add_row`). Integration tests check the Score and Errors columns and the gate result on the same run. |
 | `main` changes the rows or the summary again before this PR merges. | The plan starts with a merge of `main` and checks that `_collect_rows`, `_to_experiment_summaries`, and `src/airedale/summary.py` are the same as on the base commit. |
-| The engine table becomes wrong when the Codex engine work (DataDog/airedale#31) lands. | `AGENTS.md` gets a rule to update the table with each engine change. |
+| The engine table becomes wrong after a later engine change. | `AGENTS.md` gets a rule to update the table with each engine change. The table uses the Codex rules of `0a25ea0`, and the README section "Codex built-in tools" stays the single place for the Codex tool groups. |
 | A script depends on exit `0` after a Ctrl+C. | A cancelled run is not a success. The README exit code table shows the change. |
 | The CI recipe does not work on a clean runner. | The recipe uses `uv run --frozen airedale`. A manual check runs it before merge (section 5.3). |
 
@@ -624,8 +641,8 @@ A new `README.md` section, `## Run in CI`, goes after "CLI reference" and before
 14. Force-quit after SIGINT: a synchronous test runs `asyncio.run(run_experiments(...))`. The fake `managed_servers.__aenter__` sends SIGINT, then raises `KeyboardInterrupt`. The test checks that `KeyboardInterrupt` leaves `asyncio.run` (`pytest.raises(KeyboardInterrupt)`). A second case raises `BaseExceptionGroup("x", [KeyboardInterrupt()])`, and the test checks that the group leaves `asyncio.run`.
 15. `_is_force_quit`: true for `KeyboardInterrupt()`, `SystemExit()`, and `BaseExceptionGroup("x", [ValueError(), KeyboardInterrupt()])`; false for `ValueError()`, `asyncio.CancelledError()`, and `BaseExceptionGroup("x", [ValueError(), asyncio.CancelledError()])`.
 16. SIGINT with 2 cells that each have an awaited cleanup: `jobs = 2`. The first fake `_run_cell` sends SIGINT, then waits for an event that is never set; its `finally` block writes "cell 1 cleanup". The second waits for an event that is never set; its `finally` block waits 2 times (`await asyncio.sleep(0.05)`), then writes "cell 2 cleanup". The fake `managed_servers.__aexit__` writes "teardown". `run_experiments` raises `EvaluationInterrupted`, and "cell 1 cleanup" and "cell 2 cleanup" are both in the list before "teardown". Without the `cancelling()` check, "cell 2 cleanup" is missing. The test also checks that no warning of `_stop_cells` is in `stderr` (the cleanup took less than the grace period).
-17. A cell that catches 1 cancel: `CELL_CLEANUP_GRACE_SECONDS` is set to `0.2`, `jobs = 2`. The first fake `_run_cell` sends SIGINT, then waits. The second catches `CancelledError` 1 time without raising it again, waits for an event that is never set, and writes "cell 2 cleanup" in its `finally` block. `run_experiments` raises `EvaluationInterrupted` within 2 seconds, "cell 2 cleanup" is in the list before "teardown", and `stderr` has the "did not stop ... cancelling again" warning with the name of the second cell.
-18. A cell that catches every cancel: `CELL_CLEANUP_GRACE_SECONDS` is set to `0.2`. The second fake `_run_cell` catches each `CancelledError` in a loop until a test event is set. `run_experiments` raises `EvaluationInterrupted` within 2 seconds, "teardown" is in the list, and `stderr` has both warnings of `_stop_cells`. Then the test sets the event, so the task ends before the test loop closes.
+17. 1 cell that catches 1 cancel: `CELL_CLEANUP_GRACE_SECONDS` is set to `0.2`, `jobs = 1`, and the matrix has only this cell. The fake `_run_cell` sends SIGINT, catches `CancelledError` 1 time without raising it again, waits for an event that is never set, and writes "cell cleanup" in its `finally` block. `run_experiments` raises `EvaluationInterrupted` within 2 seconds, "cell cleanup" is in the list before "teardown", and `stderr` has the "did not stop ... cancelling again" warning with the name of the cell.
+18. 1 cell that catches every cancel: `CELL_CLEANUP_GRACE_SECONDS` is set to `0.2`, `jobs = 1`, and the matrix has only this cell. The fake `_run_cell` sends SIGINT, then catches each `CancelledError` in a loop until a test event is set. `run_experiments` raises `EvaluationInterrupted` within 2 seconds, "teardown" is in the list, and `stderr` has both warnings of `_stop_cells`. Then the test sets the event, so the task ends before the test loop closes. With a single cell, this test fails (it waits forever) if the code waits for the gather instead of the `stop_requested` event.
 19. The same 2 cases without a signal, on the `--fail-fast` path of test 12 (the first cell raises `ExperimentTaskError`): the run raises the same `ExperimentTaskError` within 2 seconds in both cases, and "cell 2 cleanup" is in the list before "teardown" for the cell that catches 1 cancel.
 
 `tests/test_mcp.py`, next to the existing `TestManagedMcpServerTermination` tests (`tests/test_mcp.py:384-431`), skipped on Windows like them. Each test starts real processes through `ManagedMcpServer.__aenter__`, with `_is_healthy` replaced by a fake. In tests 1 to 3, the process is `sys.executable -c "import time; time.sleep(60)"`, and the fake returns `False`. Tests 4 and 5 check that a child exited with a file lock: the child takes `fcntl.flock(LOCK_EX)` on a file in `tmp_path`, and the test can take the same lock (`LOCK_EX | LOCK_NB`) only after the child exited. This check also works when the child stays a zombie, because a process closes its files when it exits.
@@ -663,6 +680,7 @@ Tags: `unit test` = a test in section 5.1 passes; `integration test` = a test in
 - [ ] `unit test` A startup error without SIGINT propagates as before.
 - [ ] `unit test` A SIGINT during the matrix cancels it, and no new cell starts after the request; cleanup runs.
 - [ ] `unit test` After a SIGINT, each cell finishes its awaited cleanup before the shared teardown: a cell gets no second cancel while it cleans up.
+- [ ] `unit test` After a real SIGINT, the wait on the cells ends and `_stop_cells` starts, also when the matrix has only 1 cell and it catches every cancel.
 - [ ] `unit test` A cell that catches 1 cancel gets a second cancel only after `CELL_CLEANUP_GRACE_SECONDS`, and it ends before the shared teardown; a cell that catches every cancel does not keep `run_experiments` waiting longer than 2 grace periods; both cases write a warning with the cell name, with and without a SIGINT.
 - [ ] `CI` The SIGINT tests of `tests/test_experiment.py` pass on Linux and in the Windows CI job, so exit `130` holds on both.
 - [ ] `unit test` A SIGINT during the last cell, which returns before the cancel runs, gives `EvaluationInterrupted`.
@@ -676,9 +694,9 @@ Tags: `unit test` = a test in section 5.1 passes; `integration test` = a test in
 - [ ] `review` `ManagedMcpServer.__aenter__` does not catch `KeyboardInterrupt`.
 - [ ] `integration test` On the same real ddtrace run with 3 repetitions, the Score, Errors, and Runs columns of the table and the gate result agree: a cell with an evaluator error or a task error shows `Errors 1` and fails the gate, and a partial result shows fewer Runs and fails the gate.
 - [ ] `unit test` `_run_cell` sets `expected_rows` to `runs`.
-- [ ] `review` `_collect_rows`, `_to_experiment_summaries`, `ExperimentRunSummary.rows`, `row_warning`, and `src/airedale/summary.py` do not change compared with `e2b6d18`, and the existing tests in `TestCollectRows` and `tests/test_summary.py` pass without changes.
-- [ ] `review` `src/airedale/harness/codex.py` does not change.
-- [ ] `docs check` The README engine table matches `claude.py:283-294` and `:1048-1053`, `codex.py:159-183`, `pi.py:98-100`, `:199`, and `:836-841`, and `base.py:469`.
+- [ ] `review` `_collect_rows`, `_to_experiment_summaries`, `ExperimentRunSummary.rows`, `row_warning`, and `src/airedale/summary.py` do not change compared with `0a25ea0` (the same as `e2b6d18` for these files), and the existing tests in `TestCollectRows` and `tests/test_summary.py` pass without changes.
+- [ ] `review` `src/airedale/harness/codex.py` does not change compared with `0a25ea0`, and the README section "Codex built-in tools" (`README.md:277-291`) stays as it is.
+- [ ] `docs check` The README engine table matches `claude.py:283-294` and `:1048-1053`, `codex.py:88`, `:123-128`, `:140-168`, `:181-230`, and `:336-338`, and `pi.py:98-100`, `:199`, and `:836-841` (all on `0a25ea0`).
 - [ ] `docs check` `README.md` and `AGENTS.md` list the same 5 exit codes, the same gate rules, and the same interrupt rules.
 - [ ] `docs check` The "Run in CI" section has the 8 subsections in section 2.5, with the 30-minute and 2-hour cache times. Each command starts with `uv run --frozen airedale`; no command runs a bare `airedale`.
 - [ ] `manual check` The recipe `pyproject.toml` resolves with `uv lock`, and `uv run --frozen airedale --help` works.
