@@ -20,6 +20,7 @@ import asyncio
 import contextlib
 import signal
 import sys
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
@@ -64,6 +65,40 @@ class ExperimentRunSummary:
     scenario: str
     task: str
     rows: list[dict[str, Any]] = field(default_factory=list)
+    row_warning: str | None = None
+
+
+def _collect_rows(result: Any) -> tuple[list[dict[str, Any]], str | None]:
+    if not isinstance(result, Mapping):
+        return [], None
+    runs = result.get("runs")
+    if runs is None or runs == []:
+        fallback = result.get("rows", [])
+        if not isinstance(fallback, Sequence) or isinstance(fallback, (str, bytes, bytearray)):
+            return [], "the top-level rows value is not a sequence, so no rows were counted"
+        rows = [dict(row) for row in fallback if isinstance(row, Mapping)]
+        unreadable = len(fallback) - len(rows)
+        warning = None
+        if unreadable:
+            verb = "was" if unreadable == 1 else "were"
+            warning = f"{unreadable} of {len(fallback)} top-level rows {verb} not counted"
+        return rows, warning
+    if not isinstance(runs, list):
+        return [], "the runs value is not a list, so no runs were counted"
+
+    rows: list[dict[str, Any]] = []
+    unreadable = 0
+    for run in runs:
+        run_rows = run.get("rows") if isinstance(run, Mapping) else getattr(run, "rows", None)
+        if not isinstance(run_rows, list) or not all(isinstance(row, Mapping) for row in run_rows):
+            unreadable += 1
+            continue
+        rows.extend(dict(row) for row in run_rows)
+    warning = None
+    if unreadable:
+        verb = "has an unsupported shape and was" if unreadable == 1 else "have an unsupported shape and were"
+        warning = f"{unreadable} of {len(runs)} runs {verb} not counted"
+    return rows, warning
 
 
 async def run_experiments(
@@ -296,13 +331,15 @@ async def _run_cell(
     LLMObs.flush()
     progress.advance(f"finished {model.label} / {scenario.name} / {task.id}")
 
+    rows, row_warning = _collect_rows(result)
     return ExperimentRunSummary(
         experiment_name=experiment_name,
         experiment_url=str(getattr(experiment, "url", "") or ""),
         model=model.label,
         scenario=scenario.name,
         task=task.id,
-        rows=[dict(row) for row in result.get("rows", [])] if isinstance(result, dict) else [],
+        rows=rows,
+        row_warning=row_warning,
     )
 
 
@@ -381,6 +418,7 @@ def _to_experiment_summaries(summaries: list[ExperimentRunSummary]) -> list[Expe
             scenario=summary.scenario,
             task=summary.task,
             experiment_url=summary.experiment_url,
+            warning=summary.row_warning,
         )
         for row in summary.rows:
             if isinstance(row, dict):
