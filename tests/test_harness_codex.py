@@ -81,14 +81,22 @@ class TestCodexTurnReader:
         usage = SimpleNamespace(total=SimpleNamespace(input_tokens=2, output_tokens=3, total_tokens=5))
         fake_codex.handle.events = [
             _event(
-                "item/completed", turn_id="turn-1", item=_item(type="agentMessage", text="answer", phase="final_answer")
+                "item/completed", turn_id="turn-1", item=_item(type="webSearch", id="a", query="first", action=None)
             ),
             _event("thread/tokenUsage/updated", turn_id="turn-1", token_usage=usage),
+            _event(
+                "item/completed", turn_id="turn-1", item=_item(type="webSearch", id="b", query="second", action=None)
+            ),
+            _event("thread/tokenUsage/updated", turn_id="turn-1", token_usage=usage),
+            _event(
+                "item/completed", turn_id="turn-1", item=_item(type="agentMessage", text="answer", phase="final_answer")
+            ),
             _completed(),
         ]
         result = _run_fake(CodexRunner(cwd=tmp_path, codex_factory=fake_codex.factory))
         assert result.answer == "answer"
         assert result.usage.total_tokens == 5
+        assert [item.arguments["query"] for item in result.tool_calls] == ["first", "second"]
         assert fake_codex.handle.reads == 1
 
     def test_single_reader(self, fake_codex):
@@ -135,10 +143,16 @@ class TestCodexTurnCap:
 
     def test_interrupt_race_with_completed_turn(self, fake_codex):
         fake_codex.handle.interrupt_error = InvalidRequestError(-32600, "no active turn")
-        fake_codex.handle.events = [_usage_event(n) for n in (1, 2, 3)] + [_completed()]
+        items = [_item(type="agentMessage", text=str(n), phase="final_answer") for n in (1, 2, 3)]
+        fake_codex.handle.events = [
+            event
+            for n, item in enumerate(items, 1)
+            for event in (_event("item/completed", turn_id="turn-1", item=item), _usage_event(n))
+        ] + [_completed()]
         result = asyncio.run(read_codex_turn(fake_codex.handle, max_turns=2, drain_seconds=1))
         assert result.cap_exceeded and result.status == "completed"
-        assert result.model_requests == 3
+        assert result.model_requests == 3 and result.items == items
+        assert result.usage.total.total_tokens == 3
 
     def test_other_interrupt_error_stops_at_once(self, fake_codex):
         fake_codex.handle.interrupt_error = CodexError("boom")

@@ -368,12 +368,13 @@ class TestCodexRunSpans:
         ]
         runner = CodexRunner(cwd=tmp_path, max_turns=2, allowed_builtin_tools=[], codex_factory=fake_codex.factory)
         asyncio.run(runner.run(model=MODEL, system_prompt="S", user_prompt="Q", prompt_version="v", harness="h"))
-        annotations = str(llmobs.annotations)
-        assert "max_iterations" in annotations and "apply_patch" in annotations
-        assert any(
-            annotation.get("metadata", {}).get("codex_unremovable_builtin_tools") == ["apply_patch"]
-            for annotation in llmobs.annotations
+        metadata = next(
+            annotation["metadata"] for annotation in llmobs.annotations if "_dd" in annotation.get("metadata", {})
         )
+        manifest = metadata["_dd"]["agent_manifest"]
+        assert manifest["max_iterations"] == 2
+        assert manifest["tools"] == [{"name": "apply_patch"}]
+        assert metadata["codex_unremovable_builtin_tools"] == ["apply_patch"]
 
     def test_effort_in_agent_metadata(self, span_tree, llmobs, fake_codex, tmp_path):
         import asyncio

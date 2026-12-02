@@ -59,8 +59,8 @@ def fake_responses():
                     "type": "function_call",
                     "id": f"item_{index}",
                     "call_id": f"call_{index}",
-                    "name": "unknown_tool",
-                    "arguments": "{}",
+                    "name": "list_mcp_resources" if action == "mcp" else "unknown_tool",
+                    "arguments": json.dumps({"server": "echo"}) if action == "mcp" else "{}",
                     "status": "completed",
                 }
             response = {"id": f"resp_{index}", "object": "response", "status": "completed", "output": [item]}
@@ -77,6 +77,7 @@ def fake_responses():
                     "type": "response.created",
                     "response": {"id": f"resp_{index}", "object": "response", "status": "in_progress", "output": []},
                 },
+                {"type": "response.output_item.added", "output_index": 0, "item": item},
                 {"type": "response.output_item.done", "output_index": 0, "item": item},
                 {"type": "response.completed", "response": response},
             ]
@@ -175,12 +176,13 @@ def test_cap_on_final_answer(tmp_path, fake_responses, monkeypatch):
         return result
 
     monkeypatch.setattr(codex, "read_codex_turn", capture)
-    fake_responses[0].actions = ["tool", "tool", "answer"]
+    fake_responses[0].actions = ["mcp", "mcp", "answer"]
     with pytest.raises(RuntimeError, match="codex exceeded max_turns=2"):
-        run_binary(tmp_path, fake_responses, max_turns=2)
+        run_binary(tmp_path, fake_responses, allowed=[], mcp=True, max_turns=2)
     assert len(fake_responses[0].requests) == 3
     assert outcomes[0].model_requests == 3
-    assert any(getattr(getattr(item, "root", item), "type", None) == "agentMessage" for item in outcomes[0].items)
+    types = [getattr(getattr(item, "root", item), "type", None) for item in outcomes[0].items]
+    assert types.count("mcpToolCall") == 2 and "agentMessage" in types
 
 
 def test_effort_reaches_request(tmp_path, fake_responses):
@@ -193,6 +195,10 @@ def test_writes_denied(tmp_path, fake_responses):
     with pytest.raises(RuntimeError, match="codex exceeded max_turns=1"):
         run_binary(tmp_path, fake_responses, allowed=[], max_turns=1)
     assert len(fake_responses[0].requests) == 2
+    outputs = fake_responses[0].requests[1]["input"]
+    assert any(
+        item.get("type") == "custom_tool_call_output" and "patch rejected" in item.get("output", "") for item in outputs
+    )
     assert not (tmp_path / "hello.txt").exists()
 
 
