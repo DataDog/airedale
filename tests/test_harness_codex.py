@@ -14,7 +14,10 @@ global config).
 
 from __future__ import annotations
 
+import asyncio
 from types import SimpleNamespace
+
+import pytest
 
 from airedale.harness.base import AgentThought, AgentToolCall
 from airedale.harness.codex import (
@@ -22,7 +25,9 @@ from airedale.harness.codex import (
     ISOLATED_CODEX_HOME_DIRNAME,
     CodexRunner,
     _codex_output_segments,
+    read_codex_turn,
 )
+from airedale.types import ModelSpec
 
 
 def _item(**fields):
@@ -42,6 +47,71 @@ def _operator_home_with_auth(tmp_path, monkeypatch, *, with_auth: bool):
     (operator / "config.toml").write_text("[mcp_servers.leaky]\nurl = 'http://x'\n")
     monkeypatch.setenv("CODEX_HOME", str(operator))
     return operator
+
+
+def _event(method, **fields):
+    return SimpleNamespace(method=method, payload=SimpleNamespace(**fields))
+
+
+def _completed(status="completed", error=None):
+    return _event("turn/completed", turn=SimpleNamespace(id="turn-1", status=status, error=error))
+
+
+def _run_fake(runner):
+    return asyncio.run(
+        runner._run_agent(
+            model=ModelSpec.parse("openai/gpt-5.5"),
+            system_prompt="system",
+            user_prompt="user",
+            trace_headers={},
+            progress=None,
+        )
+    )
+
+
+class TestCodexTurnReader:
+    def test_completed_turn_gives_answer_usage_and_items(self, fake_codex, tmp_path):
+        usage = SimpleNamespace(total=SimpleNamespace(input_tokens=2, output_tokens=3, total_tokens=5))
+        fake_codex.handle.events = [
+            _event(
+                "item/completed", turn_id="turn-1", item=_item(type="agentMessage", text="answer", phase="final_answer")
+            ),
+            _event("thread/tokenUsage/updated", turn_id="turn-1", token_usage=usage),
+            _completed(),
+        ]
+        result = _run_fake(CodexRunner(cwd=tmp_path, codex_factory=fake_codex.factory))
+        assert result.answer == "answer"
+        assert result.usage.total_tokens == 5
+        assert fake_codex.handle.reads == 1
+
+    def test_single_reader(self, fake_codex):
+        fake_codex.handle.events = [_completed()]
+        result = asyncio.run(read_codex_turn(fake_codex.handle, max_turns=None, drain_seconds=0))
+        assert result.status == "completed"
+        assert fake_codex.handle.reads == 1
+
+    def test_events_of_another_turn_are_ignored(self, fake_codex):
+        fake_codex.handle.events = [
+            _event("item/completed", turn_id="other", item=object()),
+            _event("thread/tokenUsage/updated", turn_id="other", token_usage=object()),
+            _completed(),
+        ]
+        result = asyncio.run(read_codex_turn(fake_codex.handle, max_turns=None, drain_seconds=0))
+        assert result.items == [] and result.usage is None
+
+    def test_failed_turn_raises_its_message(self, fake_codex, tmp_path):
+        fake_codex.handle.events = [_completed("failed", SimpleNamespace(message="failure"))]
+        with pytest.raises(RuntimeError, match="failure"):
+            _run_fake(CodexRunner(cwd=tmp_path, codex_factory=fake_codex.factory))
+
+    def test_foreign_interrupt_fails_the_run(self, fake_codex, tmp_path):
+        fake_codex.handle.events = [_completed("interrupted")]
+        result = _run_fake(CodexRunner(cwd=tmp_path, codex_factory=fake_codex.factory))
+        assert str(result.error) == "codex turn interrupted"
+
+    def test_missing_completion_fails(self, fake_codex):
+        with pytest.raises(RuntimeError, match="turn completed event not received"):
+            asyncio.run(read_codex_turn(fake_codex.handle, max_turns=None, drain_seconds=0))
 
 
 class TestCodexOutputSegments:

@@ -51,6 +51,7 @@ from __future__ import annotations
 import logging
 import os
 import shutil
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -71,7 +72,7 @@ from airedale.types import ModelSpec, UsageMetrics
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Mapping
 
-    from openai_codex.models import JsonObject
+    from openai_codex.types import JsonObject
 
     from airedale.mcp import McpServerSpec
 
@@ -94,6 +95,51 @@ CODEX_GATEWAY_PROVIDER_ID = "dd_ai_devx_gateway"
 CODEX_BUILTIN_TOOLS: tuple[str, ...] = ("shell", "apply_patch", "update_plan", "web_search")
 # Per-run isolated CODEX_HOME directory name (staged under the run cwd).
 ISOLATED_CODEX_HOME_DIRNAME = ".dd-ai-devx-codex-home"
+
+
+@dataclass
+class CodexTurnOutcome:
+    items: list[Any] = field(default_factory=list)
+    usage: Any = None
+    status: str | None = None
+    error_message: str | None = None
+    model_requests: int = 0
+    cap_exceeded: bool = False
+
+
+async def read_codex_turn(handle: Any, *, max_turns: int | None, drain_seconds: float) -> CodexTurnOutcome:
+    outcome = CodexTurnOutcome()
+    stream = handle.stream()
+    try:
+        async for event in stream:
+            payload = event.payload
+            if event.method == "item/completed" and getattr(payload, "turn_id", None) == handle.id:
+                outcome.items.append(payload.item)
+            elif event.method == "thread/tokenUsage/updated" and getattr(payload, "turn_id", None) == handle.id:
+                outcome.usage = payload.token_usage
+            elif event.method == "turn/completed" and getattr(payload.turn, "id", None) == handle.id:
+                outcome.status = _enum_value(payload.turn.status)
+                error = getattr(payload.turn, "error", None)
+                outcome.error_message = getattr(error, "message", None)
+    finally:
+        await stream.aclose()
+    if outcome.status is None:
+        raise RuntimeError("turn completed event not received")
+    return outcome
+
+
+def _codex_final_answer(items: list[Any]) -> str | None:
+    unknown_phase = None
+    for item in reversed(items):
+        root = getattr(item, "root", item)
+        if _enum_value(getattr(root, "type", None)) != "agentMessage":
+            continue
+        phase = getattr(root, "phase", None)
+        if phase is not None and _enum_value(phase) == "final_answer":
+            return root.text
+        if phase is None and unknown_phase is None:
+            unknown_phase = root.text
+    return unknown_phase
 
 
 class CodexRunner(DecoratorSpanAgentRunner):
@@ -169,18 +215,22 @@ class CodexRunner(DecoratorSpanAgentRunner):
                 sandbox=Sandbox.read_only,
             )
             await _notify(progress, f"{SDK_NAME}/{model.label}: thread {getattr(thread, 'id', '<unknown>')}")
-            result = await thread.run(
+            handle = await thread.turn(
                 user_prompt,
                 approval_mode=ApprovalMode.auto_review,
                 cwd=self.cwd,
                 model=model.name,
                 sandbox=Sandbox.read_only,
             )
-        answer = str(getattr(result, "final_response", None) or "Codex did not produce a final response.")
-        usage = UsageMetrics.from_codex(getattr(result, "usage", None))
-        segments = _codex_output_segments(getattr(result, "items", []) or [])
+            result = await read_codex_turn(handle, max_turns=None, drain_seconds=0)
+        if result.status == "failed":
+            raise RuntimeError(result.error_message or "turn failed with status failed")
+        error = RuntimeError("codex turn interrupted") if result.status == "interrupted" else None
+        answer = str(_codex_final_answer(result.items) or "Codex did not produce a final response.")
+        usage = UsageMetrics.from_codex(result.usage)
+        segments = _codex_output_segments(result.items)
         tool_calls = [segment for segment in segments if isinstance(segment, AgentToolCall)]
-        return AgentRunResult(answer=answer, usage=usage, tool_calls=tool_calls, segments=segments)
+        return AgentRunResult(answer=answer, usage=usage, tool_calls=tool_calls, segments=segments, error=error)
 
     def _codex_env(self) -> dict[str, str]:
         """Build the Codex subprocess env (gateway wiring + CODEX_HOME isolation).
