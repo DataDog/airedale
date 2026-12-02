@@ -253,8 +253,8 @@ list).
 | Key | Type | Description |
 |-----|------|-------------|
 | `harness` | string | Default engine: `"native"` (default) or `"pi"` |
-| `max_turns` | int | Default outer agent loop cap (default `64`) |
-| `effort` | string | Reasoning effort hint: `"low"` / `"medium"` / `"high"` (default `"medium"`) |
+| `max_turns` | int | Default outer agent loop cap (default `64`); Codex counts model requests and fails above the cap |
+| `effort` | string | Reasoning effort hint (default `"medium"`); Codex accepts `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, `ultra` and can change a value the model does not support |
 | `system_prompt` | string | Default appended system prompt |
 | `skills` | list of strings | Default skill names (from the `skills` registry) |
 | `allowed_builtin_tools` | list of strings | Default built-in tool allow-list |
@@ -268,11 +268,27 @@ list).
 | `harness` | string | `"native"` (default: engine selected from the model provider) or `"pi"` (pi coding agent for every model) |
 | `system_prompt` | string | Optional; appended to the base system prompt |
 | `skills` | list of strings | Skill names referencing the `skills` registry |
-| `allowed_builtin_tools` | list of strings | Built-in tool allow-list. **Omitted = all built-in tools allowed**; an explicit empty list `[]` = no built-in tools; a list = exactly those (e.g. `["Read", "Grep"]`). For pi, Claude names (`Read`, `Grep`, `Glob`, `Bash`, `Edit`, `Write`, `LS`) map to the pi tools (`read`, `grep`, `find`, ...); other names go to pi unchanged. For pi, this list is the complete set of tools declared to the model (plus the MCP tools): a tool of a repo `.pi/extensions` extension is declared only when the list names it |
-| `max_turns` | int | Per-scenario override for `defaults.max_turns` |
-| `effort` | string | Per-scenario override for `defaults.effort` |
+| `allowed_builtin_tools` | list of strings | Built-in tool allow-list. **Omitted = all built-in tools allowed**; an explicit empty list `[]` = no built-in tools; a list = exactly those (e.g. `["Read", "Grep"]`), subject to the Codex limits below. For pi, Claude names (`Read`, `Grep`, `Glob`, `Bash`, `Edit`, `Write`, `LS`) map to the pi tools (`read`, `grep`, `find`, ...); other names go to pi unchanged. For pi, this list is the complete set of tools declared to the model (plus the MCP tools): a tool of a repo `.pi/extensions` extension is declared only when the list names it |
+| `max_turns` | int | Per-scenario override for `defaults.max_turns`; Codex counts model requests and fails above the cap |
+| `effort` | string | Per-scenario override for `defaults.effort`; Codex accepts the eight names listed above and can change an unsupported value |
 | `mcp_servers` | list of strings | MCP server names referencing the `mcp_servers` registry |
 | `workdir` | table | Optional working-directory config (see [Working directories](#working-directories)) |
+
+#### Codex built-in tools
+
+For an explicit `allowed_builtin_tools` list, Codex turns off each supported tool group that the list does not allow:
+
+| Codex group | Names that allow it |
+|---|---|
+| `shell` | `shell`, `Bash`, `BashOutput`, `KillShell`, `Read`, `NotebookRead`, `Grep`, `Glob`, `LS` |
+| `apply_patch` | `apply_patch`, `Edit`, `MultiEdit`, `Write`, `NotebookEdit` |
+| `web_search` | `web_search`, `WebSearch`, `WebFetch` |
+| `update_plan` | `update_plan`, `TodoWrite` |
+| `view_image` | `view_image` |
+| goal tools | `get_goal`, `create_goal`, `update_goal` (any one allows all three) |
+| sub-agents | `multi_agent`, `Task` |
+
+Codex uses controls for shell, web search, plan, image, goals, sub-agents, and user input. It always turns off `request_user_input`. It cannot remove `apply_patch`; when file edits are not allowed, the read-only sandbox and denied approvals prevent writes. With MCP servers, Codex can also declare `tool_search` and three MCP resource tools. A model outside the Codex catalog can declare other tools, so the reported inventory can differ. Unknown names produce a warning and are recorded in span metadata.
 
 #### MCP server fields (`[mcp_servers.<name>]`)
 
@@ -381,6 +397,7 @@ Notes:
   `codex login` the harness copies only `auth.json` into the isolated home — so
   login auth keeps working without pulling in the global `config.toml`. A
   repo-committed `.codex/config.toml` is not read by Codex for MCP servers.
+  The Codex turn cap requires usage in each model response; missing usage can make the count too low.
 - **Pi isolation.** <a id="pi-isolation"></a> Pi reads user-level config
   (settings, packages, extensions, MCP servers, models, skills, `AGENTS.md`,
   credentials) from its agent directory (default `~/.pi/agent`). The harness

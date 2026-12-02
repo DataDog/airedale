@@ -22,6 +22,9 @@ spans. We only have aggregate Codex output (final answer + flat tool-call list),
 not per-turn granularity, so the single ``llm`` span and the tool spans are
 reconstructed from that aggregate rather than from per-model-call events.
 
+Codex uses scenario effort, a model-request cap, and supported built-in tool
+controls. The cap requires usage in each model response.
+
 MCP servers are wired through ``CodexConfig(config_overrides=...)`` rendered by
 ``McpServerSpec.to_codex_config_overrides``; distributed-tracing headers from
 ``current_trace_headers()`` are merged into the per-server ``http_headers``
@@ -88,14 +91,7 @@ CODEX_EFFORTS: tuple[str, ...] = ("none", "minimal", "low", "medium", "high", "x
 CODEX_FRAMEWORK = "OpenAI Codex"
 # Custom model-provider id registered through config overrides for gateway use.
 CODEX_GATEWAY_PROVIDER_ID = "dd_ai_devx_gateway"
-# Built-in (non-MCP) tools Codex ships and that this runner maps into tool/thought
-# reporting. Codex does not gate built-ins on ``allowed_builtin_tools`` (that field
-# is informational for Codex), so these are always available at runtime; the
-# harness therefore lists them as the "available tools" when a scenario allows all
-# built-ins (``allowed_builtin_tools`` omitted), mirroring how the Claude runner
-# lists ``CLAUDE_BUILTIN_TOOLS`` for its own all-allowed case. ``update_plan`` is
-# surfaced here for the manifest even though plan updates are reported as
-# reasoning-style ``AgentThought`` segments rather than tool spans.
+# The default inventory is based on a model in the pinned Codex catalog.
 CODEX_BUILTIN_TOOLS: tuple[str, ...] = (
     "shell",
     "apply_patch",
@@ -287,18 +283,7 @@ class CodexRunner(DecoratorSpanAgentRunner):
         return metadata
 
     def _effective_builtin_tools(self) -> tuple[str, ...]:
-        """Return the built-in tools to report as available for this run.
-
-        Codex does **not** gate built-ins on ``allowed_builtin_tools`` (that field
-        is informational for Codex — see ``AGENTS.md``), so every Codex built-in is
-        always reachable regardless of the scenario's list. We therefore always
-        report the full ``CODEX_BUILTIN_TOOLS`` set as the available built-ins,
-        which also guarantees any observed built-in tool call (``shell`` /
-        ``apply_patch`` / ``web_search``) appears in the manifest and llm-span
-        tool definitions rather than looking like an undeclared tool in the UI.
-        Contrast the Claude runner, which *does* gate (``permission_mode`` =
-        ``dontAsk``) and so honors an explicit allow-list.
-        """
+        """Report the tools expected for a model in the pinned Codex catalog."""
         return codex_tool_plan(self.allowed_builtin_tools, has_mcp_servers=bool(self.mcp_servers)).reported_tools
 
     async def _run_agent(
