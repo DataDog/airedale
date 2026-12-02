@@ -348,6 +348,105 @@ def span_tree(monkeypatch, llmobs):
     return events
 
 
+class TestCodexRunSpans:
+    def test_manifest_reports_cap_and_tools(self, span_tree, llmobs, fake_codex, tmp_path):
+        import asyncio
+        from types import SimpleNamespace
+
+        from airedale.harness.codex import CodexRunner
+
+        fake_codex.handle.events = [
+            SimpleNamespace(
+                method="thread/tokenUsage/updated",
+                payload=SimpleNamespace(
+                    turn_id="turn-1", token_usage=SimpleNamespace(total=SimpleNamespace(total_tokens=1))
+                ),
+            ),
+            SimpleNamespace(
+                method="turn/completed", payload=SimpleNamespace(turn=SimpleNamespace(id="turn-1", status="completed"))
+            ),
+        ]
+        runner = CodexRunner(cwd=tmp_path, max_turns=2, allowed_builtin_tools=[], codex_factory=fake_codex.factory)
+        asyncio.run(runner.run(model=MODEL, system_prompt="S", user_prompt="Q", prompt_version="v", harness="h"))
+        metadata = next(
+            annotation["metadata"] for annotation in llmobs.annotations if "_dd" in annotation.get("metadata", {})
+        )
+        manifest = metadata["_dd"]["agent_manifest"]
+        assert manifest["max_iterations"] == 2
+        assert manifest["tools"] == [{"name": "apply_patch"}]
+        assert metadata["codex_unremovable_builtin_tools"] == ["apply_patch"]
+
+    def test_effort_in_agent_metadata(self, span_tree, llmobs, fake_codex, tmp_path):
+        import asyncio
+        from types import SimpleNamespace
+
+        from airedale.harness.codex import CodexRunner
+
+        fake_codex.handle.events = [
+            SimpleNamespace(
+                method="thread/tokenUsage/updated",
+                payload=SimpleNamespace(
+                    turn_id="turn-1", token_usage=SimpleNamespace(total=SimpleNamespace(total_tokens=1))
+                ),
+            ),
+            SimpleNamespace(
+                method="turn/completed", payload=SimpleNamespace(turn=SimpleNamespace(id="turn-1", status="completed"))
+            ),
+        ]
+        runner = CodexRunner(cwd=tmp_path, effort="low", codex_factory=fake_codex.factory)
+        asyncio.run(runner.run(model=MODEL, system_prompt="S", user_prompt="Q", prompt_version="v", harness="h"))
+        assert any(annotation.get("metadata", {}).get("effort") == "low" for annotation in llmobs.annotations)
+
+    @pytest.mark.parametrize("stream_error", [False, True])
+    def test_cap_keeps_partial_transcript(self, span_tree, llmobs, fake_codex, tmp_path, stream_error):
+        import asyncio
+        from types import SimpleNamespace
+
+        from openai_codex.errors import TransportClosedError
+
+        from airedale.harness.codex import CodexRunner
+
+        item = SimpleNamespace(
+            type="commandExecution",
+            id="cmd",
+            command="ls",
+            cwd="/w",
+            aggregated_output="ok",
+            exit_code=0,
+            status="completed",
+        )
+        fake_codex.handle.events = [
+            SimpleNamespace(method="item/completed", payload=SimpleNamespace(turn_id="turn-1", item=item)),
+            *[
+                SimpleNamespace(
+                    method="thread/tokenUsage/updated",
+                    payload=SimpleNamespace(
+                        turn_id="turn-1", token_usage=SimpleNamespace(total=SimpleNamespace(total_tokens=n))
+                    ),
+                )
+                for n in (1, 2, 3)
+            ],
+            SimpleNamespace(
+                method="turn/completed",
+                payload=SimpleNamespace(turn=SimpleNamespace(id="turn-1", status="interrupted")),
+            ),
+        ]
+        if stream_error:
+
+            async def stream():
+                for event in fake_codex.handle.events[:-1]:
+                    yield event
+                raise TransportClosedError("closed")
+
+            fake_codex.handle.stream = stream
+        runner = CodexRunner(cwd=tmp_path, max_turns=2, codex_factory=fake_codex.factory)
+        with pytest.raises(RuntimeError, match="codex exceeded max_turns=2"):
+            asyncio.run(runner.run(model=MODEL, system_prompt="S", user_prompt="Q", prompt_version="v", harness="h"))
+        assert fake_codex.handle.interrupts == 1
+        assert ("tool:shell", "agent") in span_tree
+        assert any("ls" in str(annotation) for annotation in llmobs.annotations)
+
+
 class TestDefaultRunPath:
     def test_single_llm_span_then_tool_spans(self, span_tree, llmobs):
         import asyncio

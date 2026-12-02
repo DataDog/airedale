@@ -14,15 +14,27 @@ global config).
 
 from __future__ import annotations
 
+import asyncio
 from types import SimpleNamespace
+
+import pytest
+from openai_codex import ApprovalMode
+from openai_codex.errors import CodexError, InvalidRequestError, TransportClosedError
+from openai_codex.types import ReasoningEffort
 
 from airedale.harness.base import AgentThought, AgentToolCall
 from airedale.harness.codex import (
     CODEX_BUILTIN_TOOLS,
+    CODEX_EFFORTS,
+    CODEX_MCP_RESOURCE_TOOLS,
+    CODEX_UNREMOVABLE_BUILTIN_TOOLS,
     ISOLATED_CODEX_HOME_DIRNAME,
     CodexRunner,
     _codex_output_segments,
+    codex_tool_plan,
+    read_codex_turn,
 )
+from airedale.types import ModelSpec
 
 
 def _item(**fields):
@@ -42,6 +54,236 @@ def _operator_home_with_auth(tmp_path, monkeypatch, *, with_auth: bool):
     (operator / "config.toml").write_text("[mcp_servers.leaky]\nurl = 'http://x'\n")
     monkeypatch.setenv("CODEX_HOME", str(operator))
     return operator
+
+
+def _event(method, **fields):
+    return SimpleNamespace(method=method, payload=SimpleNamespace(**fields))
+
+
+def _completed(status="completed", error=None):
+    return _event("turn/completed", turn=SimpleNamespace(id="turn-1", status=status, error=error))
+
+
+def _run_fake(runner):
+    return asyncio.run(
+        runner._run_agent(
+            model=ModelSpec.parse("openai/gpt-5.5"),
+            system_prompt="system",
+            user_prompt="user",
+            trace_headers={},
+            progress=None,
+        )
+    )
+
+
+class TestCodexTurnReader:
+    def test_completed_turn_gives_answer_usage_and_items(self, fake_codex, tmp_path):
+        usage = SimpleNamespace(total=SimpleNamespace(input_tokens=2, output_tokens=3, total_tokens=5))
+        fake_codex.handle.events = [
+            _event(
+                "item/completed", turn_id="turn-1", item=_item(type="webSearch", id="a", query="first", action=None)
+            ),
+            _event("thread/tokenUsage/updated", turn_id="turn-1", token_usage=usage),
+            _event(
+                "item/completed", turn_id="turn-1", item=_item(type="webSearch", id="b", query="second", action=None)
+            ),
+            _event("thread/tokenUsage/updated", turn_id="turn-1", token_usage=usage),
+            _event(
+                "item/completed", turn_id="turn-1", item=_item(type="agentMessage", text="answer", phase="final_answer")
+            ),
+            _completed(),
+        ]
+        result = _run_fake(CodexRunner(cwd=tmp_path, codex_factory=fake_codex.factory))
+        assert result.answer == "answer"
+        assert result.usage.total_tokens == 5
+        assert [item.arguments["query"] for item in result.tool_calls] == ["first", "second"]
+        assert fake_codex.handle.reads == 1
+
+    def test_single_reader(self, fake_codex):
+        fake_codex.handle.events = [_completed()]
+        result = asyncio.run(read_codex_turn(fake_codex.handle, max_turns=None, drain_seconds=0))
+        assert result.status == "completed"
+        assert fake_codex.handle.reads == 1
+
+    def test_events_of_another_turn_are_ignored(self, fake_codex):
+        fake_codex.handle.events = [
+            _event("item/completed", turn_id="other", item=object()),
+            _event("thread/tokenUsage/updated", turn_id="other", token_usage=object()),
+            _completed(),
+        ]
+        result = asyncio.run(read_codex_turn(fake_codex.handle, max_turns=None, drain_seconds=0))
+        assert result.items == [] and result.usage is None
+
+    def test_failed_turn_raises_its_message(self, fake_codex, tmp_path):
+        fake_codex.handle.events = [_completed("failed", SimpleNamespace(message="failure"))]
+        with pytest.raises(RuntimeError, match="failure"):
+            _run_fake(CodexRunner(cwd=tmp_path, codex_factory=fake_codex.factory))
+
+    def test_foreign_interrupt_fails_the_run(self, fake_codex, tmp_path):
+        fake_codex.handle.events = [_completed("interrupted")]
+        result = _run_fake(CodexRunner(cwd=tmp_path, codex_factory=fake_codex.factory))
+        assert str(result.error) == "codex turn interrupted"
+
+    def test_missing_completion_fails(self, fake_codex):
+        with pytest.raises(RuntimeError, match="turn completed event not received"):
+            asyncio.run(read_codex_turn(fake_codex.handle, max_turns=None, drain_seconds=0))
+
+
+def _usage_event(total, *, input_tokens=0, output_tokens=0):
+    total_usage = SimpleNamespace(total_tokens=total, input_tokens=input_tokens, output_tokens=output_tokens)
+    return _event("thread/tokenUsage/updated", turn_id="turn-1", token_usage=SimpleNamespace(total=total_usage))
+
+
+class TestCodexTurnCap:
+    def test_cap_interrupts_and_fails(self, fake_codex, tmp_path):
+        fake_codex.handle.events = [_usage_event(n) for n in (1, 2, 3)] + [_completed("interrupted")]
+        result = _run_fake(CodexRunner(cwd=tmp_path, max_turns=2, codex_factory=fake_codex.factory))
+        assert str(result.error) == "codex exceeded max_turns=2"
+        assert fake_codex.handle.interrupts == 1
+
+    def test_interrupt_race_with_completed_turn(self, fake_codex):
+        fake_codex.handle.interrupt_error = InvalidRequestError(-32600, "no active turn")
+        items = [_item(type="agentMessage", text=str(n), phase="final_answer") for n in (1, 2, 3)]
+        fake_codex.handle.events = [
+            event
+            for n, item in enumerate(items, 1)
+            for event in (_event("item/completed", turn_id="turn-1", item=item), _usage_event(n))
+        ] + [_completed()]
+        result = asyncio.run(read_codex_turn(fake_codex.handle, max_turns=2, drain_seconds=1))
+        assert result.cap_exceeded and result.status == "completed"
+        assert result.model_requests == 3 and result.items == items
+        assert result.usage.total.total_tokens == 3
+
+    def test_other_interrupt_error_stops_at_once(self, fake_codex):
+        fake_codex.handle.interrupt_error = CodexError("boom")
+        fake_codex.handle.events = [_usage_event(n) for n in (1, 2, 3)] + [_completed()]
+        result = asyncio.run(read_codex_turn(fake_codex.handle, max_turns=2, drain_seconds=30))
+        assert result.cap_exceeded and result.status is None
+
+    def test_no_completion_after_interrupt(self, fake_codex):
+        async def stream():
+            for n in (1, 2, 3):
+                yield _usage_event(n)
+            await asyncio.Event().wait()
+
+        fake_codex.handle.stream = stream
+        result = asyncio.run(read_codex_turn(fake_codex.handle, max_turns=2, drain_seconds=0.05))
+        assert result.cap_exceeded and result.status is None
+
+    def test_interrupt_without_reply_obeys_deadline_and_closes_stream(self, fake_codex):
+        closed = []
+        cancelled = []
+        item = _item(type="agentMessage", text="partial", phase="final_answer")
+
+        async def stream():
+            try:
+                yield _event("item/completed", turn_id="turn-1", item=item)
+                for n in (1, 2, 3):
+                    yield _usage_event(n)
+                await asyncio.Event().wait()
+            finally:
+                closed.append(True)
+
+        async def interrupt():
+            try:
+                await asyncio.Event().wait()
+            finally:
+                cancelled.append(True)
+
+        fake_codex.handle.stream = stream
+        fake_codex.handle.interrupt = interrupt
+
+        async def run():
+            return await asyncio.wait_for(read_codex_turn(fake_codex.handle, max_turns=2, drain_seconds=0.05), 1)
+
+        result = asyncio.run(run())
+        assert result.cap_exceeded and result.items == [item]
+        assert result.usage.total.total_tokens == 3
+        assert closed == [True] and cancelled == [True]
+
+    def test_interrupt_and_stream_share_one_deadline(self, fake_codex, monkeypatch):
+        timeouts = []
+        wait_for = asyncio.wait_for
+
+        async def record_wait(awaitable, timeout):
+            timeouts.append(timeout)
+            return await wait_for(awaitable, timeout)
+
+        async def stream():
+            for n in (1, 2, 3):
+                yield _usage_event(n)
+            await asyncio.Event().wait()
+
+        async def interrupt():
+            await asyncio.sleep(0.05)
+
+        fake_codex.handle.stream = stream
+        fake_codex.handle.interrupt = interrupt
+        monkeypatch.setattr(asyncio, "wait_for", record_wait)
+        result = asyncio.run(read_codex_turn(fake_codex.handle, max_turns=2, drain_seconds=0.15))
+        assert result.cap_exceeded
+        assert len(timeouts) == 2 and timeouts[1] <= timeouts[0] - 0.04
+
+    def test_stream_error_before_cap_propagates(self, fake_codex):
+        async def stream():
+            yield _usage_event(1)
+            raise TransportClosedError("closed")
+
+        fake_codex.handle.stream = stream
+        with pytest.raises(TransportClosedError, match="closed"):
+            asyncio.run(read_codex_turn(fake_codex.handle, max_turns=2, drain_seconds=1))
+
+    def test_duplicate_usage_counts_once(self, fake_codex):
+        fake_codex.handle.events = [_usage_event(1), _usage_event(1), _completed()]
+        result = asyncio.run(read_codex_turn(fake_codex.handle, max_turns=2, drain_seconds=1))
+        assert result.model_requests == 1
+
+    def test_usage_without_total_tokens(self, fake_codex):
+        fake_codex.handle.events = [_usage_event(0, input_tokens=n, output_tokens=1) for n in (1, 2, 3)] + [
+            _completed()
+        ]
+        result = asyncio.run(read_codex_turn(fake_codex.handle, max_turns=2, drain_seconds=1))
+        assert result.model_requests == 3 and result.cap_exceeded
+
+    def test_under_the_cap(self, fake_codex):
+        fake_codex.handle.events = [_usage_event(1), _usage_event(2), _completed()]
+        result = asyncio.run(read_codex_turn(fake_codex.handle, max_turns=2, drain_seconds=1))
+        assert not result.cap_exceeded and fake_codex.handle.interrupts == 0
+
+    def test_no_cap(self, fake_codex):
+        fake_codex.handle.events = [_usage_event(n) for n in range(1, 6)] + [_completed()]
+        result = asyncio.run(read_codex_turn(fake_codex.handle, max_turns=None, drain_seconds=1))
+        assert result.model_requests == 5 and fake_codex.handle.interrupts == 0
+
+
+class TestCodexEffort:
+    @pytest.mark.parametrize("effort", ["low", "medium"])
+    def test_effort_sent(self, fake_codex, tmp_path, effort):
+        fake_codex.handle.events = [_completed()]
+        _run_fake(CodexRunner(cwd=tmp_path, effort=effort, codex_factory=fake_codex.factory))
+        assert fake_codex.thread.turn_kwargs["effort"] == ReasoningEffort(effort)
+
+    def test_no_effort_sends_nothing(self, fake_codex, tmp_path):
+        fake_codex.handle.events = [_completed()]
+        _run_fake(CodexRunner(cwd=tmp_path, codex_factory=fake_codex.factory))
+        assert "effort" not in fake_codex.thread.turn_kwargs
+
+    def test_unknown_effort_refused(self, fake_codex, tmp_path):
+        runner = CodexRunner(cwd=tmp_path, effort="hgih", codex_factory=fake_codex.factory)
+        with pytest.raises(ValueError, match="unsupported Codex effort 'hgih'"):
+            asyncio.run(
+                runner.run(
+                    model=ModelSpec.parse("openai/gpt-5.5"),
+                    system_prompt="S",
+                    user_prompt="Q",
+                    prompt_version="v",
+                    harness="h",
+                )
+            )
+        assert fake_codex.config is None
+
+    def test_effort_list_matches_sdk(self):
+        assert tuple(member.value for member in ReasoningEffort) == CODEX_EFFORTS
 
 
 class TestCodexOutputSegments:
@@ -152,16 +394,55 @@ class TestCodexOutputSegments:
         assert _codex_output_segments(items) == []
 
 
-class TestCodexBuiltinTools:
-    def test_all_allowed_expands_to_full_builtin_set(self, tmp_path):
-        runner = CodexRunner(cwd=tmp_path)
-        assert runner._effective_builtin_tools() == CODEX_BUILTIN_TOOLS
+class TestCodexToolPlan:
+    def test_omitted_keeps_defaults(self):
+        plan = codex_tool_plan(None, has_mcp_servers=False)
+        assert plan.config_overrides == ("tools.experimental_request_user_input.enabled=false",)
+        assert plan.approval_mode == ApprovalMode.auto_review
+        assert plan.reported_tools == CODEX_BUILTIN_TOOLS
 
-    def test_explicit_allow_list_still_reports_full_set(self, tmp_path):
-        # Codex cannot gate built-ins, so the available-tools report is the full
-        # set regardless of the scenario's (informational) allow-list.
-        runner = CodexRunner(cwd=tmp_path, allowed_builtin_tools=["shell"])
-        assert runner._effective_builtin_tools() == CODEX_BUILTIN_TOOLS
+    def test_empty_list(self):
+        plan = codex_tool_plan((), has_mcp_servers=False)
+        assert len(plan.config_overrides) == 7
+        assert plan.approval_mode == ApprovalMode.deny_all
+        assert plan.reported_tools == plan.unremovable == CODEX_UNREMOVABLE_BUILTIN_TOOLS
+
+    def test_read_grep_gives_shell(self):
+        plan = codex_tool_plan(("Read", "Grep"), has_mcp_servers=False)
+        assert "features.shell_tool=false" not in plan.config_overrides
+        assert plan.approval_mode == ApprovalMode.deny_all
+        assert plan.reported_tools == ("shell", "apply_patch")
+
+    def test_edit_keeps_auto_review(self):
+        plan = codex_tool_plan(("Edit",), has_mcp_servers=False)
+        assert "features.shell_tool=false" in plan.config_overrides
+        assert plan.approval_mode == ApprovalMode.auto_review and not plan.unremovable
+
+    def test_task_turns_on_sub_agents(self):
+        plan = codex_tool_plan(("Task",), has_mcp_servers=False)
+        assert "features.multi_agent=false" not in plan.config_overrides
+        assert plan.reported_tools == ("apply_patch", "tool_search")
+
+    def test_ignored_names(self, fake_codex, tmp_path, caplog):
+        fake_codex.handle.events = [_completed()]
+        runner = CodexRunner(
+            cwd=tmp_path, allowed_builtin_tools=["ExitPlanMode", "request_user_input"], codex_factory=fake_codex.factory
+        )
+        _run_fake(runner)
+        assert runner._run_metadata()["codex_ignored_builtin_tools"] == ["ExitPlanMode", "request_user_input"]
+        assert "ExitPlanMode" in caplog.text and "request_user_input" in caplog.text
+
+    def test_empty_list_with_mcp_server(self):
+        plan = codex_tool_plan((), has_mcp_servers=True)
+        assert plan.reported_tools == ("apply_patch", "tool_search", *CODEX_MCP_RESOURCE_TOOLS)
+        assert plan.unremovable == ("apply_patch",)
+
+    def test_run_uses_plan(self, fake_codex, tmp_path):
+        fake_codex.handle.events = [_completed()]
+        _run_fake(CodexRunner(cwd=tmp_path, allowed_builtin_tools=[], codex_factory=fake_codex.factory))
+        assert fake_codex.start_kwargs["approval_mode"] == ApprovalMode.deny_all
+        assert fake_codex.thread.turn_kwargs["approval_mode"] == ApprovalMode.deny_all
+        assert len(fake_codex.config.config_overrides) == 7
 
 
 class TestCodexEnv:
