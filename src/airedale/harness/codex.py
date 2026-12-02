@@ -96,7 +96,29 @@ CODEX_GATEWAY_PROVIDER_ID = "dd_ai_devx_gateway"
 # lists ``CLAUDE_BUILTIN_TOOLS`` for its own all-allowed case. ``update_plan`` is
 # surfaced here for the manifest even though plan updates are reported as
 # reasoning-style ``AgentThought`` segments rather than tool spans.
-CODEX_BUILTIN_TOOLS: tuple[str, ...] = ("shell", "apply_patch", "update_plan", "web_search")
+CODEX_BUILTIN_TOOLS: tuple[str, ...] = (
+    "shell",
+    "apply_patch",
+    "web_search",
+    "view_image",
+    "get_goal",
+    "create_goal",
+    "update_goal",
+    "tool_search",
+)
+CODEX_UNREMOVABLE_BUILTIN_TOOLS: tuple[str, ...] = ("apply_patch",)
+CODEX_MCP_RESOURCE_TOOLS: tuple[str, ...] = ("list_mcp_resources", "list_mcp_resource_templates", "read_mcp_resource")
+CODEX_TOOL_ALIASES: dict[str, str] = {
+    **dict.fromkeys(
+        ("shell", "Bash", "BashOutput", "KillShell", "Read", "NotebookRead", "Grep", "Glob", "LS"), "shell"
+    ),
+    **dict.fromkeys(("apply_patch", "Edit", "MultiEdit", "Write", "NotebookEdit"), "apply_patch"),
+    **dict.fromkeys(("web_search", "WebSearch", "WebFetch"), "web_search"),
+    **dict.fromkeys(("update_plan", "TodoWrite"), "update_plan"),
+    "view_image": "view_image",
+    **dict.fromkeys(("get_goal", "create_goal", "update_goal"), "goals"),
+    **dict.fromkeys(("multi_agent", "Task"), "multi_agent"),
+}
 # Per-run isolated CODEX_HOME directory name (staged under the run cwd).
 ISOLATED_CODEX_HOME_DIRNAME = ".dd-ai-devx-codex-home"
 INTERRUPT_DRAIN_SECONDS = 30.0
@@ -108,6 +130,46 @@ def codex_effort(effort: str | None) -> ReasoningEffort | None:
     if effort not in CODEX_EFFORTS:
         raise ValueError(f"unsupported Codex effort '{effort}' (expected one of: {', '.join(CODEX_EFFORTS)})")
     return ReasoningEffort(effort)
+
+
+@dataclass(frozen=True)
+class CodexToolPlan:
+    config_overrides: tuple[str, ...]
+    approval_mode: ApprovalMode
+    reported_tools: tuple[str, ...]
+    unremovable: tuple[str, ...]
+    ignored: tuple[str, ...]
+
+
+def codex_tool_plan(allowed: tuple[str, ...] | None, *, has_mcp_servers: bool) -> CodexToolPlan:
+    overrides = ["tools.experimental_request_user_input.enabled=false"]
+    resources = CODEX_MCP_RESOURCE_TOOLS if has_mcp_servers else ()
+    if allowed is None:
+        return CodexToolPlan(tuple(overrides), ApprovalMode.auto_review, CODEX_BUILTIN_TOOLS + resources, (), ())
+    groups = {CODEX_TOOL_ALIASES[name] for name in allowed if name in CODEX_TOOL_ALIASES}
+    ignored = tuple(name for name in allowed if name not in CODEX_TOOL_ALIASES)
+    controls = {
+        "shell": "features.shell_tool=false",
+        "web_search": 'web_search="disabled"',
+        "view_image": "features.view_image=false",
+        "goals": "features.goals=false",
+        "multi_agent": "features.multi_agent=false",
+    }
+    overrides.extend(value for group, value in controls.items() if group not in groups)
+    overrides.append(f"tools.update_plan.enabled={'true' if 'update_plan' in groups else 'false'}")
+    reported = [
+        name
+        for name in ("shell", "apply_patch", "web_search", "update_plan", "view_image")
+        if name in groups or name == "apply_patch"
+    ]
+    if "goals" in groups:
+        reported.extend(("get_goal", "create_goal", "update_goal"))
+    if "multi_agent" in groups or has_mcp_servers:
+        reported.append("tool_search")
+    reported.extend(resources)
+    unremovable = () if "apply_patch" in groups else CODEX_UNREMOVABLE_BUILTIN_TOOLS
+    approval = ApprovalMode.deny_all if unremovable else ApprovalMode.auto_review
+    return CodexToolPlan(tuple(overrides), approval, tuple(reported), unremovable, ignored)
 
 
 @dataclass
@@ -216,7 +278,13 @@ class CodexRunner(DecoratorSpanAgentRunner):
         codex_effort(self.effort)
 
     def _run_metadata(self) -> dict[str, Any]:
-        return {"effort": self.effort} if self.effort is not None else {}
+        plan = codex_tool_plan(self.allowed_builtin_tools, has_mcp_servers=bool(self.mcp_servers))
+        metadata: dict[str, Any] = {"effort": self.effort} if self.effort is not None else {}
+        if plan.unremovable:
+            metadata["codex_unremovable_builtin_tools"] = list(plan.unremovable)
+        if plan.ignored:
+            metadata["codex_ignored_builtin_tools"] = list(plan.ignored)
+        return metadata
 
     def _effective_builtin_tools(self) -> tuple[str, ...]:
         """Return the built-in tools to report as available for this run.
@@ -231,7 +299,7 @@ class CodexRunner(DecoratorSpanAgentRunner):
         Contrast the Claude runner, which *does* gate (``permission_mode`` =
         ``dontAsk``) and so honors an explicit allow-list.
         """
-        return CODEX_BUILTIN_TOOLS
+        return codex_tool_plan(self.allowed_builtin_tools, has_mcp_servers=bool(self.mcp_servers)).reported_tools
 
     async def _run_agent(
         self,
@@ -243,13 +311,17 @@ class CodexRunner(DecoratorSpanAgentRunner):
         progress: ProgressCallback | None,
     ) -> AgentRunResult:
         skill_names = stage_skills_for_codex(self.skills, self.cwd)
+        plan = codex_tool_plan(self.allowed_builtin_tools, has_mcp_servers=bool(self.mcp_servers))
+        if plan.ignored:
+            logger.warning("Codex ignores built-in tool names: %s", ", ".join(plan.ignored))
         overrides = _codex_mcp_config_overrides(self.mcp_servers, trace_headers)
         overrides.extend(self._gateway_config_overrides())
+        overrides.extend(plan.config_overrides)
         config = CodexConfig(config_overrides=tuple(overrides), cwd=self.cwd, env=self._codex_env())
         thread_config: JsonObject | None = {"skill_approval": True} if skill_names else None
         async with self._codex_factory(config) as codex:
             thread = await codex.thread_start(
-                approval_mode=ApprovalMode.auto_review,
+                approval_mode=plan.approval_mode,
                 config=thread_config,
                 cwd=self.cwd,
                 developer_instructions=system_prompt,
@@ -259,10 +331,10 @@ class CodexRunner(DecoratorSpanAgentRunner):
             )
             await _notify(progress, f"{SDK_NAME}/{model.label}: thread {getattr(thread, 'id', '<unknown>')}")
             effort = codex_effort(self.effort)
-            turn_kwargs = {"effort": effort} if effort is not None else {}
+            turn_kwargs: dict[str, Any] = {"effort": effort} if effort is not None else {}
             handle = await thread.turn(
                 user_prompt,
-                approval_mode=ApprovalMode.auto_review,
+                approval_mode=plan.approval_mode,
                 cwd=self.cwd,
                 model=model.name,
                 sandbox=Sandbox.read_only,

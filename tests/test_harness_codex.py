@@ -18,6 +18,7 @@ import asyncio
 from types import SimpleNamespace
 
 import pytest
+from openai_codex import ApprovalMode
 from openai_codex.errors import CodexError, InvalidRequestError
 from openai_codex.types import ReasoningEffort
 
@@ -25,9 +26,12 @@ from airedale.harness.base import AgentThought, AgentToolCall
 from airedale.harness.codex import (
     CODEX_BUILTIN_TOOLS,
     CODEX_EFFORTS,
+    CODEX_MCP_RESOURCE_TOOLS,
+    CODEX_UNREMOVABLE_BUILTIN_TOOLS,
     ISOLATED_CODEX_HOME_DIRNAME,
     CodexRunner,
     _codex_output_segments,
+    codex_tool_plan,
     read_codex_turn,
 )
 from airedale.types import ModelSpec
@@ -202,7 +206,7 @@ class TestCodexEffort:
         assert fake_codex.config is None
 
     def test_effort_list_matches_sdk(self):
-        assert CODEX_EFFORTS == tuple(member.value for member in ReasoningEffort)
+        assert tuple(member.value for member in ReasoningEffort) == CODEX_EFFORTS
 
 
 class TestCodexOutputSegments:
@@ -313,16 +317,55 @@ class TestCodexOutputSegments:
         assert _codex_output_segments(items) == []
 
 
-class TestCodexBuiltinTools:
-    def test_all_allowed_expands_to_full_builtin_set(self, tmp_path):
-        runner = CodexRunner(cwd=tmp_path)
-        assert runner._effective_builtin_tools() == CODEX_BUILTIN_TOOLS
+class TestCodexToolPlan:
+    def test_omitted_keeps_defaults(self):
+        plan = codex_tool_plan(None, has_mcp_servers=False)
+        assert plan.config_overrides == ("tools.experimental_request_user_input.enabled=false",)
+        assert plan.approval_mode == ApprovalMode.auto_review
+        assert plan.reported_tools == CODEX_BUILTIN_TOOLS
 
-    def test_explicit_allow_list_still_reports_full_set(self, tmp_path):
-        # Codex cannot gate built-ins, so the available-tools report is the full
-        # set regardless of the scenario's (informational) allow-list.
-        runner = CodexRunner(cwd=tmp_path, allowed_builtin_tools=["shell"])
-        assert runner._effective_builtin_tools() == CODEX_BUILTIN_TOOLS
+    def test_empty_list(self):
+        plan = codex_tool_plan((), has_mcp_servers=False)
+        assert len(plan.config_overrides) == 7
+        assert plan.approval_mode == ApprovalMode.deny_all
+        assert plan.reported_tools == plan.unremovable == CODEX_UNREMOVABLE_BUILTIN_TOOLS
+
+    def test_read_grep_gives_shell(self):
+        plan = codex_tool_plan(("Read", "Grep"), has_mcp_servers=False)
+        assert "features.shell_tool=false" not in plan.config_overrides
+        assert plan.approval_mode == ApprovalMode.deny_all
+        assert plan.reported_tools == ("shell", "apply_patch")
+
+    def test_edit_keeps_auto_review(self):
+        plan = codex_tool_plan(("Edit",), has_mcp_servers=False)
+        assert "features.shell_tool=false" in plan.config_overrides
+        assert plan.approval_mode == ApprovalMode.auto_review and not plan.unremovable
+
+    def test_task_turns_on_sub_agents(self):
+        plan = codex_tool_plan(("Task",), has_mcp_servers=False)
+        assert "features.multi_agent=false" not in plan.config_overrides
+        assert plan.reported_tools == ("apply_patch", "tool_search")
+
+    def test_ignored_names(self, fake_codex, tmp_path, caplog):
+        fake_codex.handle.events = [_completed()]
+        runner = CodexRunner(
+            cwd=tmp_path, allowed_builtin_tools=["ExitPlanMode", "request_user_input"], codex_factory=fake_codex.factory
+        )
+        _run_fake(runner)
+        assert runner._run_metadata()["codex_ignored_builtin_tools"] == ["ExitPlanMode", "request_user_input"]
+        assert "ExitPlanMode" in caplog.text and "request_user_input" in caplog.text
+
+    def test_empty_list_with_mcp_server(self):
+        plan = codex_tool_plan((), has_mcp_servers=True)
+        assert plan.reported_tools == ("apply_patch", "tool_search", *CODEX_MCP_RESOURCE_TOOLS)
+        assert plan.unremovable == ("apply_patch",)
+
+    def test_run_uses_plan(self, fake_codex, tmp_path):
+        fake_codex.handle.events = [_completed()]
+        _run_fake(CodexRunner(cwd=tmp_path, allowed_builtin_tools=[], codex_factory=fake_codex.factory))
+        assert fake_codex.start_kwargs["approval_mode"] == ApprovalMode.deny_all
+        assert fake_codex.thread.turn_kwargs["approval_mode"] == ApprovalMode.deny_all
+        assert len(fake_codex.config.config_overrides) == 7
 
 
 class TestCodexEnv:
