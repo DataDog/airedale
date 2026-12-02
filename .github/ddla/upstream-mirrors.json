@@ -3,10 +3,5 @@
     "original_url": "https://github.com/rr-/docstring_parser",
     "mirror_url": "https://github.com/rr-/docstring_parser",
     "ref_mapping": {"branch:main": "tag:0.18.0"}
-  },
-  {
-    "original_url": "https://github.com/python-jsonschema/jsonschema-specifications",
-    "mirror_url": "https://github.com/python-jsonschema/jsonschema-specifications",
-    "ref_mapping": {"branch:main": "tag:v2025.9.1"}
   }
 ]

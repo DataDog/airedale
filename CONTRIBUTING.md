@@ -190,6 +190,9 @@ incomplete: do not use it, and find the cause of the scan failure.
 maps some upstream repositories to release tags. When the scanned version of
 a mapped package changes, update its tag in the same pull request. A deleted
 tag makes the scan fail. A moved tag does not necessarily make the scan fail.
+Do not map a repository when its default branch adds a license or a copyright
+for files in the release (for example, an upstream fix of missing attribution):
+the release tag then gives incomplete attribution.
 
 You cannot install the tool on macOS arm64 (`extractcode-7z` has no wheel for
 it). Use Linux x86-64, for example `docker run --platform linux/amd64`.
