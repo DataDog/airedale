@@ -158,7 +158,7 @@ class TestPerRunWorkspaces:
                 # LLMObs invokes the task once per (record x run).
                 for _ in range(self._n):
                     await self._task({"prompt": "hi"})
-                return {"rows": []}
+                return {"runs": [{"rows": [{"idx": i}]} for i in range(self._n)]}
 
         captured_experiment_kwargs: dict = {}
 
@@ -221,7 +221,7 @@ class TestPerRunWorkspaces:
                     return original(workdir)
 
                 wm.workspace = counting_workspace
-                await exp_mod._run_cell(
+                summary = await exp_mod._run_cell(
                     (model, scenario, task),
                     config=config,
                     gateway=None,
@@ -232,6 +232,7 @@ class TestPerRunWorkspaces:
                     progress=ProgressReporter(enabled=False),
                     workspace_manager=wm,
                 )
+                assert len(summary.rows) == 3
 
         asyncio.run(run())
 
@@ -247,6 +248,113 @@ class TestPerRunWorkspaces:
         assert len(constructed_cwds) == runs
         # Each run gets a distinct, fresh workspace.
         assert len(set(constructed_cwds)) == runs
+
+
+class TestCollectRows:
+    @pytest.mark.parametrize("runs", ["absent", None, []], ids=["absent", "none", "empty"])
+    def test_fallback_to_top_level_rows(self, runs):
+        from airedale.experiment import _collect_rows
+
+        result = {"rows": [{"idx": 1}]}
+        if runs != "absent":
+            result["runs"] = runs
+        assert _collect_rows(result) == ([{"idx": 1}], None)
+
+    @pytest.mark.parametrize("fallback", [None, 3, "bad", b"bad"])
+    def test_invalid_fallback_reports_warning(self, fallback):
+        from airedale.experiment import _collect_rows
+
+        assert _collect_rows({"rows": fallback}) == (
+            [],
+            "the top-level rows value is not a sequence, so no rows were counted",
+        )
+
+    def test_fallback_keeps_readable_rows_and_warns_about_invalid_rows(self):
+        from airedale.experiment import _collect_rows
+
+        assert _collect_rows({"rows": ({"idx": 1}, 1, {"idx": 3})}) == (
+            [{"idx": 1}, {"idx": 3}],
+            "1 of 3 top-level rows was not counted",
+        )
+
+    def test_non_empty_runs_ignore_top_level_rows(self):
+        from airedale.experiment import _collect_rows
+
+        assert _collect_rows({"runs": [{"rows": [{"idx": 2}]}], "rows": [{"idx": 1}]}) == ([{"idx": 2}], None)
+
+    def test_attribute_and_mapping_runs_give_same_rows(self):
+        from types import SimpleNamespace
+
+        from airedale.experiment import _collect_rows
+
+        row = {"idx": 1}
+        assert _collect_rows({"runs": [SimpleNamespace(rows=[row]), {"rows": [row]}]}) == ([row, row], None)
+
+    @pytest.mark.parametrize("bad_run", [{}, {"rows": None}, {"rows": [1]}])
+    def test_unsupported_run_is_skipped_with_warning(self, bad_run):
+        from airedale.experiment import _collect_rows
+
+        result = {"runs": [{"rows": [{"idx": 1}]}, bad_run, {"rows": [{"idx": 3}]}], "rows": [{"idx": 1}]}
+        assert _collect_rows(result) == (
+            [{"idx": 1}, {"idx": 3}],
+            "1 of 3 runs has an unsupported shape and was not counted",
+        )
+
+    def test_runs_not_a_list_reads_no_rows(self):
+        from airedale.experiment import _collect_rows
+
+        assert _collect_rows({"runs": {}, "rows": [{"idx": 1}]}) == (
+            [],
+            "the runs value is not a list, so no runs were counted",
+        )
+
+    def test_run_cell_passes_warning_to_cell_summary(self, tmp_path, monkeypatch):
+        from airedale import experiment as exp_mod
+        from airedale.progress import ProgressReporter
+        from airedale.workdir import WorkspaceManager
+
+        class FakeExperiment:
+            url = ""
+
+            async def run(self, **kwargs):
+                return {"runs": [{"rows": [{}]}, {}, {"rows": [{}]}], "rows": [{}]}
+
+        class FakeLLMObs:
+            @staticmethod
+            def async_experiment(**kwargs):
+                return FakeExperiment()
+
+            @staticmethod
+            def flush():
+                pass
+
+        monkeypatch.setattr(exp_mod, "LLMObs", FakeLLMObs)
+        monkeypatch.setattr(exp_mod.dataset_module, "dataset_for_task", lambda ds, task: None)
+        model = ModelSpec.parse("openai/gpt-4o")
+        scenario = ScenarioConfig(name="s")
+        task = TaskConfig(id="t", prompt="Q", criteria=("c",))
+        config = ExperimentConfig(project="p", models=(model.label,), scenarios=(scenario,), tasks=(task,))
+
+        async def run():
+            async with WorkspaceManager(config_dir=tmp_path) as wm:
+                return await exp_mod._run_cell(
+                    (model, scenario, task),
+                    config=config,
+                    gateway=None,
+                    dataset=None,
+                    judge_model=model.label,
+                    runs=3,
+                    fail_fast=False,
+                    progress=ProgressReporter(enabled=False),
+                    workspace_manager=wm,
+                )
+
+        result = asyncio.run(run())
+        warning = "1 of 3 runs has an unsupported shape and was not counted"
+        assert result.row_warning == warning
+        cell = exp_mod._to_experiment_summaries([result])[0]
+        assert cell.num_runs == 2
+        assert cell.warning == warning
 
 
 # ---------------------------------------------------------------------------
