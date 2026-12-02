@@ -957,33 +957,37 @@ class ManagedMcpServer:
             preexec_fn=os.setsid if hasattr(os, "setsid") else None,
         )
         self.owns_process = True
-        # Drain the pipes for the whole lifetime of the server so its buffers
-        # never fill (which would block the child and deadlock teardown).
-        self._start_draining()
+        try:
+            # Drain the pipes for the whole lifetime of the server so its buffers
+            # never fill (which would block the child and deadlock teardown).
+            self._start_draining()
 
-        # Wait for health check
-        deadline = time.monotonic() + MANAGED_MCP_HEALTH_TIMEOUT_SECONDS
-        while time.monotonic() < deadline:
-            if self.process.returncode is not None:
-                # Process died during startup; the drain tasks have captured
-                # whatever it wrote before exiting.
-                await self.process.wait()
-                await self._stop_draining()
-                raise RuntimeError(
-                    f"MCP server {self.spec.name} process died (exit code {self.process.returncode})\n"
-                    f"stdout: {self._output['stdout'].text()}\nstderr: {self._output['stderr'].text()}"
-                )
+            # Wait for health check
+            deadline = time.monotonic() + MANAGED_MCP_HEALTH_TIMEOUT_SECONDS
+            while time.monotonic() < deadline:
+                if self.process.returncode is not None:
+                    # Process died during startup; the drain tasks have captured
+                    # whatever it wrote before exiting.
+                    await self.process.wait()
+                    await self._stop_draining()
+                    raise RuntimeError(
+                        f"MCP server {self.spec.name} process died (exit code {self.process.returncode})\n"
+                        f"stdout: {self._output['stdout'].text()}\nstderr: {self._output['stderr'].text()}"
+                    )
 
-            if await self._is_healthy():
-                logger.info("MCP server %s started and reachable", self.spec.name)
-                return self
+                if await self._is_healthy():
+                    logger.info("MCP server %s started and reachable", self.spec.name)
+                    return self
 
-            await asyncio.sleep(MANAGED_MCP_HEALTH_POLL_SECONDS)
+                await asyncio.sleep(MANAGED_MCP_HEALTH_POLL_SECONDS)
 
-        # Timed out
-        raise RuntimeError(
-            f"MCP server {self.spec.name} failed to become reachable within {MANAGED_MCP_HEALTH_TIMEOUT_SECONDS}s"
-        )
+            # Timed out
+            raise RuntimeError(
+                f"MCP server {self.spec.name} failed to become reachable within {MANAGED_MCP_HEALTH_TIMEOUT_SECONDS}s"
+            )
+        except (Exception, asyncio.CancelledError):
+            await asyncio.shield(self._terminate())
+            raise
 
     async def __aexit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
         if not (self.process and self.owns_process):
@@ -1027,31 +1031,56 @@ class ManagedMcpServer:
             return
         try:
             self._signal_group(signal.SIGTERM, fallback=process.terminate)
-            try:
-                await asyncio.wait_for(process.wait(), timeout=MANAGED_MCP_TERMINATE_TIMEOUT_SECONDS)
+            if await self._wait_stopped(MANAGED_MCP_TERMINATE_TIMEOUT_SECONDS):
                 return
-            except TimeoutError:
-                logger.warning("MCP server %s did not terminate gracefully, forcing kill", self.spec.name)
+            logger.warning("MCP server %s did not terminate gracefully, forcing kill", self.spec.name)
             self._signal_group(signal.SIGKILL, fallback=process.kill)
-            with contextlib.suppress(Exception):
-                await process.wait()
+            if not await self._wait_stopped(MANAGED_MCP_TERMINATE_TIMEOUT_SECONDS):
+                logger.warning("MCP server %s: a process is still alive after SIGKILL", self.spec.name)
         finally:
             # Stop reading the pipes regardless: a detached grandchild may still
             # hold the write end, so a drain task could otherwise block forever
             # and keep the event loop alive after every eval has finished.
             await self._stop_draining()
 
+    async def _wait_stopped(self, timeout: float) -> bool:
+        process = self.process
+        if process is None:
+            return True
+        deadline = time.monotonic() + timeout
+        while True:
+            group_alive = False
+            if hasattr(os, "killpg"):
+                try:
+                    os.killpg(process.pid, 0)
+                    group_alive = True
+                except ProcessLookupError:
+                    pass
+                except PermissionError:
+                    group_alive = True
+            if process.returncode is not None and not group_alive:
+                await process.wait()
+                return True
+            if time.monotonic() >= deadline:
+                return False
+            await asyncio.sleep(min(0.05, max(0.0, deadline - time.monotonic())))
+
     def _signal_group(self, sig: int, *, fallback: Any) -> None:
         """Signal the child's process group, falling back to the lone child."""
         process = self.process
-        if process is None or process.returncode is not None:
+        if process is None:
             return
         if hasattr(os, "killpg"):
-            with contextlib.suppress(ProcessLookupError, PermissionError):
-                os.killpg(os.getpgid(process.pid), sig)
+            try:
+                os.killpg(process.pid, sig)
                 return
-        with contextlib.suppress(ProcessLookupError):
-            fallback()
+            except ProcessLookupError:
+                return
+            except PermissionError:
+                pass
+        if process.returncode is None:
+            with contextlib.suppress(ProcessLookupError):
+                fallback()
 
     async def _is_healthy(self) -> bool:
         """Check if the server is reachable by issuing an MCP tools/list call."""
