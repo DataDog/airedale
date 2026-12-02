@@ -199,7 +199,16 @@ The handler does only 3 things, all safe in a signal handler:
 
 The second check closes the gap where a signal comes just after the first check: `_bounded` runs only after a new function entry, and the handler runs at the latest there.
 
-**All cells end before the cleanup.** `run_experiments` keeps the task of each cell (`cell_tasks`), and `matrix_task` is `asyncio.gather(*cell_tasks)`. `asyncio.gather` gives the first error of a cell at once and does not stop the other cells; this is also true when one cell is cancelled alone. So a `finally` block, inside the `async with` block, cancels each cell task that still runs **and has no cancel request yet** (`not task.done() and task.cancelling() == 0`), then waits for all of them (`asyncio.gather(*cell_tasks, return_exceptions=True)`) before the workspaces and servers close. The `task.cancelling() == 0` check is necessary: after a Ctrl+C, `matrix_task.cancel()` already sent 1 cancel to each cell, and the gather ends as soon as the first cell has ended. A second cancel would then stop a slower cell in the middle of its own cleanup (a local check with 2 cells, on Python 3.12 and 3.14, showed exactly this). A cell that ignored its first cancel has `cancelling() == 0` again, so it gets a new one. This applies on every path out of the matrix: a normal end, a Ctrl+C, a cell that cancels itself, and the first error with `--fail-fast`.
+**All cells end before the cleanup.** `run_experiments` keeps the task of each cell (`cell_tasks`, made with `asyncio.create_task(..., name="<model> / <scenario> / <task>")`), and `matrix_task` is `asyncio.gather(*cell_tasks)`. `asyncio.gather` gives the first error of a cell at once and does not stop the other cells; this is also true when one cell is cancelled alone. So a `finally` block, inside the `async with` block, calls `_stop_cells(cell_tasks)` before the workspaces and servers close. `_stop_cells` has 3 phases:
+1. **1 cancel for each cell that has none.** It cancels each cell task that still runs **and has no cancel request yet** (`not task.done() and task.cancelling() == 0`). After a Ctrl+C, `matrix_task.cancel()` already sent 1 cancel to each cell, so no cell gets a second cancel here. A second cancel at this time would stop a slower cell in the middle of its own cleanup (a local check with 2 cells, on Python 3.12 and 3.14, showed exactly this).
+2. **A grace period for the cleanup of each cell.** It waits for the cells that still run, up to `CELL_CLEANUP_GRACE_SECONDS` (30 seconds), with `asyncio.wait(pending, timeout=...)`. This wait does not cancel anything. A cell that ends its cleanup in this time is never cancelled again.
+3. **1 more cancel, then go on.** A cell that still runs after the grace period has caught its cancel without stopping (it caught `CancelledError` and did not raise it again, so `task.cancelling()` stays `1` and `task.done()` stays false). `_stop_cells` writes a warning with the names of these cells, cancels each of them 1 more time, and waits again, up to `CELL_CLEANUP_GRACE_SECONDS`. If a cell still runs after that, `_stop_cells` writes a second warning and returns, so the shared cleanup goes on. `run_experiments` never waits longer than 2 grace periods (60 seconds) for the cells.
+
+Then `_stop_cells` reads the error of each cell that ended with one (`task.exception()`), so that `asyncio` does not log "exception was never retrieved". This applies on every path out of the matrix: a normal end (all tasks are done, so there is no wait), a Ctrl+C, a cell that cancels itself, and the first error with `--fail-fast`.
+
+**Why 30 seconds.** The longest bounded cleanup in a cell is the stop of pi: 2 times `PI_TERMINATE_GRACE_SECONDS` (5 seconds) and `PI_STDERR_DRAIN_SECONDS` (2 seconds), so 12 seconds (`src/airedale/harness/pi.py:232-235`). 30 seconds leaves time for the removal of the workspace and for the status call of ddtrace after that. It is the same value as `MANAGED_MCP_HEALTH_TIMEOUT_SECONDS` (`mcp.py:46`).
+
+**The limit.** A cell that catches every cancel and never ends is a defect of that cell. `run_experiments` does not wait for it after the second grace period, and it writes a warning. But `asyncio.run` waits for all tasks when it closes the loop, so the process can still wait for that cell; the second Ctrl+C force-quits it, as today. The cells of Airedale raise `CancelledError` again after their cleanup: `experiment_task` keeps a cancellation as it is (`src/airedale/safe_log.py:94-116`), and `tests/test_experiment_errors.py:379-414` checks that a cancelled real cell (with the real ddtrace experiment) raises `CancelledError`. So this limit applies only to a defect in a library.
 
 **Errors after a request.** After a recorded request, any `BaseException` that leaves the `async with` block counts as an interrupt, not as a runtime error. Examples: a managed MCP server that times out during startup (`src/airedale/mcp.py:964-985`), or a `BaseExceptionGroup` that holds a cancellation. After cleanup, `run_experiments` writes 1 line, `Error after the interrupt: <summary>`, where `<summary>` is `exception_summary(error)` (types and place only, never the raw text, `src/airedale/safe_log.py:33`). A force-quit is not changed: `KeyboardInterrupt`, `SystemExit`, and a group that holds one of them are raised again (`error.subgroup((KeyboardInterrupt, SystemExit))` is not `None` for such a group). Without a recorded request, errors propagate as today.
 
@@ -240,7 +249,7 @@ async def run_experiments(config: ExperimentConfig) -> list[ExperimentRunSummary
         try:
             async with WorkspaceManager(config_dir=config.config_dir), managed_servers(managed_specs):
                 if not shutdown_requested:  # A request during startup: the matrix does not start.
-                    cell_tasks = [asyncio.ensure_future(_bounded(cell)) for cell in matrix]
+                    cell_tasks = [asyncio.create_task(_bounded(cell), name=_cell_name(cell)) for cell in matrix]
                     matrix_task = asyncio.gather(*cell_tasks)
                     try:
                         summaries = list(await matrix_task)
@@ -248,12 +257,7 @@ async def run_experiments(config: ExperimentConfig) -> list[ExperimentRunSummary
                         matrix_cancelled = True
                     finally:
                         # `gather` does not stop the other cells when 1 cell fails or is cancelled alone.
-                        # A cell that already has a cancel request is not cancelled again: that would
-                        # stop it in the middle of its own cleanup.
-                        for task in cell_tasks:
-                            if not task.done() and task.cancelling() == 0:
-                                task.cancel()
-                        await asyncio.gather(*cell_tasks, return_exceptions=True)
+                        await _stop_cells(cell_tasks)
         except BaseException as error:
             if not shutdown_requested or _is_force_quit(error):
                 raise
@@ -273,6 +277,29 @@ def _is_force_quit(error: BaseException) -> bool:
     if isinstance(error, BaseExceptionGroup):
         return error.subgroup((KeyboardInterrupt, SystemExit)) is not None
     return isinstance(error, (KeyboardInterrupt, SystemExit))
+
+
+CELL_CLEANUP_GRACE_SECONDS = 30.0
+
+
+async def _stop_cells(cell_tasks: list[asyncio.Task[ExperimentRunSummary]]) -> None:
+    """Stop all cells before the shared cleanup: 1 cancel, a grace period, 1 more cancel, a grace period."""
+    for task in cell_tasks:
+        if not task.done() and task.cancelling() == 0:  # Never a second cancel during the cleanup of a cell.
+            task.cancel()
+    pending = {task for task in cell_tasks if not task.done()}
+    if pending:
+        _, pending = await asyncio.wait(pending, timeout=CELL_CLEANUP_GRACE_SECONDS)
+    if pending:  # These cells caught their cancel and did not stop.
+        _warn(f"{_names(pending)} did not stop {CELL_CLEANUP_GRACE_SECONDS:g}s after the cancel; cancelling again")
+        for task in pending:
+            task.cancel()
+        _, pending = await asyncio.wait(pending, timeout=CELL_CLEANUP_GRACE_SECONDS)
+    if pending:
+        _warn(f"{_names(pending)} still run; the cleanup goes on without them")
+    for task in cell_tasks:
+        if task.done() and not task.cancelled():
+            task.exception()  # Mark the error as read; `gather` or the caller reports it.
 ```
 
 **Cleanup of a managed server that fails to start.** `ManagedMcpServer.__aenter__` puts the part after the process start in a `try` block: the start of the pipe readers and the health wait (`mcp.py:962-985`). On `Exception` or `asyncio.CancelledError`, it runs `await asyncio.shield(self._terminate())`, then raises the same error again. `KeyboardInterrupt` (force-quit) is not caught, so a force-quit stays fast, as today.
@@ -325,7 +352,7 @@ class ManagedMcpServer:
 | Before the handler is installed (LLM Observability setup, dataset creation) | The handler of `asyncio.run` cancels the main task, and `asyncio.run` raises `KeyboardInterrupt` (`cli.py:147-151`). No change. | `130` |
 | During startup | The flag is set. Startup finishes. The matrix does not start. Cleanup runs. | `130` |
 | During startup, and startup then fails | The server that failed stops its whole process group. The other servers and the workspaces are cleaned up. 1 line with the error types and place. | `130` |
-| While cells run | `matrix_task` is cancelled. Cells that wait for the semaphore do not start. All cells end, then cleanup runs. | `130` |
+| While cells run | `matrix_task` is cancelled. Cells that wait for the semaphore do not start. All cells end (a cell that catches its cancel gets 1 more cancel after the grace period), then cleanup runs. | `130` |
 | While cells run, and a cell then raises a group that holds a cancellation | All cells end, then cleanup runs. 1 line with the error types and place. | `130` |
 | During the last cell, which returns before the cancel runs | The matrix completes, but the request was recorded, so the results are discarded. Cleanup runs. | `130` |
 | After the matrix finished, during cleanup | The request was recorded, so the results are discarded. Cleanup finishes. | `130` |
@@ -397,7 +424,7 @@ A new `README.md` section, `## Run in CI`, goes after "CLI reference" and before
 
 1. `src/airedale/cli.py:94-99`: add `--min-score` and its type function.
 2. `src/airedale/cli.py:130-163`: catch `EvaluationInterrupted` (exit `130`), and run the gate.
-3. `src/airedale/experiment.py:160-224`: the interrupt handling, the cell tasks, and `_is_force_quit` in section 2.3.
+3. `src/airedale/experiment.py:160-224`: the interrupt handling, the cell tasks, `_stop_cells`, `CELL_CLEANUP_GRACE_SECONDS`, and `_is_force_quit` in section 2.3.
 4. `src/airedale/experiment.py:58-68` and `:335-343`: the `expected_rows` field, set to `runs` in `_run_cell`. `_collect_rows`, `_to_experiment_summaries`, `rows=`, and `row_warning=` do not change.
 5. `src/airedale/score_gate.py`: new module. It uses `_to_experiment_summaries` and `ExperimentSummary` as they are.
 6. `src/airedale/mcp.py:933-1054`: the startup cleanup of `ManagedMcpServer.__aenter__`, `_terminate`, `_signal_group`, and the new `_wait_stopped` in section 2.3.
@@ -486,6 +513,12 @@ A new `README.md` section, `## Run in CI`, goes after "CLI reference" and before
 
 **Discarded: cancel each cell again in the `finally` block, without the `cancelling()` check.** After a Ctrl+C, each cell already has a cancel request. A second cancel stops a slower cell in the middle of its cleanup, and the shared teardown then runs while that cleanup is not complete.
 
+**Discarded: skip the cells that have a cancel request, then wait for all cells without a time limit.** A cell that caught its cancel and goes on waiting keeps `task.cancelling() == 1` and `task.done() == False` (reproduced on Python 3.12.15 and 3.14.7). It never gets a new cancel, so `run_experiments` waits forever.
+
+**Discarded: decide by `task.cancelling()` alone whether a cell is in its cleanup or ignores its cancel.** Both cases have the same state from outside the task (`cancelling() == 1`, not done). Only time can tell them apart, so the design uses a grace period.
+
+**Discarded: no second cancel, only a time limit, then go on.** A cell that caught 1 cancel would then still run during the shared cleanup, with its workspace and servers removed. A second cancel stops most such cells (all the cases in the local check), and it comes only after the grace period, so it does not cut a normal cleanup short.
+
 ### 3.6 CI recipe install model
 
 **Chosen:** a uv project with a Git dependency at a fixed commit, a committed `uv.lock`, and `uv run --frozen airedale`.
@@ -527,7 +560,9 @@ A new `README.md` section, `## Run in CI`, goes after "CLI reference" and before
 | A Ctrl+C during the last seconds of cleanup discards a complete result. | Accepted: the user asked to stop, and `130` says so. The README exit code table says that a Ctrl+C at any time gives `130`. |
 | The SIGINT tests stop the test process. | While the test runs, the handler replaces the default SIGINT action, so the signal does not reach pytest. A test checks that the old handler is back after the run. |
 | On Windows, a console Ctrl+C also reaches the child processes (agent CLIs, managed servers), and they can fail at once. | The rule covers it: after a recorded request, an error of any type counts as an interrupt, so the exit is still `130`. Windows is not a supported platform yet (`README.md:103`); the Windows CI job is not required, but a failure there is a regression. |
-| A second cancel stops a cell in the middle of its cleanup. | The `finally` block cancels only cells without a cancel request. A SIGINT test with 2 cells checks that both cells finish their awaited cleanup before the shared teardown. |
+| A second cancel stops a cell in the middle of its cleanup. | `_stop_cells` cancels only cells without a cancel request, and the second cancel comes only after a grace period of 30 seconds (2.5 times the longest bounded cleanup of a cell). A SIGINT test with 2 cells checks that both cells finish their awaited cleanup before the shared teardown. |
+| A cell that catches its cancel makes `run_experiments` wait forever. | `_stop_cells` waits at most 2 grace periods (60 seconds), with a second cancel between them, then goes on with a warning. Tests check a cell that catches 1 cancel (it stops after the second cancel) and a cell that catches every cancel (`run_experiments` goes on after 2 grace periods). |
+| A cell that catches every cancel keeps the process alive after `run_experiments` ends. | Accepted limit: `asyncio.run` waits for all tasks when it closes. The warning names the cell, and the second Ctrl+C force-quits. The cells of Airedale raise `CancelledError` again (`tests/test_experiment_errors.py:379-414`). |
 | A Python-level handler runs at an unsafe time. | The handler only sets a bool, calls `signal.signal`, and calls `loop.call_soon_threadsafe`. The print and the cancel run in the event loop. `asyncio.Runner` uses the same pattern. |
 | ddtrace changes the shape of `result["runs"]`. | The version is pinned. If a run cannot be read, `_collect_rows` sets a row warning and counts fewer rows, so the gate fails (no false pass). |
 | The gate and the summary table disagree. | The gate uses the same `ExperimentSummary` objects as the table (`_to_experiment_summaries`, `ExperimentSummary.add_row`). Integration tests check the Score and Errors columns and the gate result on the same run. |
@@ -588,7 +623,10 @@ A new `README.md` section, `## Run in CI`, goes after "CLI reference" and before
 13. SIGINT, then a group that holds a cancellation: the fake `_run_cell` sends SIGINT, then raises `BaseExceptionGroup(marker, [ValueError(marker), asyncio.CancelledError()])`. `run_experiments` raises `EvaluationInterrupted`, and `stderr` does not have the marker.
 14. Force-quit after SIGINT: a synchronous test runs `asyncio.run(run_experiments(...))`. The fake `managed_servers.__aenter__` sends SIGINT, then raises `KeyboardInterrupt`. The test checks that `KeyboardInterrupt` leaves `asyncio.run` (`pytest.raises(KeyboardInterrupt)`). A second case raises `BaseExceptionGroup("x", [KeyboardInterrupt()])`, and the test checks that the group leaves `asyncio.run`.
 15. `_is_force_quit`: true for `KeyboardInterrupt()`, `SystemExit()`, and `BaseExceptionGroup("x", [ValueError(), KeyboardInterrupt()])`; false for `ValueError()`, `asyncio.CancelledError()`, and `BaseExceptionGroup("x", [ValueError(), asyncio.CancelledError()])`.
-16. SIGINT with 2 cells that each have an awaited cleanup: `jobs = 2`. The first fake `_run_cell` sends SIGINT, then waits for an event that is never set; its `finally` block writes "cell 1 cleanup". The second waits for an event that is never set; its `finally` block waits 2 times (`await asyncio.sleep(0.05)`), then writes "cell 2 cleanup". The fake `managed_servers.__aexit__` writes "teardown". `run_experiments` raises `EvaluationInterrupted`, and "cell 1 cleanup" and "cell 2 cleanup" are both in the list before "teardown". Without the `cancelling()` check, "cell 2 cleanup" is missing.
+16. SIGINT with 2 cells that each have an awaited cleanup: `jobs = 2`. The first fake `_run_cell` sends SIGINT, then waits for an event that is never set; its `finally` block writes "cell 1 cleanup". The second waits for an event that is never set; its `finally` block waits 2 times (`await asyncio.sleep(0.05)`), then writes "cell 2 cleanup". The fake `managed_servers.__aexit__` writes "teardown". `run_experiments` raises `EvaluationInterrupted`, and "cell 1 cleanup" and "cell 2 cleanup" are both in the list before "teardown". Without the `cancelling()` check, "cell 2 cleanup" is missing. The test also checks that no warning of `_stop_cells` is in `stderr` (the cleanup took less than the grace period).
+17. A cell that catches 1 cancel: `CELL_CLEANUP_GRACE_SECONDS` is set to `0.2`, `jobs = 2`. The first fake `_run_cell` sends SIGINT, then waits. The second catches `CancelledError` 1 time without raising it again, waits for an event that is never set, and writes "cell 2 cleanup" in its `finally` block. `run_experiments` raises `EvaluationInterrupted` within 2 seconds, "cell 2 cleanup" is in the list before "teardown", and `stderr` has the "did not stop ... cancelling again" warning with the name of the second cell.
+18. A cell that catches every cancel: `CELL_CLEANUP_GRACE_SECONDS` is set to `0.2`. The second fake `_run_cell` catches each `CancelledError` in a loop until a test event is set. `run_experiments` raises `EvaluationInterrupted` within 2 seconds, "teardown" is in the list, and `stderr` has both warnings of `_stop_cells`. Then the test sets the event, so the task ends before the test loop closes.
+19. The same 2 cases without a signal, on the `--fail-fast` path of test 12 (the first cell raises `ExperimentTaskError`): the run raises the same `ExperimentTaskError` within 2 seconds in both cases, and "cell 2 cleanup" is in the list before "teardown" for the cell that catches 1 cancel.
 
 `tests/test_mcp.py`, next to the existing `TestManagedMcpServerTermination` tests (`tests/test_mcp.py:384-431`), skipped on Windows like them. Each test starts real processes through `ManagedMcpServer.__aenter__`, with `_is_healthy` replaced by a fake. In tests 1 to 3, the process is `sys.executable -c "import time; time.sleep(60)"`, and the fake returns `False`. Tests 4 and 5 check that a child exited with a file lock: the child takes `fcntl.flock(LOCK_EX)` on a file in `tmp_path`, and the test can take the same lock (`LOCK_EX | LOCK_NB`) only after the child exited. This check also works when the child stays a zombie, because a process closes its files when it exits.
 1. Health timeout: `MANAGED_MCP_HEALTH_TIMEOUT_SECONDS` is set to `0.3` and `MANAGED_MCP_HEALTH_POLL_SECONDS` to `0.05`. `__aenter__` raises the timeout `RuntimeError`, the process has a `returncode` (it is stopped and reaped), and the pipe readers are stopped (`_drain_tasks == []`).
@@ -625,6 +663,7 @@ Tags: `unit test` = a test in section 5.1 passes; `integration test` = a test in
 - [ ] `unit test` A startup error without SIGINT propagates as before.
 - [ ] `unit test` A SIGINT during the matrix cancels it, and no new cell starts after the request; cleanup runs.
 - [ ] `unit test` After a SIGINT, each cell finishes its awaited cleanup before the shared teardown: a cell gets no second cancel while it cleans up.
+- [ ] `unit test` A cell that catches 1 cancel gets a second cancel only after `CELL_CLEANUP_GRACE_SECONDS`, and it ends before the shared teardown; a cell that catches every cancel does not keep `run_experiments` waiting longer than 2 grace periods; both cases write a warning with the cell name, with and without a SIGINT.
 - [ ] `CI` The SIGINT tests of `tests/test_experiment.py` pass on Linux and in the Windows CI job, so exit `130` holds on both.
 - [ ] `unit test` A SIGINT during the last cell, which returns before the cancel runs, gives `EvaluationInterrupted`.
 - [ ] `unit test` A SIGINT during cleanup, after the matrix finished, gives `EvaluationInterrupted`.
