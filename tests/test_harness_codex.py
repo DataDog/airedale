@@ -19,7 +19,7 @@ from types import SimpleNamespace
 
 import pytest
 from openai_codex import ApprovalMode
-from openai_codex.errors import CodexError, InvalidRequestError
+from openai_codex.errors import CodexError, InvalidRequestError, TransportClosedError
 from openai_codex.types import ReasoningEffort
 
 from airedale.harness.base import AgentThought, AgentToolCall
@@ -169,6 +169,69 @@ class TestCodexTurnCap:
         fake_codex.handle.stream = stream
         result = asyncio.run(read_codex_turn(fake_codex.handle, max_turns=2, drain_seconds=0.05))
         assert result.cap_exceeded and result.status is None
+
+    def test_interrupt_without_reply_obeys_deadline_and_closes_stream(self, fake_codex):
+        closed = []
+        cancelled = []
+        item = _item(type="agentMessage", text="partial", phase="final_answer")
+
+        async def stream():
+            try:
+                yield _event("item/completed", turn_id="turn-1", item=item)
+                for n in (1, 2, 3):
+                    yield _usage_event(n)
+                await asyncio.Event().wait()
+            finally:
+                closed.append(True)
+
+        async def interrupt():
+            try:
+                await asyncio.Event().wait()
+            finally:
+                cancelled.append(True)
+
+        fake_codex.handle.stream = stream
+        fake_codex.handle.interrupt = interrupt
+
+        async def run():
+            return await asyncio.wait_for(read_codex_turn(fake_codex.handle, max_turns=2, drain_seconds=0.05), 1)
+
+        result = asyncio.run(run())
+        assert result.cap_exceeded and result.items == [item]
+        assert result.usage.total.total_tokens == 3
+        assert closed == [True] and cancelled == [True]
+
+    def test_interrupt_and_stream_share_one_deadline(self, fake_codex, monkeypatch):
+        timeouts = []
+        wait_for = asyncio.wait_for
+
+        async def record_wait(awaitable, timeout):
+            timeouts.append(timeout)
+            return await wait_for(awaitable, timeout)
+
+        async def stream():
+            for n in (1, 2, 3):
+                yield _usage_event(n)
+            await asyncio.Event().wait()
+
+        async def interrupt():
+            await asyncio.sleep(0.05)
+
+        fake_codex.handle.stream = stream
+        fake_codex.handle.interrupt = interrupt
+        monkeypatch.setattr(asyncio, "wait_for", record_wait)
+        result = asyncio.run(read_codex_turn(fake_codex.handle, max_turns=2, drain_seconds=0.15))
+        assert result.cap_exceeded
+        assert len(timeouts) == 2 and timeouts[1] <= timeouts[0] - 0.04
+
+    def test_stream_error_before_cap_propagates(self, fake_codex):
+        async def stream():
+            yield _usage_event(1)
+            raise TransportClosedError("closed")
+
+        fake_codex.handle.stream = stream
+        with pytest.raises(TransportClosedError, match="closed"):
+            asyncio.run(read_codex_turn(fake_codex.handle, max_turns=2, drain_seconds=1))
 
     def test_duplicate_usage_counts_once(self, fake_codex):
         fake_codex.handle.events = [_usage_event(1), _usage_event(1), _completed()]

@@ -193,6 +193,10 @@ async def read_codex_turn(handle: Any, *, max_turns: int | None, drain_seconds: 
                     event = await asyncio.wait_for(anext(stream), timeout=remaining)
             except (StopAsyncIteration, TimeoutError):
                 break
+            except CodexError:
+                if not outcome.cap_exceeded:
+                    raise
+                break
             payload = event.payload
             if event.method == "item/completed" and getattr(payload, "turn_id", None) == handle.id:
                 outcome.items.append(payload.item)
@@ -204,14 +208,18 @@ async def read_codex_turn(handle: Any, *, max_turns: int | None, drain_seconds: 
                     last_total = total
                 if max_turns is not None and outcome.model_requests > max_turns and not outcome.cap_exceeded:
                     outcome.cap_exceeded = True
+                    deadline = asyncio.get_running_loop().time() + drain_seconds
                     try:
-                        await handle.interrupt()
+                        await asyncio.wait_for(
+                            handle.interrupt(), timeout=max(0.0, deadline - asyncio.get_running_loop().time())
+                        )
                     except InvalidRequestError:
                         pass
+                    except TimeoutError:
+                        break
                     except CodexError as exc:
                         logger.warning("Codex interrupt failed: %s", exc)
                         break
-                    deadline = asyncio.get_running_loop().time() + drain_seconds
             elif event.method == "turn/completed" and getattr(payload.turn, "id", None) == handle.id:
                 outcome.status = _enum_value(payload.turn.status)
                 error = getattr(payload.turn, "error", None)

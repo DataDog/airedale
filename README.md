@@ -398,6 +398,7 @@ Notes:
   login auth keeps working without pulling in the global `config.toml`. A
   repo-committed `.codex/config.toml` is not read by Codex for MCP servers.
   The Codex turn cap requires usage in each model response; missing usage can make the count too low.
+  Codex can start another request before the interrupt takes effect, so the cap does not set an exact request limit.
 - **Pi isolation.** <a id="pi-isolation"></a> Pi reads user-level config
   (settings, packages, extensions, MCP servers, models, skills, `AGENTS.md`,
   credentials) from its agent directory (default `~/.pi/agent`). The harness

@@ -397,9 +397,12 @@ class TestCodexRunSpans:
         asyncio.run(runner.run(model=MODEL, system_prompt="S", user_prompt="Q", prompt_version="v", harness="h"))
         assert any(annotation.get("metadata", {}).get("effort") == "low" for annotation in llmobs.annotations)
 
-    def test_cap_keeps_partial_transcript(self, span_tree, llmobs, fake_codex, tmp_path):
+    @pytest.mark.parametrize("stream_error", [False, True])
+    def test_cap_keeps_partial_transcript(self, span_tree, llmobs, fake_codex, tmp_path, stream_error):
         import asyncio
         from types import SimpleNamespace
+
+        from openai_codex.errors import TransportClosedError
 
         from airedale.harness.codex import CodexRunner
 
@@ -428,9 +431,18 @@ class TestCodexRunSpans:
                 payload=SimpleNamespace(turn=SimpleNamespace(id="turn-1", status="interrupted")),
             ),
         ]
+        if stream_error:
+
+            async def stream():
+                for event in fake_codex.handle.events[:-1]:
+                    yield event
+                raise TransportClosedError("closed")
+
+            fake_codex.handle.stream = stream
         runner = CodexRunner(cwd=tmp_path, max_turns=2, codex_factory=fake_codex.factory)
         with pytest.raises(RuntimeError, match="codex exceeded max_turns=2"):
             asyncio.run(runner.run(model=MODEL, system_prompt="S", user_prompt="Q", prompt_version="v", harness="h"))
+        assert fake_codex.handle.interrupts == 1
         assert ("tool:shell", "agent") in span_tree
         assert any("ls" in str(annotation) for annotation in llmobs.annotations)
 

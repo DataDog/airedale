@@ -157,11 +157,21 @@ def test_model_outside_catalog(tmp_path, fake_responses):
     assert "multi_agent_v1" not in names
 
 
-def test_cap_counts_requests(tmp_path, fake_responses):
+def test_cap_interrupts_live_turn(tmp_path, fake_responses, monkeypatch):
+    from openai_codex import AsyncTurnHandle
+
+    interrupt = AsyncTurnHandle.interrupt
+    calls = []
+
+    async def capture(handle):
+        calls.append(handle.id)
+        return await interrupt(handle)
+
+    monkeypatch.setattr(AsyncTurnHandle, "interrupt", capture)
     fake_responses[0].actions = ["tool", "tool", "tool"]
     with pytest.raises(RuntimeError, match="codex exceeded max_turns=2"):
         run_binary(tmp_path, fake_responses, max_turns=2)
-    assert len(fake_responses[0].requests) == 3
+    assert len(calls) == 1
 
 
 def test_cap_on_final_answer(tmp_path, fake_responses, monkeypatch):
