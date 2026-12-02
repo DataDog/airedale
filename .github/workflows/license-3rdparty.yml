@@ -84,20 +84,22 @@ jobs:
             FLAGS="${FLAGS} --override-spec=.ddla-overrides"
           fi
 
+          # The tool logs mirror URLs on clone errors. Public repositories need
+          # no credentials in these URLs.
           if [ "${EVENT_NAME}" = "pull_request" ]; then
             # dd-license-attribution clones the canonical repo's default branch, not
             # the PR branch, so mirror the canonical URL to the PR head repo/branch.
             # Build the JSON with a real encoder so odd (but valid) branch names
             # can't break or inject structure into the file.
-            python3 - "${REPO_URL}" "${PR_HEAD_REPO}" "${HEAD_REF}" "${GITHUB_TOKEN}" .github/ddla/upstream-mirrors.json > mirrors.json <<'PY'
+            python3 - "${REPO_URL}" "${PR_HEAD_REPO}" "${HEAD_REF}" .github/ddla/upstream-mirrors.json > mirrors.json <<'PY'
           import json, sys
-          repo_url, head_repo, head_ref, token, upstream_path = sys.argv[1:]
+          repo_url, head_repo, head_ref, upstream_path = sys.argv[1:]
           with open(upstream_path) as f:
               upstream = json.load(f)
           json.dump(
               [{
                   "original_url": repo_url,
-                  "mirror_url": f"https://git:{token}@github.com/{head_repo}",
+                  "mirror_url": f"https://github.com/{head_repo}",
                   "ref_mapping": {"branch:main": f"branch:{head_ref}"},
               }, *upstream],
               sys.stdout,
@@ -113,15 +115,15 @@ jobs:
             else
               TARGET_BRANCH="main"
             fi
-            python3 - "${REPO_URL}" "${REPO_ID}" "${GITHUB_TOKEN}" "${TARGET_BRANCH}" .github/ddla/upstream-mirrors.json > mirrors.json <<'PY'
+            python3 - "${REPO_URL}" "${REPO_ID}" "${TARGET_BRANCH}" .github/ddla/upstream-mirrors.json > mirrors.json <<'PY'
           import json, sys
-          repo_url, repo_id, token, target, upstream_path = sys.argv[1:]
+          repo_url, repo_id, target, upstream_path = sys.argv[1:]
           with open(upstream_path) as f:
               upstream = json.load(f)
           json.dump(
               [{
                   "original_url": repo_url,
-                  "mirror_url": f"https://git:{token}@github.com/{repo_id}",
+                  "mirror_url": f"https://github.com/{repo_id}",
                   "ref_mapping": {"branch:main": f"branch:{target}"},
               }, *upstream],
               sys.stdout,
