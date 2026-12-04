@@ -72,6 +72,7 @@ class ExperimentRunSummary:
     task: str
     rows: list[dict[str, Any]] = field(default_factory=list)
     row_warning: str | None = None
+    expected_rows: int = 0
 
 
 CELL_CLEANUP_GRACE_SECONDS = 30.0
@@ -401,6 +402,7 @@ async def _run_cell(
         task=task.id,
         rows=rows,
         row_warning=row_warning,
+        expected_rows=runs,
     )
 
 

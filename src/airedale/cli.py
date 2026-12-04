@@ -8,7 +8,18 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import math
 import sys
+
+
+def _min_score(value: str) -> float:
+    try:
+        score = float(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("must be a finite number between 0 and 1") from exc
+    if not math.isfinite(score) or not 0 <= score <= 1:
+        raise argparse.ArgumentTypeError("must be a finite number between 0 and 1")
+    return score
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
@@ -92,6 +103,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="LLMObs submission mode (default: agentless)",
     )
     parser.add_argument(
+        "--min-score",
+        metavar="X",
+        type=_min_score,
+        default=None,
+        help="fail when any cell's mean score is below X (0 to 1)",
+    )
+    parser.add_argument(
         "--fail-fast",
         action="store_true",
         default=False,
@@ -107,6 +125,7 @@ def main(argv: list[str] | None = None) -> int:
     from airedale.config.experiment import load_experiment
     from airedale.config.gateway import load_gateway
     from airedale.experiment import EvaluationInterrupted, run_experiments
+    from airedale.score_gate import check_scores, format_report
 
     parser = build_arg_parser()
     args = parser.parse_args(argv)
@@ -161,6 +180,13 @@ def main(argv: list[str] | None = None) -> int:
     if not args.dry_run:
         for s in summaries:
             print(f"{s.experiment_name}: {s.model} / {s.scenario} / {s.task} -> {s.experiment_url}")
+
+    if args.min_score is not None and not args.dry_run:
+        results = check_scores(summaries, args.min_score)
+        for line in format_report(results, args.min_score):
+            print(line, file=sys.stderr)
+        if not results or not all(result.passed for result in results):
+            return 3
 
     return 0
 

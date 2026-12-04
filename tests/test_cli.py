@@ -196,3 +196,97 @@ class TestMainDryRun:
         bad.write_text("this is not [ valid toml !!!")
         exit_code = main([str(bad), "--dry-run"])
         assert exit_code == 2
+
+
+class TestMinScoreParser:
+    def test_default_is_none(self):
+        assert build_arg_parser().parse_args(["e.toml"]).min_score is None
+
+    @pytest.mark.parametrize("value", ["0", "0.8", "1"])
+    def test_accepts_bounds(self, value):
+        assert build_arg_parser().parse_args(["e.toml", "--min-score", value]).min_score == float(value)
+
+    @pytest.mark.parametrize("value", ["-0.1", "1.1", "nan", "inf", "abc"])
+    def test_rejects_values(self, value):
+        with pytest.raises(SystemExit) as error:
+            build_arg_parser().parse_args(["e.toml", "--min-score", value])
+        assert error.value.code == 2
+
+
+class TestMinScoreGate:
+    @pytest.mark.parametrize(
+        ("values", "expected_rows", "expected"),
+        [
+            ([0.9, 0.3], 2, 3),
+            ([1.0, 0.6], 2, 0),
+            ([0.8, 0.8, 0.8], 3, 0),
+            ([0.9, None], 2, 3),
+            ([0.9], 2, 3),
+        ],
+    )
+    def test_scores(self, values, expected_rows, expected, tmp_path, monkeypatch, capsys):
+        from airedale.experiment import ExperimentRunSummary
+
+        rows = [{"evaluations": {"rubric_score": {"value": value}}} for value in values]
+        summaries = [
+            ExperimentRunSummary("exp", "url", "model", "scenario", "task", rows=rows, expected_rows=expected_rows)
+        ]
+
+        async def run(*args, **kwargs):
+            return summaries
+
+        monkeypatch.setattr("airedale.experiment.run_experiments", run)
+        assert main([str(write_experiment_toml(tmp_path)), "--min-score", "0.8"]) == expected
+        captured = capsys.readouterr()
+        assert "exp: model / scenario / task -> url" in captured.out
+        assert "score gate:" in captured.err
+
+    def test_no_flag_keeps_exit_0(self, tmp_path, monkeypatch):
+        async def run(*args, **kwargs):
+            return []
+
+        monkeypatch.setattr("airedale.experiment.run_experiments", run)
+        assert main([str(write_experiment_toml(tmp_path))]) == 0
+
+    def test_no_cell_fails(self, tmp_path, monkeypatch):
+        async def run(*args, **kwargs):
+            return []
+
+        monkeypatch.setattr("airedale.experiment.run_experiments", run)
+        assert main([str(write_experiment_toml(tmp_path)), "--min-score", "0.8"]) == 3
+
+    def test_one_cell_below(self, tmp_path, monkeypatch):
+        from airedale.experiment import ExperimentRunSummary
+
+        async def run(*args, **kwargs):
+            return [
+                ExperimentRunSummary(
+                    "a",
+                    "url",
+                    "m",
+                    "s",
+                    "t",
+                    rows=[{"evaluations": {"rubric_score": {"value": score}}}],
+                    expected_rows=1,
+                )
+                for score in (1.0, 0.2)
+            ]
+
+        monkeypatch.setattr("airedale.experiment.run_experiments", run)
+        assert main([str(write_experiment_toml(tmp_path)), "--min-score", "0.8"]) == 3
+
+    def test_dry_run_skips_the_gate(self, tmp_path):
+        assert main([str(write_experiment_toml(tmp_path)), "--dry-run", "--min-score", "0.8"]) == 0
+
+    @pytest.mark.parametrize("use_gate", [False, True])
+    def test_interrupt_exits_130(self, use_gate, tmp_path, monkeypatch):
+        from airedale.experiment import EvaluationInterrupted
+
+        async def run(*args, **kwargs):
+            raise EvaluationInterrupted
+
+        monkeypatch.setattr("airedale.experiment.run_experiments", run)
+        args = [str(write_experiment_toml(tmp_path))]
+        if use_gate:
+            args += ["--min-score", "0.8"]
+        assert main(args) == 130

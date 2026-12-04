@@ -1,0 +1,120 @@
+# Unless explicitly stated otherwise all files in this repository are licensed under the Apache-2.0 License.
+#
+# This product includes software developed at Datadog (https://www.datadoghq.com/) Copyright 2026-present Datadog, Inc.
+
+from dataclasses import replace
+
+import pytest
+
+from airedale.experiment import ExperimentRunSummary, _to_experiment_summaries
+from airedale.score_gate import check_scores, format_report
+from airedale.summary import render_summary
+
+
+def row(value):
+    return {"evaluations": {"rubric_score": {"value": value}}}
+
+
+def summary(rows, *, expected=3, warning=None):
+    return ExperimentRunSummary("exp", "url", "model", "scenario", "task", rows, warning, expected)
+
+
+class TestCheckScores:
+    def test_pass(self):
+        result = check_scores([summary([row(0.9), row(0.8), row(0.7)])], 0.8)
+        assert result[0].passed
+        assert format_report(result, 0.8) == ["score gate: all 1 cells passed (min score 0.80)"]
+
+    def test_mean_below(self):
+        result = check_scores([summary([row(0.9), row(0.3)], expected=2)], 0.8)
+        assert not result[0].passed
+        assert "mean 0.60 < 0.80" in format_report(result, 0.8)[0]
+
+    @pytest.mark.parametrize(
+        "bad_row",
+        [
+            {"error": {"message": "failed"}, **row(1)},
+            {},
+            {"evaluations": {"rubric_score": {"error": "failed"}}},
+            row(None),
+            row(True),
+            row(-0.1),
+            row(1.1),
+            row(float("nan")),
+        ],
+    )
+    def test_error_rows(self, bad_row):
+        result = check_scores([summary([row(0.9), bad_row, row(0.9)])], 0.8)
+        assert not result[0].passed
+        assert result[0].errors == 1
+        assert "1 of 3 repetitions have no score" in format_report(result, 0.8)[0]
+
+    def test_row_warning(self):
+        result = check_scores([summary([row(1)] * 3, warning="unreadable")], 0.8)
+        assert not result[0].passed
+        assert "row warning: unreadable" in format_report(result, 0.8)[0]
+
+    def test_fewer_rows_than_expected(self):
+        result = check_scores([summary([row(1)])], 0.8)
+        assert not result[0].passed
+        assert "1 of 3 repetitions were counted" in format_report(result, 0.8)[0]
+
+    def test_empty(self):
+        assert check_scores([], 0.8) == []
+        assert format_report([], 0.8) == ["score gate: no cell ran; --min-score needs scores"]
+
+
+class TestGateAgreesWithSummary:
+    @pytest.mark.parametrize("mode", ["scores", "evaluator_error", "task_error"])
+    async def test_real_experiment(self, mode, ddtrace_experiment, run_cell):
+        from ddtrace.llmobs import BaseAsyncEvaluator, EvaluatorResult
+
+        from airedale.types import HarnessResult, UsageMetrics
+
+        class Evaluator(BaseAsyncEvaluator):
+            def __init__(self):
+                super().__init__(name="rubric_score")
+                self.values = iter([0.9, 0.8, 0.7] if mode == "scores" else [0.9, 0.9, 0.9])
+                self.calls = 0
+
+            async def evaluate(self, context):
+                self.calls += 1
+                value = next(self.values)
+                if mode == "evaluator_error" and self.calls == 2:
+                    raise ValueError("failure")
+                return EvaluatorResult(value=value, assessment="pass")
+
+        class Runner:
+            calls = 0
+
+            async def run(self, **kwargs):
+                self.calls += 1
+                if mode == "task_error" and self.calls == 2:
+                    raise ValueError("failure")
+                return HarnessResult(
+                    answer="answer", usage=UsageMetrics(input_tokens=1, output_tokens=1), tool_calls=[]
+                )
+
+        runner = Runner()
+        ddtrace_experiment.max_retries = 0
+        ddtrace_experiment.evaluators = (Evaluator(),)
+        result = await run_cell(lambda cwd: runner, runs=3)
+        assert result.expected_rows == 3
+        cell = _to_experiment_summaries([result])[0]
+        gate = check_scores([result], 0.8)[0]
+        assert gate.counted == cell.num_runs == 3
+        assert gate.errors == cell.errors == (0 if mode == "scores" else 1)
+        assert gate.passed == (mode == "scores")
+        lines = "\n".join(render_summary([cell]))
+        assert "0.80" in lines if mode == "scores" else "0.90" in lines
+
+    @pytest.mark.parametrize("mode", ["partial", "warning"])
+    def test_incomplete_results(self, mode):
+        source = summary([row(0.9)], warning="unreadable run" if mode == "warning" else None)
+        if mode == "warning":
+            source = replace(source, rows=[row(0.9), row(0.9), row(0.9)])
+        cell = _to_experiment_summaries([source])[0]
+        gate = check_scores([source], 0.8)[0]
+        assert not gate.passed
+        output = "\n".join(render_summary([cell]))
+        assert "unreadable run" in output if mode == "warning" else cell.num_runs == 1
