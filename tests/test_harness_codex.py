@@ -22,6 +22,8 @@ from openai_codex import ApprovalMode
 from openai_codex.errors import CodexError, InvalidRequestError, TransportClosedError
 from openai_codex.types import ReasoningEffort
 
+from airedale.config.experiment import ScenarioConfig
+from airedale.harness import ClaudeRunner, PiRunner, create_runner, runner_engine
 from airedale.harness.base import AgentThought, AgentToolCall
 from airedale.harness.codex import (
     CODEX_BUILTIN_TOOLS,
@@ -35,6 +37,29 @@ from airedale.harness.codex import (
     read_codex_turn,
 )
 from airedale.types import ModelSpec
+
+ENGINE_CASES = [
+    ("anthropic/claude-sonnet-4-6", "pi", "pi", PiRunner),
+    ("openai/gpt-5.5", "pi", "pi", PiRunner),
+    ("anthropic/claude-sonnet-4-6", "native", "claude", ClaudeRunner),
+    ("openai/gpt-5.5", "native", "codex", CodexRunner),
+]
+
+
+class TestRunnerEngine:
+    @pytest.mark.parametrize(("label", "harness", "engine", "runner_class"), ENGINE_CASES)
+    def test_runner_engine(self, label, harness, engine, runner_class):
+        scenario = ScenarioConfig(name="s", harness=harness)
+        assert runner_engine(ModelSpec.parse(label), scenario) == engine
+
+    @pytest.mark.parametrize(
+        ("label", "harness", "runner_class"),
+        [(label, harness, runner_class) for label, harness, _, runner_class in ENGINE_CASES],
+    )
+    def test_create_runner_matches_runner_engine(self, label, harness, runner_class, tmp_path):
+        scenario = ScenarioConfig(name="s", harness=harness)
+        model = ModelSpec.parse(label)
+        assert isinstance(create_runner(model, scenario=scenario, gateway=None, cwd=str(tmp_path)), runner_class)
 
 
 def _item(**fields):
