@@ -253,11 +253,11 @@ list).
 | Key | Type | Description |
 |-----|------|-------------|
 | `harness` | string | Default engine: `"native"` (default) or `"pi"` |
-| `max_turns` | int | Default outer agent loop cap (default `64`); Codex counts model requests and fails above the cap |
-| `effort` | string | Reasoning effort hint (default `"medium"`); Codex accepts `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, `ultra` and can change a value the model does not support |
+| `max_turns` | int | Default outer agent loop cap (default `64`). Each engine counts it in its own way; see [Engine support for scenario limits](#engine-support-for-scenario-limits) |
+| `effort` | string | Reasoning effort hint (default `"medium"`). The valid values depend on the engine; see [Engine support for scenario limits](#engine-support-for-scenario-limits) |
 | `system_prompt` | string | Default appended system prompt |
 | `skills` | list of strings | Default skill names (from the `skills` registry) |
-| `allowed_builtin_tools` | list of strings | Default built-in tool allow-list |
+| `allowed_builtin_tools` | list of strings | Default built-in tool allow-list; see [Engine support for scenario limits](#engine-support-for-scenario-limits) |
 | `mcp_servers` | list of strings | Default MCP server names (from the `mcp_servers` registry) |
 
 #### Scenario fields (`[scenarios.<name>]`)
@@ -268,11 +268,21 @@ list).
 | `harness` | string | `"native"` (default: engine selected from the model provider) or `"pi"` (pi coding agent for every model) |
 | `system_prompt` | string | Optional; appended to the base system prompt |
 | `skills` | list of strings | Skill names referencing the `skills` registry |
-| `allowed_builtin_tools` | list of strings | Built-in tool allow-list. **Omitted = all built-in tools allowed**; an explicit empty list `[]` = no built-in tools; a list = exactly those (e.g. `["Read", "Grep"]`), subject to the Codex limits below. For pi, Claude names (`Read`, `Grep`, `Glob`, `Bash`, `Edit`, `Write`, `LS`) map to the pi tools (`read`, `grep`, `find`, ...); other names go to pi unchanged. For pi, this list is the complete set of tools declared to the model (plus the MCP tools): a tool of a repo `.pi/extensions` extension is declared only when the list names it |
-| `max_turns` | int | Per-scenario override for `defaults.max_turns`; Codex counts model requests and fails above the cap |
-| `effort` | string | Per-scenario override for `defaults.effort`; Codex accepts the eight names listed above and can change an unsupported value |
+| `allowed_builtin_tools` | list of strings | Built-in tool allow-list. **Omitted = all built-in tools allowed**; an explicit empty list `[]` = no built-in tools; a list = exactly those (e.g. `["Read", "Grep"]`), subject to [engine limits](#engine-support-for-scenario-limits). For pi, Claude names (`Read`, `Grep`, `Glob`, `Bash`, `Edit`, `Write`, `LS`) map to the pi tools (`read`, `grep`, `find`, ...); other names go to pi unchanged. For pi, this list is the complete set of tools declared to the model (plus the MCP tools): a tool of a repo `.pi/extensions` extension is declared only when the list names it |
+| `max_turns` | int | Per-scenario override for `defaults.max_turns`; see [engine limits](#engine-support-for-scenario-limits) |
+| `effort` | string | Per-scenario override for `defaults.effort`; see [engine limits](#engine-support-for-scenario-limits) |
 | `mcp_servers` | list of strings | MCP server names referencing the `mcp_servers` registry |
 | `workdir` | table | Optional working-directory config (see [Working directories](#working-directories)) |
+
+#### Engine support for scenario limits
+
+| Field | Claude (`anthropic/` models, native) | Codex (`openai/` models, native) | Pi (`harness = "pi"`) |
+|---|---|---|---|
+| `allowed_builtin_tools` | Tools are pre-approved under `dontAsk`; other built-in tools cannot run. Omitted means the full Claude built-in set. | Unlisted tool groups are turned off (see [Codex built-in tools](#codex-built-in-tools)). `apply_patch` cannot be removed; the read-only sandbox and denied approvals prevent writes. `request_user_input` is always off. | The list becomes `--tools`; Claude names are mapped to pi names. |
+| `max_turns` | Counts SDK turns (`max_turns`). | Counts model requests from usage updates and interrupts above the cap; the run fails. The count needs usage in each response, so it is not an exact request limit. | Counts `turn_start` events and stops pi above the cap. |
+| `effort` | `low`, `medium`, `high`, `xhigh`, `max`. Other values fail the run. | `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, `ultra`. Other values fail the run. Codex can change a value the model does not support. | Sent as `--thinking`: `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`. Other values log a warning and pi uses its default. |
+
+The same value does not mean the same thing on each engine. `max_turns` counts SDK turns, model requests, or pi turns, and each engine accepts its own effort values. Compare scores across engines with care.
 
 #### Codex built-in tools
 
@@ -570,12 +580,88 @@ airedale CONFIG [options]
   --no-progress              disable the live progress display
   --[no-]agentless           LLMObs submission mode (default: agentless)
   --fail-fast                stop on the first task/evaluator error
+  --min-score X              exit 3 when a cell's mean score (all repetitions) is below X (0 to 1)
 ```
 
 Each cell runs its `runs` repetitions sequentially, so `--jobs` is the total
 number of in-flight agent runs at any time.
 
-Exit codes: `0` success, `1` runtime error, `2` configuration error.
+| Exit code | Meaning |
+|---|---|
+| `0` | Success. With `--min-score`, all cell means meet the threshold and no score is missing. |
+| `1` | Runtime error, including the first error with `--fail-fast`. |
+| `2` | Configuration error or invalid flag value. |
+| `3` | The score gate failed. |
+| `130` | The run was interrupted, including during cleanup. |
+
+The gate uses the same rows and rules as the summary table's Score and Errors columns. It checks the mean of each cell over all repetitions. An error row, a summary warning, fewer rows than repetitions, or no cell fails the gate. `--dry-run` skips the gate. `--fail-fast` exits `1` before the gate. A first Ctrl+C during the run exits `130`; a second Ctrl+C force-quits.
+
+---
+
+## Run in CI
+
+### Runner
+
+Use a runner that can reach the private AI gateway, for example a self-hosted runner on the right network. The `claude-agent-sdk` wheel bundles Claude Code, and `openai-codex-cli-bin` bundles Codex. Pi is not bundled: install it or set `AIREDALE_PI_COMMAND` when using `harness = "pi"`.
+
+### Project
+
+Create a uv project in the CI repository. Pin Airedale to a commit in `pyproject.toml`, run `uv lock`, and commit `uv.lock`:
+
+```toml
+[project]
+name = "eval-ci"
+version = "0.1.0"
+requires-python = ">=3.11,<3.15"
+dependencies = ["airedale @ git+https://github.com/DataDog/airedale@<commit>"]
+```
+
+Replace `<commit>` with the full Airedale commit SHA. The lock file fixes Airedale, the SDKs, and their bundled CLIs so runs use the same versions.
+
+### Secrets
+
+Store `DD_API_KEY`, `DD_APP_KEY`, and the gateway key as CI secrets. In `gateway.toml`, use `api_key_env = "<VAR>"`, or use a `credentials_helper` that never prompts for a browser or TTY.
+
+### Credential cache
+
+Airedale caches helper tokens for 30 minutes for the judge and Codex. Claude Code runs the helper again after 2 hours. The token must stay valid for the full cache time.
+
+### Command
+
+```sh
+uv run --frozen airedale experiment.toml --gateway-config gateway.toml --no-progress --jobs 4 --min-score 0.8
+```
+
+`uv run` uses the synced environment; `uv sync` alone does not put its executables on `PATH`. `--no-progress` keeps logs readable. `--jobs N` sets the number of agent runs at the same time.
+
+### Threshold
+
+The rubric marks one run as passing at its `pass_threshold` of `0.8`. `--min-score 0.8` uses the same value for the mean of each cell.
+
+### Exit codes
+
+See the [CLI reference](#cli-reference) for all exit codes. A CI step can retry on `1`; do not retry on `2` or `3`. A cancelled job exits `130`.
+
+### Example GitHub Actions workflow
+
+```yaml
+name: Evaluate
+on: [workflow_dispatch]
+jobs:
+  evaluate:
+    runs-on: [self-hosted, gateway-access]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - run: uv sync --frozen
+      - run: uv run --frozen airedale experiment.toml --gateway-config gateway.toml --no-progress --jobs 4 --min-score 0.8
+        env:
+          DD_API_KEY: ${{ secrets.DD_API_KEY }}
+          DD_APP_KEY: ${{ secrets.DD_APP_KEY }}
+          GATEWAY_API_KEY: ${{ secrets.GATEWAY_API_KEY }}
+```
+
+The CI of this repository does not run this example.
 
 ---
 
