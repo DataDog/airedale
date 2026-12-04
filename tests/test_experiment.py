@@ -7,9 +7,11 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 
 import pytest
 
+from airedale import experiment as exp
 from airedale.config import ConfigError
 from airedale.config.experiment import ExperimentConfig, McpServerConfig, ScenarioConfig, TaskConfig
 from airedale.experiment import _experiment_name, _managed_server_specs, _normalize_filter
@@ -544,3 +546,331 @@ class TestCodexEffortRefusedBeforeStart:
 
         config = self._config(["openai/gpt-5.5"], ScenarioConfig(name="s", effort="bogus"))
         assert asyncio.run(run_experiments(config, gateway=None, dry_run=True, tasks=["missing"])) == []
+
+
+@pytest.fixture
+def matrix_setup(monkeypatch):
+    order = []
+
+    class Managed:
+        def __init__(self, specs):
+            pass
+
+        async def __aenter__(self):
+            pass
+
+        async def __aexit__(self, *args):
+            order.append("teardown")
+
+    monkeypatch.setattr(exp, "managed_servers", Managed)
+    monkeypatch.setattr(exp, "enable_llmobs", lambda *args, **kwargs: None)
+    monkeypatch.setattr(exp.dataset_module, "get_or_create_dataset", lambda *args, **kwargs: None)
+    config = ExperimentConfig(
+        project="p",
+        models=("anthropic/claude-sonnet-4-6",),
+        scenarios=(ScenarioConfig(name="s"),),
+        tasks=(
+            TaskConfig(id="first", prompt="p", criteria=("c",)),
+            TaskConfig(id="second", prompt="p", criteria=("c",)),
+        ),
+    )
+    return config, order
+
+
+class TestCellCleanup:
+    async def test_already_cancelling_cell_keeps_its_grace_period(self, monkeypatch):
+        cleanup_started = asyncio.Event()
+        cleanup_finished = asyncio.Event()
+
+        async def cell():
+            try:
+                await asyncio.Event().wait()
+            finally:
+                cleanup_started.set()
+                await asyncio.sleep(0.02)
+                cleanup_finished.set()
+            return exp.ExperimentRunSummary("name", "url", "model", "scenario", "task")
+
+        monkeypatch.setattr(exp, "CELL_CLEANUP_GRACE_SECONDS", 0.2)
+        task = asyncio.create_task(cell())
+        await asyncio.sleep(0)
+        task.cancel()
+        await cleanup_started.wait()
+        await exp._stop_cells([task])
+        assert cleanup_finished.is_set()
+        assert task.cancelled()
+
+    @pytest.mark.parametrize("mode", ["cancel", "fail", "one", "every"])
+    async def test_cleanup_before_teardown(self, mode, matrix_setup, monkeypatch, capsys):
+        config, order = matrix_setup
+        started = asyncio.Event()
+        release = asyncio.Event()
+        remaining = []
+        monkeypatch.setattr(exp, "CELL_CLEANUP_GRACE_SECONDS", 0.02)
+
+        async def run_cell(cell, **kwargs):
+            if cell[2].id == "first":
+                await started.wait()
+                if mode == "cancel":
+                    raise asyncio.CancelledError
+                raise exp.ExperimentTaskError("failed")
+            remaining.append(asyncio.current_task())
+            started.set()
+            try:
+                if mode in ("one", "every"):
+                    try:
+                        await release.wait()
+                    except asyncio.CancelledError:
+                        if mode == "one":
+                            await release.wait()
+                        else:
+                            while not release.is_set():
+                                with contextlib.suppress(asyncio.CancelledError):
+                                    await release.wait()
+                else:
+                    await release.wait()
+            finally:
+                order.append("cell 2 cleanup")
+
+        monkeypatch.setattr(exp, "_run_cell", run_cell)
+        try:
+            if mode == "cancel":
+                with pytest.raises(exp.EvaluationInterrupted):
+                    await asyncio.wait_for(exp.run_experiments(config, gateway=None, jobs=2, show_progress=False), 2)
+            else:
+                with pytest.raises(exp.ExperimentTaskError, match="failed"):
+                    await asyncio.wait_for(exp.run_experiments(config, gateway=None, jobs=2, show_progress=False), 2)
+            if mode == "every":
+                assert order == ["teardown"]
+            else:
+                assert order == ["cell 2 cleanup", "teardown"]
+            stderr = capsys.readouterr().err
+            if mode in ("one", "every"):
+                assert "did not stop" in stderr and "cancelling again" in stderr
+                assert "anthropic/claude-sonnet-4-6 / s / second" in stderr
+            assert ("still run" in stderr) == (mode == "every")
+        finally:
+            release.set()
+            if remaining:
+                await asyncio.gather(*remaining, return_exceptions=True)
+
+
+class TestInterrupts:
+    async def test_sigint_during_startup_skips_the_matrix(self, matrix_setup, monkeypatch):
+        import signal
+
+        config, order = matrix_setup
+
+        class Managed:
+            def __init__(self, specs):
+                pass
+
+            async def __aenter__(self):
+                signal.raise_signal(signal.SIGINT)
+
+            async def __aexit__(self, *args):
+                order.append("teardown")
+
+        async def unexpected(*args, **kwargs):
+            pytest.fail("a cell started")
+
+        monkeypatch.setattr(exp, "managed_servers", Managed)
+        monkeypatch.setattr(exp, "_run_cell", unexpected)
+        previous = signal.getsignal(signal.SIGINT)
+        with pytest.raises(exp.EvaluationInterrupted):
+            await exp.run_experiments(config, gateway=None, show_progress=False)
+        assert order == ["teardown"]
+        assert signal.getsignal(signal.SIGINT) == previous
+
+    @pytest.mark.parametrize("interrupted", [False, True])
+    async def test_startup_error(self, interrupted, matrix_setup, monkeypatch, capsys):
+        import signal
+
+        config, _ = matrix_setup
+
+        class Managed:
+            def __init__(self, specs):
+                pass
+
+            async def __aenter__(self):
+                if interrupted:
+                    signal.raise_signal(signal.SIGINT)
+                raise RuntimeError("private marker")
+
+            async def __aexit__(self, *args):
+                pytest.fail("startup did not finish")
+
+        monkeypatch.setattr(exp, "managed_servers", Managed)
+        with pytest.raises(exp.EvaluationInterrupted if interrupted else RuntimeError):
+            await exp.run_experiments(config, gateway=None, show_progress=False)
+        if interrupted:
+            stderr = capsys.readouterr().err
+            assert "RuntimeError" in stderr and "private marker" not in stderr
+
+    @pytest.mark.parametrize("mode", ["wait", "last", "group"])
+    async def test_sigint_in_matrix(self, mode, matrix_setup, monkeypatch, capsys):
+        import signal
+        from dataclasses import replace
+
+        config, order = matrix_setup
+        config = replace(config, tasks=config.tasks[:1])
+
+        async def run_cell(cell, **kwargs):
+            signal.raise_signal(signal.SIGINT)
+            if mode == "group":
+                raise BaseExceptionGroup("private marker", [ValueError("private marker"), asyncio.CancelledError()])
+            if mode == "wait":
+                await asyncio.Event().wait()
+            return exp.ExperimentRunSummary("name", "url", "model", "s", "task")
+
+        monkeypatch.setattr(exp, "_run_cell", run_cell)
+        with pytest.raises(exp.EvaluationInterrupted):
+            await asyncio.wait_for(exp.run_experiments(config, gateway=None, show_progress=False), 2)
+        assert order == ["teardown"]
+        assert "private marker" not in capsys.readouterr().err
+
+    async def test_no_new_cell_after_a_request(self, matrix_setup, monkeypatch):
+        import signal
+
+        config, order = matrix_setup
+        calls = []
+
+        async def run_cell(cell, **kwargs):
+            calls.append(cell[2].id)
+            signal.raise_signal(signal.SIGINT)
+            return exp.ExperimentRunSummary("name", "url", "model", "s", "task")
+
+        monkeypatch.setattr(exp, "_run_cell", run_cell)
+        with pytest.raises(exp.EvaluationInterrupted):
+            await exp.run_experiments(config, gateway=None, jobs=1, show_progress=False)
+        assert calls == ["first"]
+        assert order == ["teardown"]
+
+    async def test_sigint_during_cleanup(self, matrix_setup, monkeypatch):
+        import signal
+
+        config, order = matrix_setup
+
+        class Managed:
+            def __init__(self, specs):
+                pass
+
+            async def __aenter__(self):
+                pass
+
+            async def __aexit__(self, *args):
+                order.append("teardown")
+                signal.raise_signal(signal.SIGINT)
+
+        async def run_cell(cell, **kwargs):
+            return exp.ExperimentRunSummary("name", "url", "model", "s", "task")
+
+        monkeypatch.setattr(exp, "managed_servers", Managed)
+        monkeypatch.setattr(exp, "_run_cell", run_cell)
+        with pytest.raises(exp.EvaluationInterrupted):
+            await exp.run_experiments(config, gateway=None, show_progress=False)
+        assert order == ["teardown"]
+
+    async def test_awaited_cleanup_of_each_cell_completes(self, matrix_setup, monkeypatch, capsys):
+        import signal
+
+        config, order = matrix_setup
+        started = asyncio.Event()
+
+        async def run_cell(cell, **kwargs):
+            try:
+                if cell[2].id == "first":
+                    await started.wait()
+                    signal.raise_signal(signal.SIGINT)
+                else:
+                    started.set()
+                await asyncio.Event().wait()
+            finally:
+                await asyncio.sleep(0.05)
+                await asyncio.sleep(0.05)
+                order.append(cell[2].id + " cleanup")
+
+        monkeypatch.setattr(exp, "_run_cell", run_cell)
+        with pytest.raises(exp.EvaluationInterrupted):
+            await asyncio.wait_for(exp.run_experiments(config, gateway=None, jobs=2, show_progress=False), 2)
+        assert set(order[:2]) == {"first cleanup", "second cleanup"}
+        assert order[2] == "teardown"
+        assert "warning:" not in capsys.readouterr().err
+
+    @pytest.mark.parametrize("mode", ["one", "every"])
+    async def test_sigint_with_one_cell_that_catches_cancel(self, mode, matrix_setup, monkeypatch, capsys):
+        import signal
+        from dataclasses import replace
+
+        config, order = matrix_setup
+        config = replace(config, tasks=config.tasks[:1])
+        release = asyncio.Event()
+        remaining = []
+        monkeypatch.setattr(exp, "CELL_CLEANUP_GRACE_SECONDS", 0.2)
+
+        async def run_cell(cell, **kwargs):
+            remaining.append(asyncio.current_task())
+            signal.raise_signal(signal.SIGINT)
+            try:
+                try:
+                    await release.wait()
+                except asyncio.CancelledError:
+                    if mode == "one":
+                        await release.wait()
+                    else:
+                        while not release.is_set():
+                            with contextlib.suppress(asyncio.CancelledError):
+                                await release.wait()
+            finally:
+                order.append("cell cleanup")
+
+        monkeypatch.setattr(exp, "_run_cell", run_cell)
+        try:
+            with pytest.raises(exp.EvaluationInterrupted):
+                await asyncio.wait_for(exp.run_experiments(config, gateway=None, show_progress=False), 2)
+            stderr = capsys.readouterr().err
+            assert "did not stop" in stderr and "cancelling again" in stderr
+            assert "anthropic/claude-sonnet-4-6 / s / first" in stderr
+            assert ("still run" in stderr) == (mode == "every")
+            assert order == (["cell cleanup", "teardown"] if mode == "one" else ["teardown"])
+        finally:
+            release.set()
+            if remaining:
+                await asyncio.gather(*remaining, return_exceptions=True)
+
+    @pytest.mark.parametrize(
+        ("error", "expected"),
+        [
+            (KeyboardInterrupt(), True),
+            (SystemExit(), True),
+            (BaseExceptionGroup("x", [ValueError(), KeyboardInterrupt()]), True),
+            (ValueError(), False),
+            (asyncio.CancelledError(), False),
+            (BaseExceptionGroup("x", [ValueError(), asyncio.CancelledError()]), False),
+        ],
+    )
+    def test_is_force_quit(self, error, expected):
+        assert exp._is_force_quit(error) is expected
+
+    @pytest.mark.parametrize("group", [False, True])
+    def test_force_quit_after_sigint_is_raised_again(self, group, matrix_setup, monkeypatch):
+        import signal
+
+        config, _ = matrix_setup
+
+        class Managed:
+            def __init__(self, specs):
+                pass
+
+            async def __aenter__(self):
+                signal.raise_signal(signal.SIGINT)
+                if group:
+                    raise BaseExceptionGroup("x", [KeyboardInterrupt()])
+                raise KeyboardInterrupt
+
+            async def __aexit__(self, *args):
+                pass
+
+        monkeypatch.setattr(exp, "managed_servers", Managed)
+        with pytest.raises(BaseExceptionGroup if group else KeyboardInterrupt):
+            asyncio.run(exp.run_experiments(config, gateway=None, show_progress=False))

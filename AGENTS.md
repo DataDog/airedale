@@ -138,7 +138,7 @@ tool_names = ["do_thing"]
 # Optional defaults applied to every scenario unless the scenario sets the same
 # field. A scenario that sets a field overrides the default ENTIRELY (no merge).
 [defaults]
-max_turns = 64          # outer agent loop cap
+max_turns = 64          # outer agent loop cap (each engine counts it in its own way)
 effort = "medium"       # reasoning effort checked and sent by each engine
 # May also default the list/table fields, all optional:
 # system_prompt = "..."
@@ -231,6 +231,15 @@ Notes:
   `mcp__*` matches pi's real names (pi shortens long names and adds a hash on
   collisions); the scenario `tool_names` allow-list is enforced by
   `toolExposure` (`hidden` + `direct`) in the generated `mcp.json`.
+- **Engine support for `max_turns` and `effort`:** Claude counts SDK turns and
+  accepts `low`, `medium`, `high`, `xhigh`, and `max`; another value raises.
+  Codex counts model requests and accepts `none`, `minimal`, `low`, `medium`,
+  `high`, `xhigh`, `max`, and `ultra`; another value raises. Pi counts
+  `turn_start` events and maps `off`, `minimal`, `low`, `medium`, `high`,
+  `xhigh`, and `max` to `--thinking`; another value logs a warning. When you
+  change how an engine applies `allowed_builtin_tools`,
+  `max_turns`, or `effort`, update this bullet and the README table "Engine
+  support for scenario limits".
 - A scenario need not reference any MCP server — scenarios with no MCP servers
   are valid (model answers from skills/builtins only).
 - `type` is optional; when omitted it is inferred ("http" if `url` is set,
@@ -474,6 +483,8 @@ src/airedale/
 
   mcp.py                 McpServerSpec (from McpServerConfig); HTTP/stdio rendering for both SDKs;
                          merged_headers (static + trace); managed-server start/health;
+                         stops the whole managed-server process group, including after launcher exit,
+                         startup failure or cancellation;
                          tools/list metadata catalog; discover_claude_project_mcp_servers (.mcp.json)
   js_json.py             JSON.parse rules for the files pi reads (huge integers are Infinity, NaN is an error)
   pi_mcp_config.py       translation of pi's MCP config loader/validator (MIT, Mario Zechner: pi's notice, no Datadog header)
@@ -506,6 +517,8 @@ src/airedale/
   experiment.py          build & run the matrix; parallelism; ties harness+scoring+dataset together
   progress.py            console/rich progress display
   summary.py             post-run summary table: score, interval, pass, errors, latency, tokens
+  score_gate.py          --min-score gate: same rows and rules as summary.py; mean per cell,
+                         0 errors, all repetitions counted
 ```
 
 ### Source of truth for the proven implementation
@@ -660,12 +673,33 @@ airedale CONFIG [options]
   --no-progress            disable the live progress display
   --agentless / --no-agentless   LLMObs submission mode (default agentless)
   --fail-fast              stop on the first task/evaluator error
+  --min-score X            fail when a cell mean is below X (0 to 1)
 ```
 
 `--jobs` is the single concurrency knob: a global semaphore bounds how many
 cells run at once, and each cell runs its `runs` repetitions sequentially, so
-`--jobs` equals the maximum number of in-flight agent runs. Exit non-zero on
-config errors or when `--fail-fast` and a cell fails.
+`--jobs` equals the maximum number of in-flight agent runs.
+
+| Exit code | Meaning |
+|---|---|
+| `0` | Success; with `--min-score`, all cell means meet the threshold and no score is missing. |
+| `1` | Runtime error, including the first error with `--fail-fast`. |
+| `2` | Configuration error or invalid flag value. |
+| `3` | The score gate failed. |
+| `130` | The run was interrupted, including during cleanup. |
+
+The score gate uses the same rows and rules as the summary table. It checks each
+cell's mean over all repetitions. An error row, summary warning, fewer rows than
+repetitions, or no cell fails the gate. A dry run skips the gate.
+
+The Python-level SIGINT handler records the request on all platforms. It stops
+new cells from starting. A recorded request gives exit `130`, including when a
+cell finishes before cancellation, during cleanup, or when an error follows.
+A force-quit stays a force-quit. Cell tasks are cancelled and awaited before
+workspaces and managed servers close. A cell that ignores cancellation gets a
+second cancel after 30 seconds; after another 30 seconds the cleanup continues
+with a warning. This bounds the cell wait, not CLI exit: `asyncio.run()` waits
+for a cell that ignores every cancellation. A second Ctrl+C can force-quit.
 
 ---
 
