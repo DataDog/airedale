@@ -248,6 +248,34 @@ class TestMinScoreGate:
         monkeypatch.setattr("airedale.experiment.run_experiments", run)
         assert main([str(write_experiment_toml(tmp_path))]) == 0
 
+    def test_runtime_error_without_gate_exits_1(self, tmp_path, monkeypatch):
+        async def run(*args, **kwargs):
+            raise RuntimeError("failure")
+
+        monkeypatch.setattr("airedale.experiment.run_experiments", run)
+        assert main([str(write_experiment_toml(tmp_path))]) == 1
+
+    @pytest.mark.parametrize(
+        ("bad_row", "warning"),
+        [
+            ({"error": {"message": "task failed"}}, None),
+            ({}, None),
+            ({"evaluations": {"rubric_score": {"error": "judge failed"}}}, None),
+            ({"evaluations": {"rubric_score": {"value": 2}}}, None),
+            ({"evaluations": {"rubric_score": {"value": 0.9}}}, "unreadable"),
+        ],
+    )
+    def test_error_or_warning_exits_3(self, bad_row, warning, tmp_path, monkeypatch):
+        from airedale.experiment import ExperimentRunSummary
+
+        async def run(*args, **kwargs):
+            return [
+                ExperimentRunSummary("e", "url", "m", "s", "t", rows=[bad_row], row_warning=warning, expected_rows=1)
+            ]
+
+        monkeypatch.setattr("airedale.experiment.run_experiments", run)
+        assert main([str(write_experiment_toml(tmp_path)), "--min-score", "0.8"]) == 3
+
     def test_no_cell_fails(self, tmp_path, monkeypatch):
         async def run(*args, **kwargs):
             return []
