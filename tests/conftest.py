@@ -383,7 +383,9 @@ def run_cell(ddtrace_experiment, monkeypatch, tmp_path):
     from airedale.types import ModelSpec
     from airedale.workdir import WorkspaceManager
 
-    async def run(make_runner: Any, *, fail_fast: bool = False, runs: int = 1) -> Any:
+    async def run(
+        make_runner: Any, *, fail_fast: bool = False, runs: int = 1, timeout_seconds: float | None = None
+    ) -> Any:
         monkeypatch.setattr(
             experiment_module, "create_runner", lambda model, *, scenario, gateway, cwd: make_runner(Path(cwd))
         )
@@ -402,6 +404,7 @@ def run_cell(ddtrace_experiment, monkeypatch, tmp_path):
                 fail_fast=fail_fast,
                 progress=ProgressReporter(enabled=False),
                 workspace_manager=workspace_manager,
+                timeout_seconds=timeout_seconds,
             )
 
     return run

@@ -42,6 +42,9 @@ class ExperimentSummary:
     scores: list[float] = field(default_factory=list)
     passes: int = 0
     errors: int = 0
+    run_attempts: int = 0
+    timeouts: int = 0
+    timeout_seconds: float | None = None
 
     def add_run(self, *, usage: UsageMetrics, tool_calls: int = 0, latency_ms: float = 0.0) -> None:
         """Incorporate one experiment run (one dataset row) into the cell."""
@@ -212,7 +215,19 @@ def render_summary(summaries: list[ExperimentSummary]) -> list[str]:
     thin = "-" * len(header)
     lines = ["", sep, "  EXPERIMENT SUMMARY", sep, header, thin]
     lines.extend(format_row(values) for values in rows[:-1])
-    lines.extend([thin, format_row(rows[-1]), sep])
+    lines.extend([thin, format_row(rows[-1])])
+    timeouts = sum(summary.timeouts for summary in summaries)
+    if timeouts:
+        lines.append("  TIMEOUTS - runs stopped by the run timeout (all repetitions)")
+        for summary in summaries:
+            if summary.timeouts:
+                assert summary.timeout_seconds is not None
+                lines.append(
+                    f"  {summary.model} | {summary.scenario} | {summary.task}: "
+                    f"{summary.timeouts} of {summary.run_attempts} runs (limit {summary.timeout_seconds:g}s)"
+                )
+        lines.append(f"  TOTAL: {timeouts} of {sum(summary.run_attempts for summary in summaries)} runs")
+    lines.append(sep)
     lines.append("Score: mean of runs without errors. 95% CI: Hoeffding interval, assumes independent runs.")
     lines.append("Pass: passed runs / all runs. Latency: mean per run. TOTAL: same weight for each cell with a score.")
     if count < len(summaries):

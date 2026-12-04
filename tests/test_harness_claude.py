@@ -302,6 +302,47 @@ def _claude_runner(tmp_path, *, path: int, messages: list[dict[str, Any]] | None
     return ClaudeRunner(cwd=tmp_path, claude_client_factory=client_factory), transport
 
 
+class TestClaudeDeadlineCancel:
+    async def test_client_path_closes_transport_at_deadline(self, tmp_path, monkeypatch, private_report_dir):
+        await self._check(tmp_path, monkeypatch, private_report_dir, path=2)
+
+    async def test_query_path_closes_stream_at_deadline(self, tmp_path, monkeypatch, private_report_dir):
+        await self._check(tmp_path, monkeypatch, private_report_dir, path=1)
+
+    async def _check(self, tmp_path, monkeypatch, private_report_dir, path):
+        class HangingTransport(_FakeTransport):
+            def __init__(self, **kwargs):
+                super().__init__(**kwargs)
+                self.close_calls = 0
+
+            async def write(self, data):
+                for line in data.splitlines():
+                    message = json.loads(line)
+                    if message.get("type") == "control_request" and message["request"]["subtype"] == "initialize":
+                        response = {
+                            "subtype": "success",
+                            "request_id": message["request_id"],
+                            "response": {"commands": []},
+                        }
+                        self._queue.put_nowait({"type": "control_response", "response": response})
+
+            async def close(self):
+                self.close_calls += 1
+                await super().close()
+
+        monkeypatch.setitem(_claude_runner.__globals__, "_FakeTransport", HangingTransport)
+        runner, transport = _claude_runner(tmp_path, path=path)
+        async with asyncio.timeout(20):
+            with pytest.raises(TimeoutError):
+                async with asyncio.timeout(0.2):
+                    await runner.run(
+                        model=ANTHROPIC_MODEL, system_prompt="S", user_prompt="Q", prompt_version="v", harness="h"
+                    )
+        assert isinstance(transport, HangingTransport)
+        assert transport.close_calls == 1
+        assert list(private_report_dir.glob("claude-run-*.log")) == []
+
+
 def _failed_run(tmp_path, monkeypatch, *, path: int, messages: list[dict[str, Any]] | None = None):
     """Run a Claude run that fails; return ``(raised error, every progress line that the runner sent)``."""
     from airedale.progress import ProgressReporter

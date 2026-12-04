@@ -254,6 +254,7 @@ list).
 |-----|------|-------------|
 | `harness` | string | Default engine: `"native"` (default) or `"pi"` |
 | `max_turns` | int | Default outer agent loop cap (default `64`). Each engine counts it in its own way; see [Engine support for scenario limits](#engine-support-for-scenario-limits) |
+| `timeout_seconds` | number | Wall-clock limit for each agent run, in seconds (> 0). Unset = no limit. |
 | `effort` | string | Reasoning effort hint (default `"medium"`). The valid values depend on the engine; see [Engine support for scenario limits](#engine-support-for-scenario-limits) |
 | `system_prompt` | string | Default appended system prompt |
 | `skills` | list of strings | Default skill names (from the `skills` registry) |
@@ -270,6 +271,7 @@ list).
 | `skills` | list of strings | Skill names referencing the `skills` registry |
 | `allowed_builtin_tools` | list of strings | Built-in tool allow-list. **Omitted = all built-in tools allowed**; an explicit empty list `[]` = no built-in tools; a list = exactly those (e.g. `["Read", "Grep"]`), subject to [engine limits](#engine-support-for-scenario-limits). For pi, Claude names (`Read`, `Grep`, `Glob`, `Bash`, `Edit`, `Write`, `LS`) map to the pi tools (`read`, `grep`, `find`, ...); other names go to pi unchanged. For pi, this list is the complete set of tools declared to the model (plus the MCP tools): a tool of a repo `.pi/extensions` extension is declared only when the list names it |
 | `max_turns` | int | Per-scenario override for `defaults.max_turns`; see [engine limits](#engine-support-for-scenario-limits) |
+| `timeout_seconds` | number | Wall-clock limit for each agent run, in seconds (> 0). When unset, inherits `[defaults].timeout_seconds` if set; otherwise no limit. |
 | `effort` | string | Per-scenario override for `defaults.effort`; see [engine limits](#engine-support-for-scenario-limits) |
 | `mcp_servers` | list of strings | MCP server names referencing the `mcp_servers` registry |
 | `workdir` | table | Optional working-directory config (see [Working directories](#working-directories)) |
@@ -580,11 +582,16 @@ airedale CONFIG [options]
   --no-progress              disable the live progress display
   --[no-]agentless           LLMObs submission mode (default: agentless)
   --fail-fast                stop on the first task/evaluator error
+  --run-timeout SECONDS      wall-clock limit for each agent run; overrides timeout_seconds
   --min-score X              exit 3 when a cell's mean score (all repetitions) is below X (0 to 1)
 ```
 
 Each cell runs its `runs` repetitions sequentially, so `--jobs` is the total
-number of in-flight agent runs at any time.
+number of in-flight agent runs at any time. A scenario's `timeout_seconds`
+overrides `[defaults]`, and `--run-timeout` overrides both. The limit covers the
+agent run, not workspace setup or judging. A slot can stay busy for the limit
+plus cleanup time: about 3 seconds for Codex, 12 seconds for Pi, or 20 seconds
+for Claude. Press Ctrl+C a second time to force the process to quit.
 
 | Exit code | Meaning |
 |---|---|

@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import math
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -172,6 +173,7 @@ class ScenarioConfig:
     mcp_servers: tuple[McpServerConfig, ...] = ()
     workdir: WorkdirConfig | None = None
     harness: str = HARNESS_NATIVE
+    timeout_seconds: float | None = None
 
 
 @dataclass(frozen=True)
@@ -251,6 +253,7 @@ class ExperimentConfig:
 
 _SCENARIO_KEYS = {
     "harness",
+    "timeout_seconds",
     "description",
     "system_prompt",
     "skills",
@@ -262,6 +265,7 @@ _SCENARIO_KEYS = {
 }
 _DEFAULTS_KEYS = {
     "harness",
+    "timeout_seconds",
     "max_turns",
     "effort",
     "system_prompt",
@@ -479,6 +483,18 @@ def _resolve_mcp_server_names(
     return tuple(resolved)
 
 
+def _parse_timeout_seconds(value: object, where: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ConfigError(f"{where} timeout_seconds must be a finite number greater than 0")
+    try:
+        seconds = float(value)
+    except OverflowError:
+        raise ConfigError(f"{where} timeout_seconds must be a finite number greater than 0") from None
+    if not math.isfinite(seconds) or seconds <= 0:
+        raise ConfigError(f"{where} timeout_seconds must be a finite number greater than 0")
+    return seconds
+
+
 def _parse_scenario(
     name: str,
     config: dict[str, Any],
@@ -499,6 +515,8 @@ def _parse_scenario(
         raise ConfigError(f"Scenario '{name}' has unknown keys: {', '.join(sorted(unknown))}")
 
     where = f"Scenario '{name}'"
+    timeout_raw = config["timeout_seconds"] if "timeout_seconds" in config else defaults.get("timeout_seconds")
+    timeout_seconds = _parse_timeout_seconds(timeout_raw, where) if timeout_raw is not None else None
 
     # Scenario value wins entirely when present; otherwise fall back to defaults.
     skill_names = config["skills"] if "skills" in config else defaults.get("skills", [])
@@ -540,6 +558,7 @@ def _parse_scenario(
         mcp_servers=mcp_servers,
         workdir=workdir,
         harness=harness,
+        timeout_seconds=timeout_seconds,
     )
 
 
@@ -608,6 +627,8 @@ def load_experiment(path: str | Path) -> ExperimentConfig:
         raise ConfigError(f"Unknown [defaults] keys: {', '.join(sorted(unknown_defaults))}")
     defaults.setdefault("max_turns", 64)
     defaults.setdefault("effort", "medium")
+    if "timeout_seconds" in defaults:
+        defaults["timeout_seconds"] = _parse_timeout_seconds(defaults["timeout_seconds"], "[defaults]")
 
     # Parse the top-level shared registries referenced by name from scenarios.
     # Filesystem paths in the config (skill dirs) resolve relative to the config

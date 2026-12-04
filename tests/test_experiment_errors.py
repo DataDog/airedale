@@ -92,6 +92,24 @@ def everything_that_ddtrace_has(service, caplog, summary) -> str:
     )
 
 
+async def test_cleanup_error_text_does_not_reach_ddtrace(ddtrace_experiment, run_cell, caplog):
+    """The fake runner has no child spans; this checks the experiment task-error path."""
+    ddtrace_experiment.max_retries = 0
+
+    class Runner:
+        async def run(self, **kwargs):
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                marker = TASK_MARKER
+                raise ValueError(marker)  # noqa: B904
+
+    summary = await asyncio.wait_for(run_cell(lambda cwd: Runner(), timeout_seconds=0.2), timeout=20)
+    assert summary.rows[0]["error"]["type"] == "airedale.experiment.RunTimeoutError"
+    assert experiment_summary_record(caplog)
+    assert TASK_MARKER not in everything_that_ddtrace_has(ddtrace_experiment, caplog, summary)
+
+
 async def test_a_task_error_reaches_ddtrace_as_safe_text(ddtrace_experiment, run_cell, caplog):
     ddtrace_experiment.max_retries = 1
     calls: list[str] = []

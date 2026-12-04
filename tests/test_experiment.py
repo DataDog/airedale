@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+from dataclasses import replace
 
 import pytest
 
@@ -578,6 +579,20 @@ def matrix_setup(monkeypatch):
 
 
 class TestCellCleanup:
+    @pytest.mark.parametrize(("override", "expected"), [(None, 30.0), (5.0, 5.0)])
+    async def test_timeout_reaches_each_cell(self, matrix_setup, monkeypatch, override, expected):
+        config, _ = matrix_setup
+        config = replace(config, scenarios=(ScenarioConfig(name="s", timeout_seconds=30.0),))
+        limits = []
+
+        async def run_cell(cell, **kwargs):
+            limits.append(kwargs["timeout_seconds"])
+            return exp.ExperimentRunSummary("name", "url", cell[0].label, cell[1].name, cell[2].id)
+
+        monkeypatch.setattr(exp, "_run_cell", run_cell)
+        await asyncio.wait_for(exp.run_experiments(config, gateway=None, run_timeout=override, show_progress=False), 20)
+        assert limits == [expected, expected]
+
     async def test_already_cancelling_cell_keeps_its_grace_period(self, monkeypatch):
         cleanup_started = asyncio.Event()
         cleanup_finished = asyncio.Event()

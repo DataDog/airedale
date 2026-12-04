@@ -81,6 +81,55 @@ def _operator_home_with_auth(tmp_path, monkeypatch, *, with_auth: bool):
     return operator
 
 
+class TestCodexDeadlineCancel:
+    async def test_deadline_exits_codex_context(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("OPENAI_API_KEY", "test")
+        home = tmp_path / "operator"
+        home.mkdir()
+        monkeypatch.setenv("CODEX_HOME", str(home))
+        exits = []
+        stream_started = asyncio.Event()
+        stream_closed = []
+
+        class Turn:
+            async def stream(self):
+                stream_started.set()
+                try:
+                    await asyncio.Event().wait()
+                    yield None
+                finally:
+                    stream_closed.append(True)
+
+        class Thread:
+            async def turn(self, *args, **kwargs):
+                return Turn()
+
+        class Client:
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                exits.append(True)
+
+            async def thread_start(self, **kwargs):
+                return Thread()
+
+        runner = CodexRunner(cwd=tmp_path, codex_factory=lambda config: Client())
+        async with asyncio.timeout(20):
+            with pytest.raises(TimeoutError):
+                async with asyncio.timeout(0.2):
+                    await runner.run(
+                        model=ModelSpec.parse("openai/gpt-4o"),
+                        system_prompt="S",
+                        user_prompt="Q",
+                        prompt_version="v",
+                        harness="h",
+                    )
+        assert stream_started.is_set()
+        assert stream_closed == [True]
+        assert len(exits) == 1
+
+
 def _event(method, **fields):
     return SimpleNamespace(method=method, payload=SimpleNamespace(**fields))
 
