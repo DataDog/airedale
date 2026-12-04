@@ -426,7 +426,7 @@ class TestPiScenarioRefusedBeforeStart:
 
         calls = _spy_on_start(monkeypatch)
         scenario = ScenarioConfig(name="s", harness="pi", mcp_servers=servers, skills=skills)
-        with pytest.raises(ValueError, match=message) as error:
+        with pytest.raises(ConfigError, match=message) as error:
             asyncio.run(run_experiments(self._config(scenario), gateway=None, show_progress=False))
         assert "Scenario 's' cannot run with pi" in str(error.value)
         assert calls == []
@@ -440,7 +440,7 @@ class TestPiScenarioRefusedBeforeStart:
         calls = _spy_on_start(monkeypatch)
         servers = (McpServerConfig(name="ok", url="http://localhost:8000/mcp", command="serve"),)
         scenario = ScenarioConfig(name="s", harness="pi", mcp_servers=servers, allowed_builtin_tools=("read", entry))
-        with pytest.raises(ValueError, match="not an exact tool name"):
+        with pytest.raises(ConfigError, match="not an exact tool name"):
             asyncio.run(run_experiments(self._config(scenario), gateway=None, show_progress=False))
         assert calls == []
 
@@ -453,7 +453,7 @@ class TestPiScenarioRefusedBeforeStart:
             McpServerConfig(name="a__b", url="http://localhost:8001/mcp", tool_names=("c",)),
         )
         scenario = ScenarioConfig(name="s", harness="pi", mcp_servers=servers)
-        with pytest.raises(ValueError, match="collision"):
+        with pytest.raises(ConfigError, match="collision"):
             asyncio.run(run_experiments(self._config(scenario), gateway=None, show_progress=False))
         assert calls == []
 
@@ -468,6 +468,16 @@ class TestPiScenarioRefusedBeforeStart:
 
         servers = (McpServerConfig(name="ok", url="http://localhost:8000/mcp", command="serve"),)
         check_scenario_for_pi(ScenarioConfig(name="s", harness="pi", mcp_servers=servers))
+
+    def test_the_error_is_a_config_error_caused_by_the_runner_error(self):
+        from airedale.harness import check_scenario_for_pi
+
+        scenario = ScenarioConfig(name="s", harness="pi", allowed_builtin_tools=("read,bash",))
+        with pytest.raises(ConfigError, match="^Scenario 's' cannot run with pi: allowed_builtin_tools entry") as error:
+            check_scenario_for_pi(scenario)
+        cause = error.value.__cause__
+        assert isinstance(cause, ValueError)
+        assert not isinstance(cause, ConfigError)
 
 
 class TestCodexEffortRefusedBeforeStart:

@@ -145,7 +145,7 @@ def create_runner(
 
 
 def check_scenario_for_pi(scenario: ScenarioConfig) -> None:
-    """Raise :class:`ValueError` when a ``pi`` scenario cannot run, by what the scenario says alone.
+    """Raise :class:`ConfigError` when a ``pi`` scenario cannot run, by what the scenario says alone.
 
     The experiment calls this for each selected scenario before it starts a managed MCP server (which a refused run
     would have started for nothing). The checks that need the repo of a run (its ``.pi/mcp.json``, its skills) are
@@ -164,7 +164,7 @@ def check_scenario_for_pi(scenario: ScenarioConfig) -> None:
     try:
         runner.check_scenario()
     except ValueError as error:
-        raise ValueError(f"Scenario '{scenario.name}' cannot run with pi: {error}") from error
+        raise ConfigError(f"Scenario '{scenario.name}' cannot run with pi: {error}") from error
 
 
 def check_cell_for_codex(model: ModelSpec, scenario: ScenarioConfig) -> None:
