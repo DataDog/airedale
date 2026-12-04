@@ -106,7 +106,7 @@ def main(argv: list[str] | None = None) -> int:
     from airedale.config import ConfigError
     from airedale.config.experiment import load_experiment
     from airedale.config.gateway import load_gateway
-    from airedale.experiment import run_experiments
+    from airedale.experiment import EvaluationInterrupted, run_experiments
 
     parser = build_arg_parser()
     args = parser.parse_args(argv)
@@ -144,6 +144,8 @@ def main(argv: list[str] | None = None) -> int:
                 agentless=args.agentless,
             )
         )
+    except EvaluationInterrupted:
+        return 130
     except KeyboardInterrupt:
         # Force-quit (a second Ctrl+C) or an interrupt outside the matrix run.
         # 130 is the conventional "terminated by SIGINT" exit status.

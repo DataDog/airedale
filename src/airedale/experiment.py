@@ -33,7 +33,7 @@ from airedale.harness import check_scenario_for_pi, create_runner, mcp_system_pr
 from airedale.mcp import McpServerSpec, managed_servers
 from airedale.observability import enable_llmobs
 from airedale.progress import ProgressReporter
-from airedale.safe_log import safe_error
+from airedale.safe_log import exception_summary, safe_error
 from airedale.scoring import RubricEvaluator
 from airedale.scoring.decisions import DECISIONS_MODEL, DecisionsRubricEvaluator
 from airedale.summary import ExperimentSummary, print_summary
@@ -41,6 +41,8 @@ from airedale.types import ModelSpec, slugify
 from airedale.workdir import WorkspaceManager
 
 if TYPE_CHECKING:
+    from types import FrameType
+
     from airedale.config.experiment import ExperimentConfig, ScenarioConfig, TaskConfig
     from airedale.config.gateway import GatewayConfig
 
@@ -53,6 +55,10 @@ class ExperimentTaskError(RuntimeError):
     tool output, or stderr, so ``experiment_task`` raises this error instead of the original one. A cancellation is not
     wrapped (see :func:`airedale.safe_log.safe_error`).
     """
+
+
+class EvaluationInterrupted(Exception):  # noqa: N818
+    """An evaluation stopped before its results were complete."""
 
 
 @dataclass
@@ -69,6 +75,17 @@ class ExperimentRunSummary:
 
 
 CELL_CLEANUP_GRACE_SECONDS = 30.0
+
+
+def _read_outcome(future: asyncio.Future[list[ExperimentRunSummary]]) -> None:
+    if not future.cancelled():
+        future.exception()
+
+
+def _is_force_quit(error: BaseException) -> bool:
+    if isinstance(error, BaseExceptionGroup):
+        return error.subgroup((KeyboardInterrupt, SystemExit)) is not None
+    return isinstance(error, (KeyboardInterrupt, SystemExit))
 
 
 async def _stop_cells(cell_tasks: list[asyncio.Task[ExperimentRunSummary]]) -> None:
@@ -185,74 +202,84 @@ async def run_experiments(
 
     summaries: list[ExperimentRunSummary] = []
     managed_specs = _managed_server_specs(selected_scenarios)
-    interrupted = False
-
+    shutdown_requested = False
+    matrix_cancelled = False
+    stop_requested = asyncio.Event()
     loop = asyncio.get_running_loop()
-    matrix_task: asyncio.Future[list[ExperimentRunSummary]] | None = None
 
-    def _request_shutdown() -> None:
-        # First Ctrl+C: cancel the in-flight matrix so teardown can run cleanly.
-        # Restoring the default SIGINT handler makes a *second* Ctrl+C raise
-        # KeyboardInterrupt immediately, i.e. a force-quit escape hatch.
-        with contextlib.suppress(NotImplementedError, RuntimeError, ValueError):
-            loop.remove_signal_handler(signal.SIGINT)
+    def _stop_matrix() -> None:
         print(
             "\nInterrupt received - cancelling in-flight runs (press Ctrl+C again to force quit)...",
             file=sys.stderr,
             flush=True,
         )
-        if matrix_task is not None and not matrix_task.done():
-            matrix_task.cancel()
+        stop_requested.set()
+
+    def _on_sigint(signum: int, frame: FrameType | None) -> None:
+        nonlocal shutdown_requested
+        shutdown_requested = True
+        signal.signal(signal.SIGINT, signal.default_int_handler)
+        loop.call_soon_threadsafe(_stop_matrix)
 
     signal_installed = False
-    with contextlib.suppress(NotImplementedError, RuntimeError):
-        loop.add_signal_handler(signal.SIGINT, _request_shutdown)
+    previous_handler: Any = None
+    with contextlib.suppress(ValueError):
+        previous_handler = signal.signal(signal.SIGINT, _on_sigint)
         signal_installed = True
 
     try:
-        async with WorkspaceManager(config_dir=config.config_dir) as workspace_manager, managed_servers(managed_specs):
-            # A single semaphore bounds concurrent cells across the whole matrix.
-            # ``jobs == 1`` therefore runs everything sequentially.
-            semaphore = asyncio.Semaphore(max(1, jobs))
+        try:
+            async with (
+                WorkspaceManager(config_dir=config.config_dir) as workspace_manager,
+                managed_servers(managed_specs),
+            ):
+                semaphore = asyncio.Semaphore(max(1, jobs))
 
-            async def _bounded(cell: tuple[ModelSpec, ScenarioConfig, TaskConfig]) -> ExperimentRunSummary:
-                async with semaphore:
-                    return await _run_cell(
-                        cell,
-                        config=config,
-                        gateway=gateway,
-                        dataset=dataset,
-                        judge_model=effective_judge_model,
-                        runs=effective_runs,
-                        fail_fast=fail_fast,
-                        progress=progress,
-                        workspace_manager=workspace_manager,
-                    )
+                async def _bounded(cell: tuple[ModelSpec, ScenarioConfig, TaskConfig]) -> ExperimentRunSummary:
+                    async with semaphore:
+                        if shutdown_requested:
+                            raise asyncio.CancelledError
+                        return await _run_cell(
+                            cell,
+                            config=config,
+                            gateway=gateway,
+                            dataset=dataset,
+                            judge_model=effective_judge_model,
+                            runs=effective_runs,
+                            fail_fast=fail_fast,
+                            progress=progress,
+                            workspace_manager=workspace_manager,
+                        )
 
-            # Run the matrix as a child future we can cancel from the SIGINT
-            # handler. Cancelling the child (not this task) lets the surrounding
-            # ``async with`` teardown run uncancelled, so workspaces and managed
-            # MCP servers are still cleaned up.
-            cell_tasks = [
-                asyncio.create_task(_bounded(cell), name=f"{cell[0].label} / {cell[1].name} / {cell[2].id}")
-                for cell in matrix
-            ]
-            matrix_task = asyncio.gather(*cell_tasks)
-            try:
-                summaries = list(await matrix_task)
-            except asyncio.CancelledError:
-                interrupted = True
-            finally:
-                await _stop_cells(cell_tasks)
+                if not shutdown_requested:
+                    cell_tasks = [
+                        asyncio.create_task(_bounded(cell), name=f"{cell[0].label} / {cell[1].name} / {cell[2].id}")
+                        for cell in matrix
+                    ]
+                    matrix_task = asyncio.gather(*cell_tasks)
+                    matrix_task.add_done_callback(_read_outcome)
+                    stop_wait = asyncio.create_task(stop_requested.wait())
+                    try:
+                        await asyncio.wait({matrix_task, stop_wait}, return_when=asyncio.FIRST_COMPLETED)
+                        if matrix_task.done():
+                            summaries = list(matrix_task.result())
+                    except asyncio.CancelledError:
+                        matrix_cancelled = True
+                    finally:
+                        stop_wait.cancel()
+                        await _stop_cells(cell_tasks)
+        except BaseException as error:
+            if not shutdown_requested or _is_force_quit(error):
+                raise
+            print(f"Error after the interrupt: {exception_summary(error)}", file=sys.stderr, flush=True)
     finally:
         if signal_installed:
-            with contextlib.suppress(NotImplementedError, RuntimeError, ValueError):
-                loop.remove_signal_handler(signal.SIGINT)
+            signal.signal(signal.SIGINT, previous_handler)
         progress.stop()
 
-    if interrupted:
+    if shutdown_requested or matrix_cancelled:
         print("Evaluation interrupted; partial results discarded.", file=sys.stderr, flush=True)
-        return summaries
+        raise EvaluationInterrupted
 
     print_summary(_to_experiment_summaries(summaries))
     return summaries
