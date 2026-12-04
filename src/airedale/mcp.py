@@ -986,7 +986,18 @@ class ManagedMcpServer:
                 f"MCP server {self.spec.name} failed to become reachable within {MANAGED_MCP_HEALTH_TIMEOUT_SECONDS}s"
             )
         except (Exception, asyncio.CancelledError):
-            await asyncio.shield(self._terminate())
+            termination = asyncio.create_task(self._terminate())
+            try:
+                await asyncio.shield(termination)
+            except asyncio.CancelledError:
+                # Shield keeps termination running but does not wait for it after cancellation.
+                while not termination.done():
+                    try:
+                        await asyncio.shield(termination)
+                    except asyncio.CancelledError:
+                        continue
+                termination.result()
+                raise
             raise
 
     async def __aexit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:

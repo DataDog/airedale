@@ -306,6 +306,33 @@ class TestMinScoreGate:
     def test_dry_run_skips_the_gate(self, tmp_path):
         assert main([str(write_experiment_toml(tmp_path)), "--dry-run", "--min-score", "0.8"]) == 0
 
+    @pytest.mark.parametrize("stage", ["llmobs", "dataset"])
+    @pytest.mark.parametrize("raises", [False, True])
+    def test_interrupt_during_synchronous_setup(self, stage, raises, tmp_path, monkeypatch, capsys):
+        import signal
+
+        calls = []
+        previous = signal.getsignal(signal.SIGINT)
+
+        def setup(name):
+            calls.append(name)
+            if name == stage:
+                signal.raise_signal(signal.SIGINT)
+                if raises:
+                    raise RuntimeError("private setup marker")
+
+        monkeypatch.setattr("airedale.experiment.enable_llmobs", lambda *args, **kwargs: setup("llmobs"))
+        monkeypatch.setattr(
+            "airedale.experiment.dataset_module.get_or_create_dataset", lambda *args, **kwargs: setup("dataset")
+        )
+        assert main([str(write_experiment_toml(tmp_path)), "--no-progress"]) == 130
+        stderr = capsys.readouterr().err
+        assert "private setup marker" not in stderr
+        if raises:
+            assert "RuntimeError" in stderr
+        assert calls == (["llmobs"] if stage == "llmobs" else ["llmobs", "dataset"])
+        assert signal.getsignal(signal.SIGINT) == previous
+
     @pytest.mark.parametrize("use_gate", [False, True])
     def test_interrupt_exits_130(self, use_gate, tmp_path, monkeypatch):
         from airedale.experiment import EvaluationInterrupted

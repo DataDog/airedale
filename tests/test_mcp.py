@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import signal
 import sys
 
 import pytest
@@ -471,6 +472,48 @@ class TestManagedMcpServerStartupCleanup:
             await task
         assert server.process is not None and server.process.returncode is not None
         assert server._drain_tasks == []
+
+    async def test_cancellation_during_timeout_cleanup_waits_for_termination(self, monkeypatch, tmp_path):
+        monkeypatch.setattr(mcp_module, "MANAGED_MCP_HEALTH_TIMEOUT_SECONDS", 0.3)
+        monkeypatch.setattr(mcp_module, "MANAGED_MCP_HEALTH_POLL_SECONDS", 0.01)
+        monkeypatch.setattr(mcp_module, "MANAGED_MCP_TERMINATE_TIMEOUT_SECONDS", 0.2)
+        ready = tmp_path / "ready"
+        server = self.server(
+            "import pathlib,signal,time\n"
+            "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+            f"pathlib.Path({str(ready)!r}).touch()\n"
+            "time.sleep(60)\n"
+        )
+        stopping = asyncio.Event()
+        original_terminate = server._terminate
+
+        async def unhealthy():
+            if server.process is not None:
+                async with asyncio.timeout(5):
+                    while not ready.exists():
+                        await asyncio.sleep(0.01)
+            return False
+
+        async def terminate():
+            stopping.set()
+            await original_terminate()
+
+        monkeypatch.setattr(server, "_is_healthy", unhealthy)
+        monkeypatch.setattr(server, "_terminate", terminate)
+        task = asyncio.create_task(server.__aenter__())
+        try:
+            await asyncio.wait_for(stopping.wait(), 5)
+            task.cancel()
+            await asyncio.sleep(0.02)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(task, 5)
+            assert server.process is not None and server.process.returncode is not None
+            assert server._drain_tasks == []
+        finally:
+            if server.process is not None and server.process.returncode is None:
+                os.killpg(server.process.pid, signal.SIGKILL)
+                await server.process.wait()
 
     async def test_process_that_exits_during_startup_raises_as_before(self, monkeypatch):
         monkeypatch.setattr(mcp_module, "MANAGED_MCP_HEALTH_POLL_SECONDS", 0.05)

@@ -278,7 +278,7 @@ list).
 
 | Field | Claude (`anthropic/` models, native) | Codex (`openai/` models, native) | Pi (`harness = "pi"`) |
 |---|---|---|---|
-| `allowed_builtin_tools` | Tools are pre-approved under `dontAsk`; other built-in tools cannot run. Omitted means the full Claude built-in set. | Unlisted tool groups are turned off (see [Codex built-in tools](#codex-built-in-tools)). `apply_patch` cannot be removed; the read-only sandbox and denied approvals prevent writes. `request_user_input` is always off. | The list becomes `--tools`; Claude names are mapped to pi names. |
+| `allowed_builtin_tools` | Tools are pre-approved under `dontAsk`; other built-in tools cannot run. Omitted means the full Claude built-in set. | Unlisted tool groups are turned off (see [Codex built-in tools](#codex-built-in-tools)). `apply_patch` cannot be removed; when file edits are not allowed, the read-only sandbox and denied approvals prevent writes. `request_user_input` is always off. | The list becomes `--tools`; Claude names are mapped to pi names. |
 | `max_turns` | Counts SDK turns (`max_turns`). | Counts model requests from usage updates and interrupts above the cap; the run fails. The count needs usage in each response, so it is not an exact request limit. | Counts `turn_start` events and stops pi above the cap. |
 | `effort` | `low`, `medium`, `high`, `xhigh`, `max`. Other values fail the run. | `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, `ultra`. Other values fail the run. Codex can change a value the model does not support. | Sent as `--thinking`: `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`. Other values log a warning and pi uses its default. |
 
@@ -594,7 +594,7 @@ number of in-flight agent runs at any time.
 | `3` | The score gate failed. |
 | `130` | The run was interrupted, including during cleanup. |
 
-The gate uses the same rows and rules as the summary table's Score and Errors columns. It checks the mean of each cell over all repetitions. An error row, a summary warning, fewer rows than repetitions, or no cell fails the gate. `--dry-run` skips the gate. `--fail-fast` exits `1` before the gate. A first Ctrl+C during the run exits `130`; a second Ctrl+C force-quits.
+The gate uses the same rows and rules as the summary table's Score and Errors columns. It checks the mean of each cell over all repetitions. An error row, a summary warning, fewer rows than repetitions, or no cell fails the gate. `--dry-run` skips the gate. `--fail-fast` exits `1` before the gate. A first Ctrl+C during the run exits `130`; a second Ctrl+C force-quits. Cell cleanup waits at most 60 seconds before shared teardown continues. This does not bound CLI exit: `asyncio.run()` waits for a cell that ignores every cancellation, so a second Ctrl+C can be needed to force-quit.
 
 ---
 

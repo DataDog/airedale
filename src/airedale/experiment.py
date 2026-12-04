@@ -194,12 +194,7 @@ async def run_experiments(
     for scenario in selected_scenarios:
         check_scenario_for_pi(scenario)
 
-    enable_llmobs(config.project, agentless=agentless)
-
-    dataset = dataset_module.get_or_create_dataset(config.tasks, dataset_name=dataset_name, project=config.project)
-
     progress = ProgressReporter(enabled=show_progress)
-    progress.start(len(matrix))
 
     summaries: list[ExperimentRunSummary] = []
     managed_specs = _managed_server_specs(selected_scenarios)
@@ -230,6 +225,15 @@ async def run_experiments(
 
     try:
         try:
+            enable_llmobs(config.project, agentless=agentless)
+            if shutdown_requested:
+                raise EvaluationInterrupted
+            dataset = dataset_module.get_or_create_dataset(
+                config.tasks, dataset_name=dataset_name, project=config.project
+            )
+            if shutdown_requested:
+                raise EvaluationInterrupted
+            progress.start(len(matrix))
             async with (
                 WorkspaceManager(config_dir=config.config_dir) as workspace_manager,
                 managed_servers(managed_specs),
@@ -272,7 +276,8 @@ async def run_experiments(
         except BaseException as error:
             if not shutdown_requested or _is_force_quit(error):
                 raise
-            print(f"Error after the interrupt: {exception_summary(error)}", file=sys.stderr, flush=True)
+            if not isinstance(error, EvaluationInterrupted):
+                print(f"Error after the interrupt: {exception_summary(error)}", file=sys.stderr, flush=True)
     finally:
         if signal_installed:
             signal.signal(signal.SIGINT, previous_handler)

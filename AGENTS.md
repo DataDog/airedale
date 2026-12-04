@@ -698,7 +698,8 @@ cell finishes before cancellation, during cleanup, or when an error follows.
 A force-quit stays a force-quit. Cell tasks are cancelled and awaited before
 workspaces and managed servers close. A cell that ignores cancellation gets a
 second cancel after 30 seconds; after another 30 seconds the cleanup continues
-with a warning.
+with a warning. This bounds the cell wait, not CLI exit: `asyncio.run()` waits
+for a cell that ignores every cancellation. A second Ctrl+C can force-quit.
 
 ---
 
