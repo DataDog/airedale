@@ -254,7 +254,7 @@ list).
 |-----|------|-------------|
 | `harness` | string | Default engine: `"native"` (default) or `"pi"` |
 | `max_turns` | int | Default outer agent loop cap (default `64`); Codex counts model requests and fails above the cap |
-| `effort` | string | Reasoning effort hint (default `"medium"`); Codex accepts `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, `ultra` and can change a value the model does not support |
+| `effort` | string | Reasoning effort hint (default `"medium"`); Codex accepts `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, `ultra` and can change a value the model does not support; an unsupported Codex value stops the experiment before it starts, also with `--dry-run` (exit code `2`) |
 | `system_prompt` | string | Default appended system prompt |
 | `skills` | list of strings | Default skill names (from the `skills` registry) |
 | `allowed_builtin_tools` | list of strings | Default built-in tool allow-list |
@@ -270,7 +270,7 @@ list).
 | `skills` | list of strings | Skill names referencing the `skills` registry |
 | `allowed_builtin_tools` | list of strings | Built-in tool allow-list. **Omitted = all built-in tools allowed**; an explicit empty list `[]` = no built-in tools; a list = exactly those (e.g. `["Read", "Grep"]`), subject to the Codex limits below. For pi, Claude names (`Read`, `Grep`, `Glob`, `Bash`, `Edit`, `Write`, `LS`) map to the pi tools (`read`, `grep`, `find`, ...); other names go to pi unchanged. For pi, this list is the complete set of tools declared to the model (plus the MCP tools): a tool of a repo `.pi/extensions` extension is declared only when the list names it |
 | `max_turns` | int | Per-scenario override for `defaults.max_turns`; Codex counts model requests and fails above the cap |
-| `effort` | string | Per-scenario override for `defaults.effort`; Codex accepts the eight names listed above and can change an unsupported value |
+| `effort` | string | Per-scenario override for `defaults.effort`; Codex accepts the eight names listed above and can change an unsupported value; an unsupported Codex value stops the experiment before it starts, also with `--dry-run` (exit code `2`) |
 | `mcp_servers` | list of strings | MCP server names referencing the `mcp_servers` registry |
 | `workdir` | table | Optional working-directory config (see [Working directories](#working-directories)) |
 
@@ -575,7 +575,7 @@ airedale CONFIG [options]
 Each cell runs its `runs` repetitions sequentially, so `--jobs` is the total
 number of in-flight agent runs at any time.
 
-Exit codes: `0` success, `1` runtime error, `2` configuration error.
+Exit codes: `0` success, `1` runtime error, `2` configuration error. An unsupported Codex effort is a configuration error (`2`), also with `--dry-run`. Earlier versions failed each Codex cell instead (exit code `0`, or `1` with `--fail-fast`).
 
 ---
 
