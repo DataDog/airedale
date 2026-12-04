@@ -38,7 +38,6 @@ from airedale.harness.codex import (
 )
 from airedale.types import ModelSpec
 
-
 ENGINE_CASES = [
     ("anthropic/claude-sonnet-4-6", "pi", "pi", PiRunner),
     ("openai/gpt-5.5", "pi", "pi", PiRunner),

@@ -196,3 +196,13 @@ class TestMainDryRun:
         bad.write_text("this is not [ valid toml !!!")
         exit_code = main([str(bad), "--dry-run"])
         assert exit_code == 2
+
+    def test_unsupported_codex_effort_returns_exit_2(self, tmp_path, capsys):
+        config = write_experiment_toml(tmp_path)
+        config.write_text(
+            config.read_text()
+            .replace("anthropic/claude-3-haiku-20240307", "openai/gpt-5.5")
+            .replace("[scenarios.default]", '[scenarios.default]\neffort = "bogus"')
+        )
+        assert main([str(config), "--dry-run"]) == 2
+        assert capsys.readouterr().err.startswith("error: Scenario 'default' cannot run with Codex")

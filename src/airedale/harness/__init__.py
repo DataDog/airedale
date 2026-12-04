@@ -18,6 +18,7 @@ from __future__ import annotations
 import logging
 from typing import TYPE_CHECKING, Literal
 
+from airedale.config import ConfigError
 from airedale.config.experiment import HARNESS_PI
 from airedale.gateway import resolve_provider_config
 from airedale.harness.base import (
@@ -27,7 +28,7 @@ from airedale.harness.base import (
     ProgressCallback,
 )
 from airedale.harness.claude import ClaudeRunner
-from airedale.harness.codex import CodexRunner
+from airedale.harness.codex import CodexRunner, codex_effort
 from airedale.harness.pi import PiRunner
 from airedale.mcp import McpServerSpec, discover_claude_project_mcp_servers
 
@@ -47,6 +48,7 @@ __all__ = [
     "Engine",
     "PiRunner",
     "ProgressCallback",
+    "check_cell_for_codex",
     "check_scenario_for_pi",
     "create_runner",
     "mcp_system_prompt",
@@ -165,9 +167,19 @@ def check_scenario_for_pi(scenario: ScenarioConfig) -> None:
         raise ValueError(f"Scenario '{scenario.name}' cannot run with pi: {error}") from error
 
 
-def _merge_project_mcp_servers(
-    engine: Engine, scenario_specs: list[McpServerSpec], *, cwd: str
-) -> list[McpServerSpec]:
+def check_cell_for_codex(model: ModelSpec, scenario: ScenarioConfig) -> None:
+    """Refuse unsupported effort for Codex cells."""
+    if runner_engine(model, scenario) != "codex":
+        return
+    try:
+        codex_effort(scenario.effort)
+    except ValueError as error:
+        raise ConfigError(
+            f"Scenario '{scenario.name}' cannot run with Codex for model '{model.label}': {error}"
+        ) from error
+
+
+def _merge_project_mcp_servers(engine: Engine, scenario_specs: list[McpServerSpec], *, cwd: str) -> list[McpServerSpec]:
     """Merge scenario MCP servers with project-discovered ones (scenario wins).
 
     Discovery is harness-specific: Claude reads ``<cwd>/.mcp.json``; Codex does

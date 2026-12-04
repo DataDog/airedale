@@ -10,8 +10,10 @@ import asyncio
 
 import pytest
 
+from airedale.config import ConfigError
 from airedale.config.experiment import ExperimentConfig, McpServerConfig, ScenarioConfig, TaskConfig
 from airedale.experiment import _experiment_name, _managed_server_specs, _normalize_filter
+from airedale.harness.codex import CODEX_EFFORTS
 from airedale.types import ModelSpec
 
 # ---------------------------------------------------------------------------
@@ -362,6 +364,29 @@ class TestCollectRows:
 # ---------------------------------------------------------------------------
 
 
+def _spy_on_start(monkeypatch) -> list[str]:
+    import airedale.experiment as experiment_module
+
+    calls: list[str] = []
+
+    class _Managed:
+        def __init__(self, specs):
+            calls.append(f"managed_servers({[spec.name for spec in specs]})")
+
+        async def __aenter__(self):
+            return None
+
+        async def __aexit__(self, *exc):
+            return None
+
+    monkeypatch.setattr(experiment_module, "managed_servers", _Managed)
+    monkeypatch.setattr(experiment_module, "enable_llmobs", lambda *a, **k: calls.append("enable_llmobs"))
+    monkeypatch.setattr(
+        experiment_module.dataset_module, "get_or_create_dataset", lambda *a, **k: calls.append("dataset")
+    )
+    return calls
+
+
 class TestPiScenarioRefusedBeforeStart:
     def _config(self, scenario: ScenarioConfig) -> ExperimentConfig:
         return ExperimentConfig(
@@ -370,28 +395,6 @@ class TestPiScenarioRefusedBeforeStart:
             scenarios=(scenario,),
             tasks=(TaskConfig(id="t", prompt="p", criteria=("c",)),),
         )
-
-    def _spy(self, monkeypatch):
-        import airedale.experiment as experiment_module
-
-        calls: list[str] = []
-
-        class _Managed:
-            def __init__(self, specs):
-                calls.append(f"managed_servers({[spec.name for spec in specs]})")
-
-            async def __aenter__(self):
-                return None
-
-            async def __aexit__(self, *exc):
-                return None
-
-        monkeypatch.setattr(experiment_module, "managed_servers", _Managed)
-        monkeypatch.setattr(experiment_module, "enable_llmobs", lambda *a, **k: calls.append("enable_llmobs"))
-        monkeypatch.setattr(
-            experiment_module.dataset_module, "get_or_create_dataset", lambda *a, **k: calls.append("dataset")
-        )
-        return calls
 
     @pytest.mark.parametrize(
         ("servers", "skills", "message"),
@@ -421,7 +424,7 @@ class TestPiScenarioRefusedBeforeStart:
     def test_run_experiments_starts_nothing(self, monkeypatch, servers, skills, message):
         from airedale.experiment import run_experiments
 
-        calls = self._spy(monkeypatch)
+        calls = _spy_on_start(monkeypatch)
         scenario = ScenarioConfig(name="s", harness="pi", mcp_servers=servers, skills=skills)
         with pytest.raises(ValueError, match=message) as error:
             asyncio.run(run_experiments(self._config(scenario), gateway=None, show_progress=False))
@@ -434,7 +437,7 @@ class TestPiScenarioRefusedBeforeStart:
     def test_builtin_tool_entry_with_pi_cli_syntax_starts_nothing(self, monkeypatch, entry):
         from airedale.experiment import run_experiments
 
-        calls = self._spy(monkeypatch)
+        calls = _spy_on_start(monkeypatch)
         servers = (McpServerConfig(name="ok", url="http://localhost:8000/mcp", command="serve"),)
         scenario = ScenarioConfig(name="s", harness="pi", mcp_servers=servers, allowed_builtin_tools=("read", entry))
         with pytest.raises(ValueError, match="not an exact tool name"):
@@ -444,7 +447,7 @@ class TestPiScenarioRefusedBeforeStart:
     def test_possible_tool_name_collision_starts_nothing(self, monkeypatch):
         from airedale.experiment import run_experiments
 
-        calls = self._spy(monkeypatch)
+        calls = _spy_on_start(monkeypatch)
         servers = (
             McpServerConfig(name="a", url="http://localhost:8000/mcp", command="serve", tool_names=("b__c",)),
             McpServerConfig(name="a__b", url="http://localhost:8001/mcp", tool_names=("c",)),
@@ -465,3 +468,69 @@ class TestPiScenarioRefusedBeforeStart:
 
         servers = (McpServerConfig(name="ok", url="http://localhost:8000/mcp", command="serve"),)
         check_scenario_for_pi(ScenarioConfig(name="s", harness="pi", mcp_servers=servers))
+
+
+class TestCodexEffortRefusedBeforeStart:
+    def _config(self, models, scenario):
+        return ExperimentConfig(
+            project="p",
+            models=tuple(models),
+            scenarios=(scenario,),
+            tasks=(TaskConfig(id="t", prompt="p", criteria=("c",)),),
+        )
+
+    def test_unsupported_effort_starts_nothing(self, monkeypatch):
+        from airedale.experiment import run_experiments
+
+        calls = _spy_on_start(monkeypatch)
+        config = self._config(["openai/gpt-5.5"], ScenarioConfig(name="s", effort="bogus"))
+        with pytest.raises(ConfigError) as error:
+            asyncio.run(run_experiments(config, gateway=None, show_progress=False))
+        assert "Scenario 's'" in str(error.value)
+        assert "openai/gpt-5.5" in str(error.value)
+        assert "unsupported Codex effort 'bogus'" in str(error.value)
+        assert calls == []
+
+    def test_dry_run_refuses_unsupported_effort(self, capsys):
+        from airedale.experiment import run_experiments
+
+        config = self._config(["openai/gpt-5.5"], ScenarioConfig(name="s", effort="bogus"))
+        with pytest.raises(ConfigError):
+            asyncio.run(run_experiments(config, gateway=None, dry_run=True))
+        assert "Matrix:" not in capsys.readouterr().out
+
+    @pytest.mark.parametrize(
+        ("configured_models", "harness", "model_filter"),
+        [
+            (["anthropic/claude-sonnet-4-6"], "native", None),
+            (["openai/gpt-5.5"], "pi", None),
+            (["anthropic/claude-sonnet-4-6", "openai/gpt-5.5"], "native", ["anthropic/claude-sonnet-4-6"]),
+        ],
+    )
+    def test_only_codex_cells_are_checked(self, configured_models, harness, model_filter):
+        from airedale.experiment import run_experiments
+
+        config = self._config(configured_models, ScenarioConfig(name="s", harness=harness, effort="bogus"))
+        assert asyncio.run(run_experiments(config, gateway=None, dry_run=True, models=model_filter)) == []
+
+    @pytest.mark.parametrize("effort", [*CODEX_EFFORTS, None])
+    def test_supported_effort_passes(self, effort):
+        from airedale.experiment import run_experiments
+
+        config = self._config(["openai/gpt-5.5"], ScenarioConfig(name="s", effort=effort))
+        assert asyncio.run(run_experiments(config, gateway=None, dry_run=True)) == []
+
+    def test_mixed_models_refuse_codex_cell(self):
+        from airedale.experiment import run_experiments
+
+        config = self._config(
+            ["anthropic/claude-sonnet-4-6", "openai/gpt-5.5"], ScenarioConfig(name="s", effort="bogus")
+        )
+        with pytest.raises(ConfigError, match="openai/gpt-5.5"):
+            asyncio.run(run_experiments(config, gateway=None, dry_run=True))
+
+    def test_empty_matrix_does_not_check_effort(self):
+        from airedale.experiment import run_experiments
+
+        config = self._config(["openai/gpt-5.5"], ScenarioConfig(name="s", effort="bogus"))
+        assert asyncio.run(run_experiments(config, gateway=None, dry_run=True, tasks=["missing"])) == []
