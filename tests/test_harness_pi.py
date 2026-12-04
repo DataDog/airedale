@@ -2178,13 +2178,18 @@ FAKE_PI = textwrap.dedent(
         with open(os.path.join(agent_dir, name)) as handle:
             files[name] = handle.read()
     stdin = sys.stdin.read()
-    with open(record, "w") as handle:
+    # Tests use the record path as the readiness signal.
+    partial = f"{record}.{os.getpid()}.tmp"
+    with open(partial, "w") as handle:
         json.dump({"argv": sys.argv[1:], "agent_dir": agent_dir, "files": files, "stdin": stdin, "pid": os.getpid(),
                    "session": os.environ.get("PI_SESSION_ID"), "cwd": os.getcwd(),
                    "env_names": sorted(os.environ),
                    "secret_in_env": any("gateway-secret" in v for v in os.environ.values()),
                    "dd_env": {k: v for k, v in os.environ.items() if k.upper().startswith(("DD_", "DATADOG_", "_DD_"))}},
                   handle)
+        if os.environ.get("FAKE_PI_RECORD_PAUSE"):
+            time.sleep(float(os.environ["FAKE_PI_RECORD_PAUSE"]))
+    os.replace(partial, record)  # Windows cannot rename an open file.
     with open(record + ".runs", "a") as handle:
         handle.write(json.dumps(sys.argv[1:]) + chr(10))
     if os.environ.get("FAKE_PI_REJECT_EXTENSION") and "--extension" in sys.argv:
@@ -2936,6 +2941,32 @@ class TestProcessLifecycle:
         asyncio.run(asyncio.wait_for(scenario(), timeout=20))
         seen = json.loads(record.read_text())
         assert not Path(seen["agent_dir"]).exists()
+
+    def test_record_file_appears_only_with_complete_json(self, tmp_path, fake_pi, monkeypatch):
+        import airedale.harness.pi as pi_module
+
+        monkeypatch.setattr(pi_module, "PI_TERMINATE_GRACE_SECONDS", 0.5)
+        command, record = fake_pi([{"type": "turn_start"}], FAKE_PI_HANG="1", FAKE_PI_RECORD_PAUSE="0.5")
+        runner = PiRunner(cwd=tmp_path, pi_command=command)
+        seen: dict[str, Any] = {}
+
+        async def scenario():
+            task = asyncio.create_task(
+                runner._run_agent(model=MODEL, system_prompt="S", user_prompt="Q", trace_headers={}, progress=None)
+            )
+            try:
+                for _ in range(100):
+                    await asyncio.sleep(0.05)
+                    if record.exists():
+                        seen.update(json.loads(record.read_text()))
+                        break
+            finally:
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+
+        asyncio.run(asyncio.wait_for(scenario(), timeout=20))
+        assert seen.get("stdin") == "Q"
 
 
 class TestPiSpans:

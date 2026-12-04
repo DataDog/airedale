@@ -13,6 +13,7 @@ import pytest
 
 from airedale.config.experiment import ScenarioConfig
 from airedale.experiment import _effective_timeout
+from airedale.score_gate import check_scores
 from airedale.summary import ExperimentSummary, print_summary
 from airedale.types import HarnessResult, UsageMetrics
 
@@ -81,8 +82,14 @@ async def test_timeout_in_a_later_repetition_is_counted(run_cell, ddtrace_experi
     assert ddtrace_experiment.spans[1].get_tag("error.type") == "airedale.experiment.RunTimeoutError"
     assert ddtrace_experiment.spans[0].get_tag("error.type") is None
     assert ddtrace_experiment.spans[2].get_tag("error.type") is None
+    assert len(summary.rows) == 3
+    assert summary.rows[1]["error"]["type"] == "airedale.experiment.RunTimeoutError"
     assert summary.timeouts == 1
     assert summary.run_attempts == 3
+    [gate] = check_scores([summary], 0)
+    assert gate.counted == 3
+    assert gate.errors >= 1
+    assert not gate.passed
 
 
 async def test_run_continues_after_timeout_without_fail_fast(run_cell):

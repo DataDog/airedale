@@ -103,8 +103,9 @@ uv lock
 `uv lock` can select alpha, beta, or release-candidate versions of indirect
 dependencies.
 
-The `dd-license-attribution` tool that the LICENSE-3rdparty workflow uses has
-its own locked environment in [`.github/ddla/`](./.github/ddla/pyproject.toml).
+The LICENSE-3rdparty workflow uses the PyPI package `datadog-license-attribution`,
+which provides the `dd-license-attribution` command. It has its own locked
+environment in [`.github/ddla/`](./.github/ddla/pyproject.toml).
 A new release of one of its dependencies thus cannot break CI without a lock
 update. After you change `.github/ddla/pyproject.toml`, regenerate its lock:
 
@@ -112,17 +113,12 @@ update. After you change `.github/ddla/pyproject.toml`, regenerate its lock:
 uv lock --project .github/ddla
 ```
 
-Dependabot updates both lock files. Dependabot does **not** update the
-`dd-license-attribution` Git commit (`rev`) in `.github/ddla/pyproject.toml`
-(see [dependabot-core#16129](https://github.com/dependabot/dependabot-core/issues/16129)).
-Update that commit by hand.
+Dependabot updates both lock files and the tool version.
 
 These parts are **not** locked:
 
 - The `uv` version: `astral-sh/setup-uv` installs the latest `uv` release.
-- Build dependencies (for example `hatchling`, or `setuptools` and `wheel`
-  for the Git source of `dd-license-attribution`). `uv.lock` does not record
-  them.
+- Build dependencies (for example `hatchling`). `uv.lock` does not record them.
 
 ## Pull requests
 
@@ -190,13 +186,22 @@ artifact of the failed run, and use it as the new `LICENSE-3rdparty.csv`. If
 the scan itself failed (no such message), the artifact can be empty or
 incomplete: do not use it, and find the cause of the scan failure.
 
+[`.github/ddla/upstream-mirrors.json`](./.github/ddla/upstream-mirrors.json)
+maps some upstream repositories to release tags. When the scanned version of
+a mapped package changes, update its tag in the same pull request. A deleted
+tag makes the scan fail. A moved tag does not necessarily make the scan fail.
+Do not map a repository when its default branch adds a license or a copyright
+for files in the release (for example, an upstream fix of missing attribution):
+the release tag then gives incomplete attribution.
+
 You cannot install the tool on macOS arm64 (`extractcode-7z` has no wheel for
 it). Use Linux x86-64, for example `docker run --platform linux/amd64`.
 
 ```bash
 uv run --locked --project .github/ddla dd-license-attribution generate-sbom \
-  --no-github-sbom-strategy --no-gopkg-strategy --no-npm-strategy \
+  --no-github-sbom-strategy --no-gopkg-strategy --no-npm-strategy --no-rust-strategy \
   --override-spec=.ddla-overrides \
+  --use-mirrors=.github/ddla/upstream-mirrors.json \
   https://github.com/DataDog/airedale > LICENSE-3rdparty.csv
 ```
 

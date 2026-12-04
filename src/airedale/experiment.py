@@ -21,6 +21,7 @@ import contextlib
 import signal
 import sys
 import time
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
@@ -29,11 +30,11 @@ from ddtrace.llmobs import LLMObs
 from airedale import dataset as dataset_module
 from airedale.config import ConfigError
 from airedale.config.experiment import HARNESS_NATIVE
-from airedale.harness import check_scenario_for_pi, create_runner, mcp_system_prompt
+from airedale.harness import check_cell_for_codex, check_scenario_for_pi, create_runner, mcp_system_prompt
 from airedale.mcp import McpServerSpec, managed_servers
 from airedale.observability import enable_llmobs
 from airedale.progress import ProgressReporter
-from airedale.safe_log import safe_error
+from airedale.safe_log import exception_summary, safe_error
 from airedale.scoring import RubricEvaluator
 from airedale.scoring.decisions import DECISIONS_MODEL, DecisionsRubricEvaluator
 from airedale.summary import ExperimentSummary, print_summary
@@ -41,6 +42,8 @@ from airedale.types import ModelSpec, slugify
 from airedale.workdir import WorkspaceManager
 
 if TYPE_CHECKING:
+    from types import FrameType
+
     from airedale.config.experiment import ExperimentConfig, ScenarioConfig, TaskConfig
     from airedale.config.gateway import GatewayConfig
 
@@ -70,6 +73,10 @@ class _CellStats:
     timeouts: int = 0
 
 
+class EvaluationInterrupted(Exception):  # noqa: N818
+    """An evaluation stopped before its results were complete."""
+
+
 @dataclass
 class ExperimentRunSummary:
     """Local summary for one ``(model, scenario, task)`` LLMObs experiment."""
@@ -80,13 +87,87 @@ class ExperimentRunSummary:
     scenario: str
     task: str
     rows: list[dict[str, Any]] = field(default_factory=list)
+    row_warning: str | None = None
+    expected_rows: int = 0
     run_attempts: int = 0
     timeouts: int = 0
     timeout_seconds: float | None = None
 
 
+CELL_CLEANUP_GRACE_SECONDS = 30.0
+
+
 def _effective_timeout(scenario: ScenarioConfig, run_timeout: float | None) -> float | None:
     return run_timeout if run_timeout is not None else scenario.timeout_seconds
+
+
+def _read_outcome(future: asyncio.Future[list[ExperimentRunSummary]]) -> None:
+    if not future.cancelled():
+        future.exception()
+
+
+def _is_force_quit(error: BaseException) -> bool:
+    if isinstance(error, BaseExceptionGroup):
+        return error.subgroup((KeyboardInterrupt, SystemExit)) is not None
+    return isinstance(error, (KeyboardInterrupt, SystemExit))
+
+
+async def _stop_cells(cell_tasks: list[asyncio.Task[ExperimentRunSummary]]) -> None:
+    for task in cell_tasks:
+        if not task.done() and task.cancelling() == 0:
+            task.cancel()
+    pending = {task for task in cell_tasks if not task.done()}
+    if pending:
+        _, pending = await asyncio.wait(pending, timeout=CELL_CLEANUP_GRACE_SECONDS)
+    if pending:
+        names = ", ".join(sorted(task.get_name() for task in pending))
+        print(
+            f"warning: {names} did not stop {CELL_CLEANUP_GRACE_SECONDS:g}s after the cancel; cancelling again",
+            file=sys.stderr,
+            flush=True,
+        )
+        for task in pending:
+            task.cancel()
+        _, pending = await asyncio.wait(pending, timeout=CELL_CLEANUP_GRACE_SECONDS)
+    if pending:
+        names = ", ".join(sorted(task.get_name() for task in pending))
+        print(f"warning: {names} still run; the cleanup goes on without them", file=sys.stderr, flush=True)
+    for task in cell_tasks:
+        if task.done() and not task.cancelled():
+            task.exception()
+
+
+def _collect_rows(result: Any) -> tuple[list[dict[str, Any]], str | None]:
+    if not isinstance(result, Mapping):
+        return [], None
+    runs = result.get("runs")
+    if runs is None or runs == []:
+        fallback = result.get("rows", [])
+        if not isinstance(fallback, Sequence) or isinstance(fallback, (str, bytes, bytearray)):
+            return [], "the top-level rows value is not a sequence, so no rows were counted"
+        rows = [dict(row) for row in fallback if isinstance(row, Mapping)]
+        unreadable = len(fallback) - len(rows)
+        warning = None
+        if unreadable:
+            verb = "was" if unreadable == 1 else "were"
+            warning = f"{unreadable} of {len(fallback)} top-level rows {verb} not counted"
+        return rows, warning
+    if not isinstance(runs, list):
+        return [], "the runs value is not a list, so no runs were counted"
+
+    rows: list[dict[str, Any]] = []
+    unreadable = 0
+    for run in runs:
+        run_rows = run.get("rows") if isinstance(run, Mapping) else getattr(run, "rows", None)
+        if not isinstance(run_rows, list) or not all(isinstance(row, Mapping) for row in run_rows):
+            unreadable += 1
+            continue
+        rows.extend(dict(row) for row in run_rows)
+    warning = None
+    if unreadable:
+        verb = "has an unsupported shape and was" if unreadable == 1 else "have an unsupported shape and were"
+        warning = f"{unreadable} of {len(runs)} runs {verb} not counted"
+    return rows, warning
 
 
 async def run_experiments(
@@ -122,6 +203,11 @@ async def run_experiments(
         for task in selected_tasks
     ]
 
+    if selected_tasks:
+        for model in selected_models:
+            for scenario in selected_scenarios:
+                check_cell_for_codex(model, scenario)
+
     if dry_run:
         _print_matrix(matrix, run_timeout)
         return []
@@ -137,78 +223,99 @@ async def run_experiments(
     for scenario in selected_scenarios:
         check_scenario_for_pi(scenario)
 
-    enable_llmobs(config.project, agentless=agentless)
-
-    dataset = dataset_module.get_or_create_dataset(config.tasks, dataset_name=dataset_name, project=config.project)
-
     progress = ProgressReporter(enabled=show_progress)
-    progress.start(len(matrix))
 
     summaries: list[ExperimentRunSummary] = []
     managed_specs = _managed_server_specs(selected_scenarios)
-    interrupted = False
-
+    shutdown_requested = False
+    matrix_cancelled = False
+    stop_requested = asyncio.Event()
     loop = asyncio.get_running_loop()
-    matrix_task: asyncio.Future[list[ExperimentRunSummary]] | None = None
 
-    def _request_shutdown() -> None:
-        # First Ctrl+C: cancel the in-flight matrix so teardown can run cleanly.
-        # Restoring the default SIGINT handler makes a *second* Ctrl+C raise
-        # KeyboardInterrupt immediately, i.e. a force-quit escape hatch.
-        with contextlib.suppress(NotImplementedError, RuntimeError, ValueError):
-            loop.remove_signal_handler(signal.SIGINT)
+    def _stop_matrix() -> None:
         print(
             "\nInterrupt received - cancelling in-flight runs (press Ctrl+C again to force quit)...",
             file=sys.stderr,
             flush=True,
         )
-        if matrix_task is not None and not matrix_task.done():
-            matrix_task.cancel()
+        stop_requested.set()
+
+    def _on_sigint(signum: int, frame: FrameType | None) -> None:
+        nonlocal shutdown_requested
+        shutdown_requested = True
+        signal.signal(signal.SIGINT, signal.default_int_handler)
+        loop.call_soon_threadsafe(_stop_matrix)
 
     signal_installed = False
-    with contextlib.suppress(NotImplementedError, RuntimeError):
-        loop.add_signal_handler(signal.SIGINT, _request_shutdown)
+    previous_handler: Any = None
+    with contextlib.suppress(ValueError):
+        previous_handler = signal.signal(signal.SIGINT, _on_sigint)
         signal_installed = True
 
     try:
-        async with WorkspaceManager(config_dir=config.config_dir) as workspace_manager, managed_servers(managed_specs):
-            # A single semaphore bounds concurrent cells across the whole matrix.
-            # ``jobs == 1`` therefore runs everything sequentially.
-            semaphore = asyncio.Semaphore(max(1, jobs))
+        try:
+            enable_llmobs(config.project, agentless=agentless)
+            if shutdown_requested:
+                raise EvaluationInterrupted
+            dataset = dataset_module.get_or_create_dataset(
+                config.tasks, dataset_name=dataset_name, project=config.project
+            )
+            if shutdown_requested:
+                raise EvaluationInterrupted
+            progress.start(len(matrix))
+            async with (
+                WorkspaceManager(config_dir=config.config_dir) as workspace_manager,
+                managed_servers(managed_specs),
+            ):
+                semaphore = asyncio.Semaphore(max(1, jobs))
 
-            async def _bounded(cell: tuple[ModelSpec, ScenarioConfig, TaskConfig]) -> ExperimentRunSummary:
-                async with semaphore:
-                    return await _run_cell(
-                        cell,
-                        config=config,
-                        gateway=gateway,
-                        dataset=dataset,
-                        judge_model=effective_judge_model,
-                        runs=effective_runs,
-                        fail_fast=fail_fast,
-                        progress=progress,
-                        workspace_manager=workspace_manager,
-                        timeout_seconds=_effective_timeout(cell[1], run_timeout),
-                    )
+                async def _bounded(cell: tuple[ModelSpec, ScenarioConfig, TaskConfig]) -> ExperimentRunSummary:
+                    async with semaphore:
+                        if shutdown_requested:
+                            raise asyncio.CancelledError
+                        return await _run_cell(
+                            cell,
+                            config=config,
+                            gateway=gateway,
+                            dataset=dataset,
+                            judge_model=effective_judge_model,
+                            runs=effective_runs,
+                            fail_fast=fail_fast,
+                            progress=progress,
+                            workspace_manager=workspace_manager,
+                            timeout_seconds=_effective_timeout(cell[1], run_timeout),
+                        )
 
-            # Run the matrix as a child future we can cancel from the SIGINT
-            # handler. Cancelling the child (not this task) lets the surrounding
-            # ``async with`` teardown run uncancelled, so workspaces and managed
-            # MCP servers are still cleaned up.
-            matrix_task = asyncio.ensure_future(asyncio.gather(*(_bounded(cell) for cell in matrix)))
-            try:
-                summaries = list(await matrix_task)
-            except asyncio.CancelledError:
-                interrupted = True
+                if not shutdown_requested:
+                    cell_tasks = [
+                        asyncio.create_task(_bounded(cell), name=f"{cell[0].label} / {cell[1].name} / {cell[2].id}")
+                        for cell in matrix
+                    ]
+                    matrix_task = asyncio.gather(*cell_tasks)
+                    matrix_task.add_done_callback(_read_outcome)
+                    stop_wait = asyncio.create_task(stop_requested.wait())
+                    try:
+                        await asyncio.wait({matrix_task, stop_wait}, return_when=asyncio.FIRST_COMPLETED)
+                        if matrix_task.done():
+                            summaries = list(matrix_task.result())
+                    except asyncio.CancelledError:
+                        matrix_cancelled = True
+                    finally:
+                        stop_wait.cancel()
+                        await _stop_cells(cell_tasks)
+        except BaseException as error:
+            if not shutdown_requested or _is_force_quit(error):
+                raise
+            if not isinstance(error, EvaluationInterrupted):
+                print(f"Error after the interrupt: {exception_summary(error)}", file=sys.stderr, flush=True)
     finally:
         if signal_installed:
-            with contextlib.suppress(NotImplementedError, RuntimeError, ValueError):
-                loop.remove_signal_handler(signal.SIGINT)
+            signal.signal(signal.SIGINT, previous_handler)
         progress.stop()
 
-    if interrupted:
+    if shutdown_requested or matrix_cancelled:
         print("Evaluation interrupted; partial results discarded.", file=sys.stderr, flush=True)
-        return summaries
+        raise EvaluationInterrupted
 
     print_summary(_to_experiment_summaries(summaries))
     return summaries
@@ -342,13 +449,16 @@ async def _run_cell(
     LLMObs.flush()
     progress.advance(f"finished {model.label} / {scenario.name} / {task.id}")
 
+    rows, row_warning = _collect_rows(result)
     return ExperimentRunSummary(
         experiment_name=experiment_name,
         experiment_url=str(getattr(experiment, "url", "") or ""),
         model=model.label,
         scenario=scenario.name,
         task=task.id,
-        rows=[dict(row) for row in result.get("rows", [])] if isinstance(result, dict) else [],
+        rows=rows,
+        row_warning=row_warning,
+        expected_rows=runs,
         run_attempts=stats.run_attempts,
         timeouts=stats.timeouts,
         timeout_seconds=timeout_seconds,
@@ -433,6 +543,7 @@ def _to_experiment_summaries(summaries: list[ExperimentRunSummary]) -> list[Expe
             run_attempts=summary.run_attempts,
             timeouts=summary.timeouts,
             timeout_seconds=summary.timeout_seconds,
+            warning=summary.row_warning,
         )
         for row in summary.rows:
             if isinstance(row, dict):

@@ -14,9 +14,10 @@ name: LICENSE-3rdparty
 #     instead driven by the PyPI strategy, which installs the project into a
 #     throwaway virtualenv and reads back the resolved closure. airedale is a
 #     pure-Python project, so this is complete.
-#   - ScanCode / npm / GoPkg strategies are disabled: airedale has no vendored
-#     sources, JS, or Go modules, and skipping them keeps the run fast and
-#     deterministic (and avoids needing Node/Go toolchains).
+#   - npm, GoPkg and Rust strategies are disabled: airedale has no JS, Go or
+#     Rust code. ScanCode supplies license and copyright data missing from
+#     PyPI metadata. It clones upstream default branches unless
+#     .github/ddla/upstream-mirrors.json maps them to release tags.
 #   - The closure includes venv-baseline packages (e.g. pip) and resolves
 #     UNPINNED dependency versions, so the CSV can drift when a transitive
 #     dependency publishes a new release. Regenerate with the command printed
@@ -76,27 +77,31 @@ jobs:
           set -euo pipefail
           REPO_ID="DataDog/airedale"
           REPO_URL="https://github.com/${REPO_ID}"
-          FLAGS="--no-github-sbom-strategy --no-gopkg-strategy --no-npm-strategy"
+          FLAGS="--no-github-sbom-strategy --no-gopkg-strategy --no-npm-strategy --no-rust-strategy"
 
           if [ -f ".ddla-overrides" ]; then
             echo "Using overrides in .ddla-overrides"
             FLAGS="${FLAGS} --override-spec=.ddla-overrides"
           fi
 
+          # The tool logs mirror URLs on clone errors. Public repositories need
+          # no credentials in these URLs.
           if [ "${EVENT_NAME}" = "pull_request" ]; then
             # dd-license-attribution clones the canonical repo's default branch, not
             # the PR branch, so mirror the canonical URL to the PR head repo/branch.
             # Build the JSON with a real encoder so odd (but valid) branch names
             # can't break or inject structure into the file.
-            python3 - "${REPO_URL}" "${PR_HEAD_REPO}" "${HEAD_REF}" "${GITHUB_TOKEN}" > mirrors.json <<'PY'
+            python3 - "${REPO_URL}" "${PR_HEAD_REPO}" "${HEAD_REF}" .github/ddla/upstream-mirrors.json > mirrors.json <<'PY'
           import json, sys
-          repo_url, head_repo, head_ref, token = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+          repo_url, head_repo, head_ref, upstream_path = sys.argv[1:]
+          with open(upstream_path) as f:
+              upstream = json.load(f)
           json.dump(
               [{
                   "original_url": repo_url,
-                  "mirror_url": f"https://git:{token}@github.com/{head_repo}",
+                  "mirror_url": f"https://github.com/{head_repo}",
                   "ref_mapping": {"branch:main": f"branch:{head_ref}"},
-              }],
+              }, *upstream],
               sys.stdout,
           )
           PY
@@ -110,15 +115,17 @@ jobs:
             else
               TARGET_BRANCH="main"
             fi
-            python3 - "${REPO_URL}" "${REPO_ID}" "${GITHUB_TOKEN}" "${TARGET_BRANCH}" > mirrors.json <<'PY'
+            python3 - "${REPO_URL}" "${REPO_ID}" "${TARGET_BRANCH}" .github/ddla/upstream-mirrors.json > mirrors.json <<'PY'
           import json, sys
-          repo_url, repo_id, token, target = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+          repo_url, repo_id, target, upstream_path = sys.argv[1:]
+          with open(upstream_path) as f:
+              upstream = json.load(f)
           json.dump(
               [{
                   "original_url": repo_url,
-                  "mirror_url": f"https://git:{token}@github.com/{repo_id}",
+                  "mirror_url": f"https://github.com/{repo_id}",
                   "ref_mapping": {"branch:main": f"branch:{target}"},
-              }],
+              }, *upstream],
               sys.stdout,
           )
           PY
@@ -133,7 +140,7 @@ jobs:
           if ! cmp -s LICENSE-3rdparty.csv ddla-output.csv; then
             echo "::error::LICENSE-3rdparty.csv is out of date."
             echo "Regenerate it (on Python 3.14, with the tool from .github/ddla) with:"
-            echo "  uv run --locked --project .github/ddla dd-license-attribution generate-sbom ${FLAGS} ${REPO_URL} > LICENSE-3rdparty.csv"
+            echo "  uv run --locked --project .github/ddla dd-license-attribution generate-sbom ${FLAGS} --use-mirrors=.github/ddla/upstream-mirrors.json ${REPO_URL} > LICENSE-3rdparty.csv"
             echo "That command scans 'main'. For this run's scanned branch, use the 'ddla-output' artifact of this run."
             echo "----- diff (committed <=> generated) -----"
             diff -u LICENSE-3rdparty.csv ddla-output.csv || true

@@ -34,6 +34,71 @@ def private_report_dir(tmp_path_factory, monkeypatch) -> Path:
 
 
 @pytest.fixture
+def fake_codex(monkeypatch):
+    monkeypatch.setenv("OPENAI_API_KEY", "fake")
+
+    class FakeTurnHandle:
+        id = "turn-1"
+
+        def __init__(self):
+            self.events = []
+            self.reads = 0
+            self.interrupts = 0
+            self.interrupt_error = None
+
+        async def stream(self):
+            self.reads += 1
+            assert self.reads == 1
+            for event in self.events:
+                yield event
+
+        async def run(self):
+            raise AssertionError("run() must not consume the stream")
+
+        async def interrupt(self):
+            self.interrupts += 1
+            if self.interrupt_error:
+                raise self.interrupt_error
+
+    class FakeThread:
+        id = "thread-1"
+
+        def __init__(self, handle):
+            self.handle = handle
+            self.turn_kwargs = None
+
+        async def turn(self, prompt, **kwargs):
+            self.turn_kwargs = kwargs
+            return self.handle
+
+        async def run(self, *args, **kwargs):
+            raise AssertionError("run() must not consume the stream")
+
+    class FakeCodex:
+        def __init__(self):
+            self.handle = FakeTurnHandle()
+            self.thread = FakeThread(self.handle)
+            self.config = None
+            self.start_kwargs = None
+
+        def factory(self, config):
+            self.config = config
+            return self
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def thread_start(self, **kwargs):
+            self.start_kwargs = kwargs
+            return self.thread
+
+    return FakeCodex()
+
+
+@pytest.fixture
 def clear_credential_cache():
     """Clear the gateway credential cache before and after each test.
 

@@ -22,6 +22,9 @@ spans. We only have aggregate Codex output (final answer + flat tool-call list),
 not per-turn granularity, so the single ``llm`` span and the tool spans are
 reconstructed from that aggregate rather than from per-model-call events.
 
+Codex uses scenario effort, a model-request cap, and supported built-in tool
+controls. The cap requires usage in each model response.
+
 MCP servers are wired through ``CodexConfig(config_overrides=...)`` rendered by
 ``McpServerSpec.to_codex_config_overrides``; distributed-tracing headers from
 ``current_trace_headers()`` are merged into the per-server ``http_headers``
@@ -48,13 +51,17 @@ auth headers on the model API itself may not be fully supported.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 import shutil
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from openai_codex import ApprovalMode, AsyncCodex, CodexConfig, Sandbox
+from openai_codex.errors import CodexError, InvalidRequestError
+from openai_codex.types import ReasoningEffort
 
 from airedale.harness.base import (
     AgentOutputSegment,
@@ -71,29 +78,171 @@ from airedale.types import ModelSpec, UsageMetrics
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Mapping
 
-    from openai_codex.models import JsonObject
+    from openai_codex.types import JsonObject
 
     from airedale.mcp import McpServerSpec
 
 logger = logging.getLogger(__name__)
 
 SDK_NAME = "openai-codex"
+CODEX_EFFORTS: tuple[str, ...] = ("none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra")
 # Framework label surfaced in the agent-span manifest (mirrors the Claude path's
 # "Claude Agent SDK").
 CODEX_FRAMEWORK = "OpenAI Codex"
 # Custom model-provider id registered through config overrides for gateway use.
 CODEX_GATEWAY_PROVIDER_ID = "dd_ai_devx_gateway"
-# Built-in (non-MCP) tools Codex ships and that this runner maps into tool/thought
-# reporting. Codex does not gate built-ins on ``allowed_builtin_tools`` (that field
-# is informational for Codex), so these are always available at runtime; the
-# harness therefore lists them as the "available tools" when a scenario allows all
-# built-ins (``allowed_builtin_tools`` omitted), mirroring how the Claude runner
-# lists ``CLAUDE_BUILTIN_TOOLS`` for its own all-allowed case. ``update_plan`` is
-# surfaced here for the manifest even though plan updates are reported as
-# reasoning-style ``AgentThought`` segments rather than tool spans.
-CODEX_BUILTIN_TOOLS: tuple[str, ...] = ("shell", "apply_patch", "update_plan", "web_search")
+# The default inventory is based on a model in the pinned Codex catalog.
+CODEX_BUILTIN_TOOLS: tuple[str, ...] = (
+    "shell",
+    "apply_patch",
+    "web_search",
+    "view_image",
+    "get_goal",
+    "create_goal",
+    "update_goal",
+    "tool_search",
+)
+CODEX_UNREMOVABLE_BUILTIN_TOOLS: tuple[str, ...] = ("apply_patch",)
+CODEX_MCP_RESOURCE_TOOLS: tuple[str, ...] = ("list_mcp_resources", "list_mcp_resource_templates", "read_mcp_resource")
+CODEX_TOOL_ALIASES: dict[str, str] = {
+    **dict.fromkeys(
+        ("shell", "Bash", "BashOutput", "KillShell", "Read", "NotebookRead", "Grep", "Glob", "LS"), "shell"
+    ),
+    **dict.fromkeys(("apply_patch", "Edit", "MultiEdit", "Write", "NotebookEdit"), "apply_patch"),
+    **dict.fromkeys(("web_search", "WebSearch", "WebFetch"), "web_search"),
+    **dict.fromkeys(("update_plan", "TodoWrite"), "update_plan"),
+    "view_image": "view_image",
+    **dict.fromkeys(("get_goal", "create_goal", "update_goal"), "goals"),
+    **dict.fromkeys(("multi_agent", "Task"), "multi_agent"),
+}
 # Per-run isolated CODEX_HOME directory name (staged under the run cwd).
 ISOLATED_CODEX_HOME_DIRNAME = ".dd-ai-devx-codex-home"
+INTERRUPT_DRAIN_SECONDS = 30.0
+
+
+def codex_effort(effort: str | None) -> ReasoningEffort | None:
+    if effort is None:
+        return None
+    if effort not in CODEX_EFFORTS:
+        raise ValueError(f"unsupported Codex effort '{effort}' (expected one of: {', '.join(CODEX_EFFORTS)})")
+    return ReasoningEffort(effort)
+
+
+@dataclass(frozen=True)
+class CodexToolPlan:
+    config_overrides: tuple[str, ...]
+    approval_mode: ApprovalMode
+    reported_tools: tuple[str, ...]
+    unremovable: tuple[str, ...]
+    ignored: tuple[str, ...]
+
+
+def codex_tool_plan(allowed: tuple[str, ...] | None, *, has_mcp_servers: bool) -> CodexToolPlan:
+    overrides = ["tools.experimental_request_user_input.enabled=false"]
+    resources = CODEX_MCP_RESOURCE_TOOLS if has_mcp_servers else ()
+    if allowed is None:
+        return CodexToolPlan(tuple(overrides), ApprovalMode.auto_review, CODEX_BUILTIN_TOOLS + resources, (), ())
+    groups = {CODEX_TOOL_ALIASES[name] for name in allowed if name in CODEX_TOOL_ALIASES}
+    ignored = tuple(name for name in allowed if name not in CODEX_TOOL_ALIASES)
+    controls = {
+        "shell": "features.shell_tool=false",
+        "web_search": 'web_search="disabled"',
+        "view_image": "features.view_image=false",
+        "goals": "features.goals=false",
+        "multi_agent": "features.multi_agent=false",
+    }
+    overrides.extend(value for group, value in controls.items() if group not in groups)
+    overrides.append(f"tools.update_plan.enabled={'true' if 'update_plan' in groups else 'false'}")
+    reported = [
+        name
+        for name in ("shell", "apply_patch", "web_search", "update_plan", "view_image")
+        if name in groups or name == "apply_patch"
+    ]
+    if "goals" in groups:
+        reported.extend(("get_goal", "create_goal", "update_goal"))
+    if "multi_agent" in groups or has_mcp_servers:
+        reported.append("tool_search")
+    reported.extend(resources)
+    unremovable = () if "apply_patch" in groups else CODEX_UNREMOVABLE_BUILTIN_TOOLS
+    approval = ApprovalMode.deny_all if unremovable else ApprovalMode.auto_review
+    return CodexToolPlan(tuple(overrides), approval, tuple(reported), unremovable, ignored)
+
+
+@dataclass
+class CodexTurnOutcome:
+    items: list[Any] = field(default_factory=list)
+    usage: Any = None
+    status: str | None = None
+    error_message: str | None = None
+    model_requests: int = 0
+    cap_exceeded: bool = False
+
+
+async def read_codex_turn(handle: Any, *, max_turns: int | None, drain_seconds: float) -> CodexTurnOutcome:
+    outcome = CodexTurnOutcome()
+    stream = handle.stream()
+    last_total = 0
+    deadline = None
+    try:
+        while True:
+            try:
+                if deadline is None:
+                    event = await anext(stream)
+                else:
+                    remaining = max(0.0, deadline - asyncio.get_running_loop().time())
+                    event = await asyncio.wait_for(anext(stream), timeout=remaining)
+            except (StopAsyncIteration, TimeoutError):
+                break
+            except CodexError:
+                if not outcome.cap_exceeded:
+                    raise
+                break
+            payload = event.payload
+            if event.method == "item/completed" and getattr(payload, "turn_id", None) == handle.id:
+                outcome.items.append(payload.item)
+            elif event.method == "thread/tokenUsage/updated" and getattr(payload, "turn_id", None) == handle.id:
+                outcome.usage = payload.token_usage
+                total = UsageMetrics.from_codex(outcome.usage).total_tokens
+                if total > last_total:
+                    outcome.model_requests += 1
+                    last_total = total
+                if max_turns is not None and outcome.model_requests > max_turns and not outcome.cap_exceeded:
+                    outcome.cap_exceeded = True
+                    deadline = asyncio.get_running_loop().time() + drain_seconds
+                    try:
+                        await asyncio.wait_for(
+                            handle.interrupt(), timeout=max(0.0, deadline - asyncio.get_running_loop().time())
+                        )
+                    except InvalidRequestError:
+                        pass
+                    except TimeoutError:
+                        break
+                    except CodexError as exc:
+                        logger.warning("Codex interrupt failed: %s", exc)
+                        break
+            elif event.method == "turn/completed" and getattr(payload.turn, "id", None) == handle.id:
+                outcome.status = _enum_value(payload.turn.status)
+                error = getattr(payload.turn, "error", None)
+                outcome.error_message = getattr(error, "message", None)
+    finally:
+        await stream.aclose()
+    if outcome.status is None and not outcome.cap_exceeded:
+        raise RuntimeError("turn completed event not received")
+    return outcome
+
+
+def _codex_final_answer(items: list[Any]) -> str | None:
+    unknown_phase = None
+    for item in reversed(items):
+        root = getattr(item, "root", item)
+        if _enum_value(getattr(root, "type", None)) != "agentMessage":
+            continue
+        phase = getattr(root, "phase", None)
+        if phase is not None and _enum_value(phase) == "final_answer":
+            return root.text
+        if phase is None and unknown_phase is None:
+            unknown_phase = root.text
+    return unknown_phase
 
 
 class CodexRunner(DecoratorSpanAgentRunner):
@@ -129,20 +278,21 @@ class CodexRunner(DecoratorSpanAgentRunner):
         self.gateway_headers = dict(gateway_headers or {})
         self._codex_factory = codex_factory or AsyncCodex
 
-    def _effective_builtin_tools(self) -> tuple[str, ...]:
-        """Return the built-in tools to report as available for this run.
+    def _check_before_probe(self, trace_headers: Mapping[str, str]) -> None:
+        codex_effort(self.effort)
 
-        Codex does **not** gate built-ins on ``allowed_builtin_tools`` (that field
-        is informational for Codex — see ``AGENTS.md``), so every Codex built-in is
-        always reachable regardless of the scenario's list. We therefore always
-        report the full ``CODEX_BUILTIN_TOOLS`` set as the available built-ins,
-        which also guarantees any observed built-in tool call (``shell`` /
-        ``apply_patch`` / ``web_search``) appears in the manifest and llm-span
-        tool definitions rather than looking like an undeclared tool in the UI.
-        Contrast the Claude runner, which *does* gate (``permission_mode`` =
-        ``dontAsk``) and so honors an explicit allow-list.
-        """
-        return CODEX_BUILTIN_TOOLS
+    def _run_metadata(self) -> dict[str, Any]:
+        plan = codex_tool_plan(self.allowed_builtin_tools, has_mcp_servers=bool(self.mcp_servers))
+        metadata: dict[str, Any] = {"effort": self.effort} if self.effort is not None else {}
+        if plan.unremovable:
+            metadata["codex_unremovable_builtin_tools"] = list(plan.unremovable)
+        if plan.ignored:
+            metadata["codex_ignored_builtin_tools"] = list(plan.ignored)
+        return metadata
+
+    def _effective_builtin_tools(self) -> tuple[str, ...]:
+        """Report the tools expected for a model in the pinned Codex catalog."""
+        return codex_tool_plan(self.allowed_builtin_tools, has_mcp_servers=bool(self.mcp_servers)).reported_tools
 
     async def _run_agent(
         self,
@@ -154,13 +304,17 @@ class CodexRunner(DecoratorSpanAgentRunner):
         progress: ProgressCallback | None,
     ) -> AgentRunResult:
         skill_names = stage_skills_for_codex(self.skills, self.cwd)
+        plan = codex_tool_plan(self.allowed_builtin_tools, has_mcp_servers=bool(self.mcp_servers))
+        if plan.ignored:
+            logger.warning("Codex ignores built-in tool names: %s", ", ".join(plan.ignored))
         overrides = _codex_mcp_config_overrides(self.mcp_servers, trace_headers)
         overrides.extend(self._gateway_config_overrides())
+        overrides.extend(plan.config_overrides)
         config = CodexConfig(config_overrides=tuple(overrides), cwd=self.cwd, env=self._codex_env())
         thread_config: JsonObject | None = {"skill_approval": True} if skill_names else None
         async with self._codex_factory(config) as codex:
             thread = await codex.thread_start(
-                approval_mode=ApprovalMode.auto_review,
+                approval_mode=plan.approval_mode,
                 config=thread_config,
                 cwd=self.cwd,
                 developer_instructions=system_prompt,
@@ -169,18 +323,30 @@ class CodexRunner(DecoratorSpanAgentRunner):
                 sandbox=Sandbox.read_only,
             )
             await _notify(progress, f"{SDK_NAME}/{model.label}: thread {getattr(thread, 'id', '<unknown>')}")
-            result = await thread.run(
+            effort = codex_effort(self.effort)
+            turn_kwargs: dict[str, Any] = {"effort": effort} if effort is not None else {}
+            handle = await thread.turn(
                 user_prompt,
-                approval_mode=ApprovalMode.auto_review,
+                approval_mode=plan.approval_mode,
                 cwd=self.cwd,
                 model=model.name,
                 sandbox=Sandbox.read_only,
+                **turn_kwargs,
             )
-        answer = str(getattr(result, "final_response", None) or "Codex did not produce a final response.")
-        usage = UsageMetrics.from_codex(getattr(result, "usage", None))
-        segments = _codex_output_segments(getattr(result, "items", []) or [])
+            result = await read_codex_turn(handle, max_turns=self.max_turns, drain_seconds=INTERRUPT_DRAIN_SECONDS)
+        if result.cap_exceeded:
+            error = RuntimeError(f"codex exceeded max_turns={self.max_turns}")
+        elif result.status == "failed":
+            raise RuntimeError(result.error_message or "turn failed with status failed")
+        elif result.status == "interrupted":
+            error = RuntimeError("codex turn interrupted")
+        else:
+            error = None
+        answer = str(_codex_final_answer(result.items) or "Codex did not produce a final response.")
+        usage = UsageMetrics.from_codex(result.usage)
+        segments = _codex_output_segments(result.items)
         tool_calls = [segment for segment in segments if isinstance(segment, AgentToolCall)]
-        return AgentRunResult(answer=answer, usage=usage, tool_calls=tool_calls, segments=segments)
+        return AgentRunResult(answer=answer, usage=usage, tool_calls=tool_calls, segments=segments, error=error)
 
     def _codex_env(self) -> dict[str, str]:
         """Build the Codex subprocess env (gateway wiring + CODEX_HOME isolation).

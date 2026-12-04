@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import signal
 import sys
 
 import pytest
@@ -429,3 +430,145 @@ class TestManagedMcpServerTermination:
         assert srv._drain_tasks == []  # drain tasks cancelled and cleared
         # The drain captured (a bounded tail of) the flood for diagnostics.
         assert srv._output["stdout"].text() != ""
+
+
+@pytest.mark.skipif(os.name == "nt", reason="needs POSIX process groups")
+class TestManagedMcpServerStartupCleanup:
+    @staticmethod
+    def server(program):
+        return ManagedMcpServer(
+            McpServerSpec(name="test", url="http://localhost:0/mcp", command=sys.executable, args=("-c", program))
+        )
+
+    async def test_health_timeout_stops_and_reaps_the_process(self, monkeypatch):
+        monkeypatch.setattr(mcp_module, "MANAGED_MCP_HEALTH_TIMEOUT_SECONDS", 0.3)
+        monkeypatch.setattr(mcp_module, "MANAGED_MCP_HEALTH_POLL_SECONDS", 0.05)
+        server = self.server("import time; time.sleep(60)")
+
+        async def unhealthy():
+            return False
+
+        monkeypatch.setattr(server, "_is_healthy", unhealthy)
+        with pytest.raises(RuntimeError, match="failed to become reachable"):
+            await server.__aenter__()
+        assert server.process is not None and server.process.returncode is not None
+        assert server._drain_tasks == []
+
+    async def test_cancel_during_health_wait_stops_and_reaps_the_process(self, monkeypatch):
+        server = self.server("import time; time.sleep(60)")
+        waiting = asyncio.Event()
+
+        async def unhealthy():
+            if server.process is not None:
+                waiting.set()
+                await asyncio.Event().wait()
+            return False
+
+        monkeypatch.setattr(server, "_is_healthy", unhealthy)
+        task = asyncio.create_task(server.__aenter__())
+        await asyncio.wait_for(waiting.wait(), 5)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert server.process is not None and server.process.returncode is not None
+        assert server._drain_tasks == []
+
+    async def test_cancellation_during_timeout_cleanup_waits_for_termination(self, monkeypatch, tmp_path):
+        monkeypatch.setattr(mcp_module, "MANAGED_MCP_HEALTH_TIMEOUT_SECONDS", 0.3)
+        monkeypatch.setattr(mcp_module, "MANAGED_MCP_HEALTH_POLL_SECONDS", 0.01)
+        monkeypatch.setattr(mcp_module, "MANAGED_MCP_TERMINATE_TIMEOUT_SECONDS", 0.2)
+        ready = tmp_path / "ready"
+        server = self.server(
+            "import pathlib,signal,time\n"
+            "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+            f"pathlib.Path({str(ready)!r}).touch()\n"
+            "time.sleep(60)\n"
+        )
+        stopping = asyncio.Event()
+        original_terminate = server._terminate
+
+        async def unhealthy():
+            if server.process is not None:
+                async with asyncio.timeout(5):
+                    while not ready.exists():
+                        await asyncio.sleep(0.01)
+            return False
+
+        async def terminate():
+            stopping.set()
+            await original_terminate()
+
+        monkeypatch.setattr(server, "_is_healthy", unhealthy)
+        monkeypatch.setattr(server, "_terminate", terminate)
+        task = asyncio.create_task(server.__aenter__())
+        try:
+            await asyncio.wait_for(stopping.wait(), 5)
+            task.cancel()
+            await asyncio.sleep(0.02)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(task, 5)
+            assert server.process is not None and server.process.returncode is not None
+            assert server._drain_tasks == []
+        finally:
+            if server.process is not None and server.process.returncode is None:
+                os.killpg(server.process.pid, signal.SIGKILL)
+                await server.process.wait()
+
+    async def test_process_that_exits_during_startup_raises_as_before(self, monkeypatch):
+        monkeypatch.setattr(mcp_module, "MANAGED_MCP_HEALTH_POLL_SECONDS", 0.05)
+        server = self.server("pass")
+
+        async def unhealthy():
+            return False
+
+        monkeypatch.setattr(server, "_is_healthy", unhealthy)
+        with pytest.raises(RuntimeError, match="process died"):
+            await server.__aenter__()
+        assert server.process is not None and server.process.returncode is not None
+        assert server._drain_tasks == []
+
+    async def test_child_of_an_exited_launcher_is_stopped(self, monkeypatch, tmp_path):
+        await self.check_child(monkeypatch, tmp_path, ignore_term=False, launcher_exits=True)
+
+    async def test_child_that_ignores_sigterm_is_killed(self, monkeypatch, tmp_path, caplog):
+        await self.check_child(monkeypatch, tmp_path, ignore_term=True, launcher_exits=False)
+        assert "forcing kill" in caplog.text
+
+    async def check_child(self, monkeypatch, tmp_path, *, ignore_term, launcher_exits):
+        import fcntl
+
+        monkeypatch.setattr(mcp_module, "MANAGED_MCP_TERMINATE_TIMEOUT_SECONDS", 0.3)
+        monkeypatch.setattr(mcp_module, "MANAGED_MCP_HEALTH_POLL_SECONDS", 0.05)
+        lock = tmp_path / "child.lock"
+        ready = tmp_path / "ready"
+        child = (
+            "import fcntl,signal,time,pathlib\n"
+            + ("signal.signal(signal.SIGTERM,signal.SIG_IGN)\n" if ignore_term else "")
+            + f"f=open({str(lock)!r},'w'); fcntl.flock(f,fcntl.LOCK_EX); pathlib.Path({str(ready)!r}).touch()\n"
+            + "time.sleep(60)\n"
+        )
+        launcher = (
+            "import subprocess,sys,time,pathlib\n"
+            + f"subprocess.Popen([sys.executable,'-c',{child!r}])\n"
+            + f"p=pathlib.Path({str(ready)!r})\n"
+            + "while not p.exists(): time.sleep(0.01)\n"
+            + ("time.sleep(60)\n" if not launcher_exits else "")
+        )
+        server = self.server(launcher)
+        calls = 0
+
+        async def healthy():
+            nonlocal calls
+            calls += 1
+            return not launcher_exits and calls > 1 and ready.exists()
+
+        monkeypatch.setattr(server, "_is_healthy", healthy)
+        if launcher_exits:
+            with pytest.raises(RuntimeError, match="process died"):
+                await asyncio.wait_for(server.__aenter__(), 10)
+        else:
+            async with server:
+                pass
+        with lock.open("r") as handle:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)

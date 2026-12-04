@@ -138,8 +138,8 @@ tool_names = ["do_thing"]
 # Optional defaults applied to every scenario unless the scenario sets the same
 # field. A scenario that sets a field overrides the default ENTIRELY (no merge).
 [defaults]
-max_turns = 64          # outer agent loop cap
-effort = "medium"       # reasoning effort hint passed to the SDKs
+max_turns = 64          # outer agent loop cap (each engine counts it in its own way)
+effort = "medium"       # reasoning effort checked and sent by each engine
 # May also default the list/table fields, all optional:
 # system_prompt = "..."
 # skills = ["apm"]
@@ -219,14 +219,27 @@ Notes:
   explicit empty list `[]` ⇒ no built-in tools; a non-empty list ⇒ exactly those.
   In code this is the `None`-vs-`()`-vs-tuple distinction on
   `ScenarioConfig.allowed_builtin_tools`. For Claude (`dontAsk` permission mode)
-  the "all" case pre-approves the full `CLAUDE_BUILTIN_TOOLS` set; for Codex the
-  field is informational only (Codex does not gate built-ins on it). For pi the
+  the "all" case pre-approves the full `CLAUDE_BUILTIN_TOOLS` set. Codex maps
+  names to tool controls as listed in the README. It always turns off
+  `request_user_input`; `apply_patch` remains declared, but denied approvals and
+  the read-only sandbox prevent writes when edits are not allowed. MCP servers
+  can add `tool_search` and resource tools; other models can declare different
+  tools. For pi the
   list becomes `--tools` (Claude names such as `Read`/`Glob` are mapped to the pi
   tools `read`/`find`; "all" = `PI_BUILTIN_TOOLS`), plus `mcp__*` when any MCP
   server exists, because pi declares an MCP tool only when `--tools` matches it.
   `mcp__*` matches pi's real names (pi shortens long names and adds a hash on
   collisions); the scenario `tool_names` allow-list is enforced by
   `toolExposure` (`hidden` + `direct`) in the generated `mcp.json`.
+- **Engine support for `max_turns` and `effort`:** Claude counts SDK turns and
+  accepts `low`, `medium`, `high`, `xhigh`, and `max`; another value raises.
+  Codex counts model requests and accepts `none`, `minimal`, `low`, `medium`,
+  `high`, `xhigh`, `max`, and `ultra`; another value raises. Pi counts
+  `turn_start` events and maps `off`, `minimal`, `low`, `medium`, `high`,
+  `xhigh`, and `max` to `--thinking`; another value logs a warning. When you
+  change how an engine applies `allowed_builtin_tools`,
+  `max_turns`, or `effort`, update this bullet and the README table "Engine
+  support for scenario limits".
 - A scenario need not reference any MCP server — scenarios with no MCP servers
   are valid (model answers from skills/builtins only).
 - `type` is optional; when omitted it is inferred ("http" if `url` is set,
@@ -386,7 +399,10 @@ Notes:
     trust covers the model's commands too, not only the repo code.
     Pi has no turn limit: the runner counts `turn_start` events and stops the
     pi process group above `max_turns`. `effort` becomes `--thinking` when it
-    is a pi thinking level.
+    is a pi thinking level. Codex counts model requests from usage updates and
+    interrupts above `max_turns`; the cap requires usage in each response.
+    Codex validates and sends the requested effort, which Codex can change when
+    the model does not support it.
   - Filesystem paths in the config (`[skills]` entries, workdir local `repo`
     paths, `write.source`) resolve relative to `experiment.toml`'s directory.
     Command-style values (MCP `command`/`args`, gateway `credentials_helper`) are
@@ -467,6 +483,8 @@ src/airedale/
 
   mcp.py                 McpServerSpec (from McpServerConfig); HTTP/stdio rendering for both SDKs;
                          merged_headers (static + trace); managed-server start/health;
+                         stops the whole managed-server process group, including after launcher exit,
+                         startup failure or cancellation;
                          tools/list metadata catalog; discover_claude_project_mcp_servers (.mcp.json)
   js_json.py             JSON.parse rules for the files pi reads (huge integers are Infinity, NaN is an error)
   pi_mcp_config.py       translation of pi's MCP config loader/validator (MIT, Mario Zechner: pi's notice, no Datadog header)
@@ -498,7 +516,9 @@ src/airedale/
   dataset.py             build/sync an LLMObs Dataset from tasks; single-record views
   experiment.py          build & run the matrix; parallelism; ties harness+scoring+dataset together
   progress.py            console/rich progress display
-  summary.py             post-run token/latency summary table
+  summary.py             post-run summary table: score, interval, pass, errors, latency, tokens
+  score_gate.py          --min-score gate: same rows and rules as summary.py; mean per cell,
+                         0 errors, all repetitions counted
 ```
 
 ### Source of truth for the proven implementation
@@ -654,12 +674,33 @@ airedale CONFIG [options]
   --agentless / --no-agentless   LLMObs submission mode (default agentless)
   --fail-fast              stop on the first task/evaluator error
   --run-timeout SECONDS    wall-clock limit for each agent run; overrides timeout_seconds
+  --min-score X            fail when a cell mean is below X (0 to 1)
 ```
 
 `--jobs` is the single concurrency knob: a global semaphore bounds how many
 cells run at once, and each cell runs its `runs` repetitions sequentially, so
-`--jobs` equals the maximum number of in-flight agent runs. Exit non-zero on
-config errors or when `--fail-fast` and a cell fails.
+`--jobs` equals the maximum number of in-flight agent runs.
+
+| Exit code | Meaning |
+|---|---|
+| `0` | Success; with `--min-score`, all cell means meet the threshold and no score is missing. |
+| `1` | Runtime error, including the first error with `--fail-fast`. |
+| `2` | Configuration error or invalid flag value. |
+| `3` | The score gate failed. |
+| `130` | The run was interrupted, including during cleanup. |
+
+The score gate uses the same rows and rules as the summary table. It checks each
+cell's mean over all repetitions. An error row, summary warning, fewer rows than
+repetitions, or no cell fails the gate. A dry run skips the gate.
+
+The Python-level SIGINT handler records the request on all platforms. It stops
+new cells from starting. A recorded request gives exit `130`, including when a
+cell finishes before cancellation, during cleanup, or when an error follows.
+A force-quit stays a force-quit. Cell tasks are cancelled and awaited before
+workspaces and managed servers close. A cell that ignores cancellation gets a
+second cancel after 30 seconds; after another 30 seconds the cleanup continues
+with a warning. This bounds the cell wait, not CLI exit: `asyncio.run()` waits
+for a cell that ignores every cancellation. A second Ctrl+C can force-quit.
 
 ---
 
@@ -707,7 +748,8 @@ here, including:
   their original copyright/license header and a reference to their source, and
   must not have the Datadog copyright line prepended.
 - **Tool records:** pi writes the name of a tool call in its start and its end record (same tool call object in `agent-loop.js` and `nested-tool-calls.js`, 1.4.0 and 1.5.0). An end record whose id is open but whose `toolName` is not the name of any open call with that id is malformed (the run fails; the span recorder does not give it the result). Names are compared **as pi wrote them** (an empty name is shown as `unknown`, but it is not the tool called `unknown`). Parallel calls that share an id keep failing with their own message. The same holds between a `toolCall` block of the assistant message and the execution with its id (`agent-loop.js` takes both from the same block): another name fails the run and the result is not given to that call.
-- **Pi checks before managed servers:** `run_experiments` calls `check_scenario_for_pi` for each selected `pi` scenario before LLMObs, the dataset and `managed_servers(...)` start (scenario server names, how they are written for pi, possible tool name collisions, scenario skill directories). The checks that need the repo of a run stay in the run (`_check_before_probe`).
+- **Pi checks before managed servers:** `run_experiments` calls `check_scenario_for_pi` for each selected `pi` scenario before LLMObs, the dataset and `managed_servers(...)` start (scenario server names, how they are written for pi, possible tool name collisions, scenario skill directories). A refused scenario raises `ConfigError` (CLI exit code `2`); `PiRunner.check_scenario` keeps `ValueError`. The call is after the `--dry-run` return, because the check reads the scenario skill directories: a dry run does not check pi scenarios. The checks that need the repo of a run stay in the run (`_check_before_probe`).
+- **Codex effort check before the matrix:** `run_experiments` calls `check_cell_for_codex` for each `(model, scenario)` pair of the matrix, before the `--dry-run` return, LLMObs, the dataset and `managed_servers(...)`. Only the pairs that `runner_engine` gives to Codex are checked. An unsupported `effort` raises `ConfigError` (CLI exit code `2`). `create_runner` and the check select the engine only with `runner_engine`. `CodexRunner._check_before_probe` keeps the same check in each run, for code that builds a `CodexRunner` directly.
 - **`allowed_builtin_tools` for pi:** the entries are joined into `--tools`, which pi splits at `,`, trims (JavaScript `trim()`: more whitespace than Python's `strip()`, for example U+FEFF), reads `*` as a pattern and a leading `+`/`-` as a change to its defaults. Instead of copying these rules, an entry must match `[A-Za-z0-9_][A-Za-z0-9_.-]*`; any other entry raises `ValueError` before any probe and before any managed server (`check_scenario`, `_check_before_probe`, `_run_agent`).
 - **Boundary of a pi run:** project configuration (repo `.pi/extensions` and the tools they register, `.pi/mcp.json`, `.pi/skills`, `.agents/skills`, `.pi/settings.json`) is part of the experiment and is **not filtered** (no tool allow-list by source); isolation is only from **user** configuration: `PI_CODING_AGENT_DIR` is a private temp directory (settings `{}`, generated `models.json` and `mcp.json`, system prompt, a copy of `auth.json` when needed), and the command has `--no-session --no-skills --no-prompt-templates --no-themes --no-context-files`. `tests/test_pi_isolation.py` starts the installed pi in RPC mode in a fake home with user-level extensions, skills, prompts and an MCP server, and checks that no user extension command, skill name, prompt template name, extension marker file or MCP marker file shows up (and that the project ones do, and that a pi started without the isolation does load the user ones). It does **not** observe settings, themes, packages, `auth.json` or the content of context files; context-file exclusion is checked only through the `--no-context-files` flag. If a new pi release makes pi load a user-level extension, skill, prompt template or MCP server from outside the agent directory, that test must fail: fix it by failing closed, not by filtering project tools. A new kind of user-level source (settings, themes, packages, auth, context-file content) is not observed: add a fixture and an observation for it when pi gains one.
 - **`autoEnableCodemode` in a repo `.pi/mcp.json`:** with scenario MCP servers, Airedale writes `autoEnableCodemode: false` to the global `mcp.json`; pi lets a project value replace it. When the repo file sets `true`, the run goes on (project configuration is part of the experiment), one warning is logged before pi starts (`repository .pi/mcp.json sets autoEnableCodemode=true: pi enables codemode for this run, so the agent can call other models; results may differ from runs without it`) and the `agent` span metadata has `project_auto_enable_codemode: true`. Without scenario servers nothing is set by Airedale, so there is no change and no warning.

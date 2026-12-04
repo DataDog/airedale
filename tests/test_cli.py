@@ -245,3 +245,191 @@ class TestMainDryRun:
         bad.write_text("this is not [ valid toml !!!")
         exit_code = main([str(bad), "--dry-run"])
         assert exit_code == 2
+
+    def test_unsupported_codex_effort_returns_exit_2(self, tmp_path, capsys):
+        config = write_experiment_toml(tmp_path)
+        config.write_text(
+            config.read_text()
+            .replace("anthropic/claude-3-haiku-20240307", "openai/gpt-5.5")
+            .replace("[scenarios.default]", '[scenarios.default]\neffort = "bogus"')
+        )
+        assert main([str(config), "--dry-run"]) == 2
+        assert capsys.readouterr().err.startswith("error: Scenario 'default' cannot run with Codex")
+
+    def _write_invalid_pi_config(self, tmp_path):
+        config = write_experiment_toml(tmp_path)
+        pi_scenario = '[scenarios.pi_bad]\nharness = "pi"\nallowed_builtin_tools = ["read,bash"]'
+        config.write_text(config.read_text().replace("[scenarios.default]", pi_scenario))
+        return config
+
+    @pytest.mark.parametrize("dry_run", [False, True])
+    def test_invalid_pi_scenario_exits_2_but_not_on_dry_run(self, tmp_path, capsys, monkeypatch, dry_run):
+        config = self._write_invalid_pi_config(tmp_path)
+        enable_llmobs = Mock()
+        monkeypatch.setattr("airedale.experiment.enable_llmobs", enable_llmobs)
+        dataset = Mock(side_effect=AssertionError("dataset creation must not run"))
+        monkeypatch.setattr("airedale.experiment.dataset_module.get_or_create_dataset", dataset)
+        args = [str(config), "--no-progress"]
+        if dry_run:
+            args.append("--dry-run")
+
+        exit_code = main(args)
+
+        captured = capsys.readouterr()
+        if dry_run:
+            assert exit_code == 0
+            assert "Matrix:" in captured.out
+        else:
+            assert exit_code == 2
+            assert captured.err.startswith("error: Scenario 'pi_bad' cannot run with pi:")
+        enable_llmobs.assert_not_called()
+        dataset.assert_not_called()
+
+
+class TestMinScoreParser:
+    def test_default_is_none(self):
+        assert build_arg_parser().parse_args(["e.toml"]).min_score is None
+
+    @pytest.mark.parametrize("value", ["0", "0.8", "1"])
+    def test_accepts_bounds(self, value):
+        assert build_arg_parser().parse_args(["e.toml", "--min-score", value]).min_score == float(value)
+
+    @pytest.mark.parametrize("value", ["-0.1", "1.1", "nan", "inf", "abc"])
+    def test_rejects_values(self, value):
+        with pytest.raises(SystemExit) as error:
+            build_arg_parser().parse_args(["e.toml", "--min-score", value])
+        assert error.value.code == 2
+
+
+class TestMinScoreGate:
+    @pytest.mark.parametrize(
+        ("values", "expected_rows", "expected"),
+        [
+            ([0.9, 0.3], 2, 3),
+            ([1.0, 0.6], 2, 0),
+            ([0.8, 0.8, 0.8], 3, 0),
+            ([0.9, None], 2, 3),
+            ([0.9], 2, 3),
+        ],
+    )
+    def test_scores(self, values, expected_rows, expected, tmp_path, monkeypatch, capsys):
+        from airedale.experiment import ExperimentRunSummary
+
+        rows = [{"evaluations": {"rubric_score": {"value": value}}} for value in values]
+        summaries = [
+            ExperimentRunSummary("exp", "url", "model", "scenario", "task", rows=rows, expected_rows=expected_rows)
+        ]
+
+        async def run(*args, **kwargs):
+            return summaries
+
+        monkeypatch.setattr("airedale.experiment.run_experiments", run)
+        assert main([str(write_experiment_toml(tmp_path)), "--min-score", "0.8"]) == expected
+        captured = capsys.readouterr()
+        assert "exp: model / scenario / task -> url" in captured.out
+        assert "score gate:" in captured.err
+
+    def test_no_flag_keeps_exit_0(self, tmp_path, monkeypatch):
+        async def run(*args, **kwargs):
+            return []
+
+        monkeypatch.setattr("airedale.experiment.run_experiments", run)
+        assert main([str(write_experiment_toml(tmp_path))]) == 0
+
+    def test_runtime_error_without_gate_exits_1(self, tmp_path, monkeypatch):
+        async def run(*args, **kwargs):
+            raise RuntimeError("failure")
+
+        monkeypatch.setattr("airedale.experiment.run_experiments", run)
+        assert main([str(write_experiment_toml(tmp_path))]) == 1
+
+    @pytest.mark.parametrize(
+        ("bad_row", "warning"),
+        [
+            ({"error": {"message": "task failed"}}, None),
+            ({}, None),
+            ({"evaluations": {"rubric_score": {"error": "judge failed"}}}, None),
+            ({"evaluations": {"rubric_score": {"value": 2}}}, None),
+            ({"evaluations": {"rubric_score": {"value": 0.9}}}, "unreadable"),
+        ],
+    )
+    def test_error_or_warning_exits_3(self, bad_row, warning, tmp_path, monkeypatch):
+        from airedale.experiment import ExperimentRunSummary
+
+        async def run(*args, **kwargs):
+            return [
+                ExperimentRunSummary("e", "url", "m", "s", "t", rows=[bad_row], row_warning=warning, expected_rows=1)
+            ]
+
+        monkeypatch.setattr("airedale.experiment.run_experiments", run)
+        assert main([str(write_experiment_toml(tmp_path)), "--min-score", "0.8"]) == 3
+
+    def test_no_cell_fails(self, tmp_path, monkeypatch):
+        async def run(*args, **kwargs):
+            return []
+
+        monkeypatch.setattr("airedale.experiment.run_experiments", run)
+        assert main([str(write_experiment_toml(tmp_path)), "--min-score", "0.8"]) == 3
+
+    def test_one_cell_below(self, tmp_path, monkeypatch):
+        from airedale.experiment import ExperimentRunSummary
+
+        async def run(*args, **kwargs):
+            return [
+                ExperimentRunSummary(
+                    "a",
+                    "url",
+                    "m",
+                    "s",
+                    "t",
+                    rows=[{"evaluations": {"rubric_score": {"value": score}}}],
+                    expected_rows=1,
+                )
+                for score in (1.0, 0.2)
+            ]
+
+        monkeypatch.setattr("airedale.experiment.run_experiments", run)
+        assert main([str(write_experiment_toml(tmp_path)), "--min-score", "0.8"]) == 3
+
+    def test_dry_run_skips_the_gate(self, tmp_path):
+        assert main([str(write_experiment_toml(tmp_path)), "--dry-run", "--min-score", "0.8"]) == 0
+
+    @pytest.mark.parametrize("stage", ["llmobs", "dataset"])
+    @pytest.mark.parametrize("raises", [False, True])
+    def test_interrupt_during_synchronous_setup(self, stage, raises, tmp_path, monkeypatch, capsys):
+        import signal
+
+        calls = []
+        previous = signal.getsignal(signal.SIGINT)
+
+        def setup(name):
+            calls.append(name)
+            if name == stage:
+                signal.raise_signal(signal.SIGINT)
+                if raises:
+                    raise RuntimeError("private setup marker")
+
+        monkeypatch.setattr("airedale.experiment.enable_llmobs", lambda *args, **kwargs: setup("llmobs"))
+        monkeypatch.setattr(
+            "airedale.experiment.dataset_module.get_or_create_dataset", lambda *args, **kwargs: setup("dataset")
+        )
+        assert main([str(write_experiment_toml(tmp_path)), "--no-progress"]) == 130
+        stderr = capsys.readouterr().err
+        assert "private setup marker" not in stderr
+        if raises:
+            assert "RuntimeError" in stderr
+        assert calls == (["llmobs"] if stage == "llmobs" else ["llmobs", "dataset"])
+        assert signal.getsignal(signal.SIGINT) == previous
+
+    @pytest.mark.parametrize("use_gate", [False, True])
+    def test_interrupt_exits_130(self, use_gate, tmp_path, monkeypatch):
+        from airedale.experiment import EvaluationInterrupted
+
+        async def run(*args, **kwargs):
+            raise EvaluationInterrupted
+
+        monkeypatch.setattr("airedale.experiment.run_experiments", run)
+        args = [str(write_experiment_toml(tmp_path))]
+        if use_gate:
+            args += ["--min-score", "0.8"]
+        assert main(args) == 130
