@@ -2,9 +2,8 @@
 #
 # This product includes software developed at Datadog (https://www.datadoghq.com/) Copyright 2026-present Datadog, Inc.
 
-from dataclasses import replace
-
 import pytest
+from test_summary import table_row
 
 from airedale.experiment import ExperimentRunSummary, _to_experiment_summaries
 from airedale.score_gate import check_scores, format_report
@@ -105,16 +104,63 @@ class TestGateAgreesWithSummary:
         assert gate.counted == cell.num_runs == 3
         assert gate.errors == cell.errors == (0 if mode == "scores" else 1)
         assert gate.passed == (mode == "scores")
-        lines = "\n".join(render_summary([cell]))
-        assert "0.80" in lines if mode == "scores" else "0.90" in lines
+        values = table_row(render_summary([cell]), result.model[:24])
+        assert values["Score"] == ("0.80" if mode == "scores" else "0.90")
+        assert values["Errors"] == ("0" if mode == "scores" else "1")
+        assert values["Runs"] == "3"
 
     @pytest.mark.parametrize("mode", ["partial", "warning"])
-    def test_incomplete_results(self, mode):
-        source = summary([row(0.9)], warning="unreadable run" if mode == "warning" else None)
-        if mode == "warning":
-            source = replace(source, rows=[row(0.9), row(0.9), row(0.9)])
+    async def test_incomplete_results(self, mode, tmp_path, monkeypatch):
+        from airedale import experiment as exp
+        from airedale.config.experiment import ExperimentConfig, ScenarioConfig, TaskConfig
+        from airedale.progress import ProgressReporter
+        from airedale.types import ModelSpec
+        from airedale.workdir import WorkspaceManager
+
+        class FakeExperiment:
+            url = ""
+
+            async def run(self, **kwargs):
+                if mode == "partial":
+                    return {"rows": [row(0.9)]}
+                return {"runs": [{"rows": [row(0.9)]}, {}, {"rows": [row(0.9)]}]}
+
+        class FakeLLMObs:
+            @staticmethod
+            def async_experiment(**kwargs):
+                return FakeExperiment()
+
+            @staticmethod
+            def flush():
+                pass
+
+        monkeypatch.setattr(exp, "LLMObs", FakeLLMObs)
+        monkeypatch.setattr(exp.dataset_module, "dataset_for_task", lambda ds, task: None)
+        model = ModelSpec.parse("openai/gpt-4o")
+        scenario = ScenarioConfig(name="s")
+        task = TaskConfig(id="t", prompt="Q", criteria=("c",))
+        config = ExperimentConfig(project="p", models=(model.label,), scenarios=(scenario,), tasks=(task,))
+        async with WorkspaceManager(config_dir=tmp_path) as wm:
+            source = await exp._run_cell(
+                (model, scenario, task),
+                config=config,
+                gateway=None,
+                dataset=None,
+                judge_model=model.label,
+                runs=3,
+                fail_fast=False,
+                progress=ProgressReporter(enabled=False),
+                workspace_manager=wm,
+            )
         cell = _to_experiment_summaries([source])[0]
         gate = check_scores([source], 0.8)[0]
         assert not gate.passed
-        output = "\n".join(render_summary([cell]))
-        assert "unreadable run" in output if mode == "warning" else cell.num_runs == 1
+        lines = render_summary([cell])
+        report = format_report([gate], 0.8)[0]
+        if mode == "warning":
+            assert source.row_warning is not None
+            assert source.row_warning in "\n".join(lines)
+            assert source.row_warning in report
+        else:
+            assert table_row(lines, source.model[:24])["Runs"] == "1"
+            assert "1 of 3 repetitions were counted" in report
