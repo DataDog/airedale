@@ -16,7 +16,7 @@ model to prefer the available MCP tools/skills over answering from memory.
 from __future__ import annotations
 
 import logging
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 from airedale.config.experiment import HARNESS_PI
 from airedale.gateway import resolve_provider_config
@@ -44,12 +44,24 @@ __all__ = [
     "AgentToolCall",
     "ClaudeRunner",
     "CodexRunner",
+    "Engine",
     "PiRunner",
     "ProgressCallback",
     "check_scenario_for_pi",
     "create_runner",
     "mcp_system_prompt",
+    "runner_engine",
 ]
+
+
+Engine = Literal["pi", "claude", "codex"]
+
+
+def runner_engine(model: ModelSpec, scenario: ScenarioConfig) -> Engine:
+    """Return the engine for one model and scenario."""
+    if scenario.harness == HARNESS_PI:
+        return "pi"
+    return "claude" if model.provider == "anthropic" else "codex"
 
 
 def create_runner(
@@ -67,11 +79,12 @@ def create_runner(
     resolved per provider. ``cwd`` is the per-run working directory, owned by the
     caller (the ``WorkspaceManager``).
     """
+    engine = runner_engine(model, scenario)
     scenario_specs = [McpServerSpec.from_config(server) for server in scenario.mcp_servers]
     skills = list(scenario.skills)
     allowed_builtin_tools = scenario.allowed_builtin_tools
 
-    if scenario.harness == HARNESS_PI:
+    if engine == "pi":
         # Pi reads a repo's `.pi/mcp.json` itself (project trust is approved),
         # and does not read `.mcp.json`; so no project discovery here.
         resolved = resolve_provider_config(model.provider, gateway)
@@ -96,9 +109,9 @@ def create_runner(
             pi_models=provider_config.pi_models if provider_config is not None else (),
         )
 
-    mcp_servers = _merge_project_mcp_servers(model, scenario_specs, cwd=cwd)
+    mcp_servers = _merge_project_mcp_servers(engine, scenario_specs, cwd=cwd)
 
-    if model.provider == "anthropic":
+    if engine == "claude":
         resolved = resolve_provider_config("anthropic", gateway)
         provider_config = gateway.get("anthropic") if gateway is not None else None
         credentials_helper = provider_config.credentials_helper if provider_config is not None else None
@@ -153,7 +166,7 @@ def check_scenario_for_pi(scenario: ScenarioConfig) -> None:
 
 
 def _merge_project_mcp_servers(
-    model: ModelSpec, scenario_specs: list[McpServerSpec], *, cwd: str
+    engine: Engine, scenario_specs: list[McpServerSpec], *, cwd: str
 ) -> list[McpServerSpec]:
     """Merge scenario MCP servers with project-discovered ones (scenario wins).
 
@@ -161,7 +174,7 @@ def _merge_project_mcp_servers(
     not use ``.mcp.json`` (its servers come from ``$CODEX_HOME/config.toml``), so
     its discovery is empty pending verification of any repo-committed file.
     """
-    discovered = discover_claude_project_mcp_servers(cwd) if model.provider == "anthropic" else []
+    discovered = discover_claude_project_mcp_servers(cwd) if engine == "claude" else []
 
     scenario_names = {spec.name for spec in scenario_specs}
     merged = list(scenario_specs)
