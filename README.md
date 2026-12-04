@@ -280,7 +280,7 @@ list).
 |---|---|---|---|
 | `allowed_builtin_tools` | Tools are pre-approved under `dontAsk`; other built-in tools cannot run. Omitted means the full Claude built-in set. | Unlisted tool groups are turned off (see [Codex built-in tools](#codex-built-in-tools)). `apply_patch` cannot be removed; when file edits are not allowed, the read-only sandbox and denied approvals prevent writes. `request_user_input` is always off. | The list becomes `--tools`; Claude names are mapped to pi names. |
 | `max_turns` | Counts SDK turns (`max_turns`). | Counts model requests from usage updates and interrupts above the cap; the run fails. The count needs usage in each response, so it is not an exact request limit. | Counts `turn_start` events and stops pi above the cap. |
-| `effort` | `low`, `medium`, `high`, `xhigh`, `max`. Other values fail the run. | `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, `ultra`. Other values fail the run. Codex can change a value the model does not support. | Sent as `--thinking`: `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`. Other values log a warning and pi uses its default. |
+| `effort` | `low`, `medium`, `high`, `xhigh`, `max`. Other values fail the run. | `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, `ultra`. Other non-empty values stop the experiment before it starts, including with `--dry-run` (exit `2`). Codex can adjust a listed value the model does not support. | Sent as `--thinking`: `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`. Other values log a warning and pi uses its default. |
 
 The same value does not mean the same thing on each engine. `max_turns` counts SDK turns, model requests, or pi turns, and each engine accepts its own effort values. Compare scores across engines with care.
 
@@ -590,7 +590,7 @@ number of in-flight agent runs at any time.
 |---|---|
 | `0` | Success. With `--min-score`, all cell means meet the threshold and no score is missing. |
 | `1` | Runtime error, including the first error with `--fail-fast`. |
-| `2` | Configuration error or invalid flag value. |
+| `2` | Configuration error or invalid flag value, including unsupported Codex effort even with `--dry-run`. Earlier versions failed each Codex cell instead (exit `0`, or `1` with `--fail-fast`). |
 | `3` | The score gate failed. |
 | `130` | The run was interrupted, including during cleanup. |
 

@@ -197,6 +197,45 @@ class TestMainDryRun:
         exit_code = main([str(bad), "--dry-run"])
         assert exit_code == 2
 
+    def test_unsupported_codex_effort_returns_exit_2(self, tmp_path, capsys):
+        config = write_experiment_toml(tmp_path)
+        config.write_text(
+            config.read_text()
+            .replace("anthropic/claude-3-haiku-20240307", "openai/gpt-5.5")
+            .replace("[scenarios.default]", '[scenarios.default]\neffort = "bogus"')
+        )
+        assert main([str(config), "--dry-run"]) == 2
+        assert capsys.readouterr().err.startswith("error: Scenario 'default' cannot run with Codex")
+
+    def _write_invalid_pi_config(self, tmp_path):
+        config = write_experiment_toml(tmp_path)
+        pi_scenario = '[scenarios.pi_bad]\nharness = "pi"\nallowed_builtin_tools = ["read,bash"]'
+        config.write_text(config.read_text().replace("[scenarios.default]", pi_scenario))
+        return config
+
+    @pytest.mark.parametrize("dry_run", [False, True])
+    def test_invalid_pi_scenario_exits_2_but_not_on_dry_run(self, tmp_path, capsys, monkeypatch, dry_run):
+        config = self._write_invalid_pi_config(tmp_path)
+        enable_llmobs = Mock()
+        monkeypatch.setattr("airedale.experiment.enable_llmobs", enable_llmobs)
+        dataset = Mock(side_effect=AssertionError("dataset creation must not run"))
+        monkeypatch.setattr("airedale.experiment.dataset_module.get_or_create_dataset", dataset)
+        args = [str(config), "--no-progress"]
+        if dry_run:
+            args.append("--dry-run")
+
+        exit_code = main(args)
+
+        captured = capsys.readouterr()
+        if dry_run:
+            assert exit_code == 0
+            assert "Matrix:" in captured.out
+        else:
+            assert exit_code == 2
+            assert captured.err.startswith("error: Scenario 'pi_bad' cannot run with pi:")
+        enable_llmobs.assert_not_called()
+        dataset.assert_not_called()
+
 
 class TestMinScoreParser:
     def test_default_is_none(self):

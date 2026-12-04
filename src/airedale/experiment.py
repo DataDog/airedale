@@ -29,7 +29,7 @@ from ddtrace.llmobs import LLMObs
 from airedale import dataset as dataset_module
 from airedale.config import ConfigError
 from airedale.config.experiment import HARNESS_NATIVE
-from airedale.harness import check_scenario_for_pi, create_runner, mcp_system_prompt
+from airedale.harness import check_cell_for_codex, check_scenario_for_pi, create_runner, mcp_system_prompt
 from airedale.mcp import McpServerSpec, managed_servers
 from airedale.observability import enable_llmobs
 from airedale.progress import ProgressReporter
@@ -178,6 +178,11 @@ async def run_experiments(
         for scenario in selected_scenarios
         for task in selected_tasks
     ]
+
+    if selected_tasks:
+        for model in selected_models:
+            for scenario in selected_scenarios:
+                check_cell_for_codex(model, scenario)
 
     if dry_run:
         _print_matrix(matrix)
