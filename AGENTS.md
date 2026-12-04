@@ -139,7 +139,7 @@ tool_names = ["do_thing"]
 # field. A scenario that sets a field overrides the default ENTIRELY (no merge).
 [defaults]
 max_turns = 64          # outer agent loop cap
-effort = "medium"       # reasoning effort hint passed to the SDKs
+effort = "medium"       # reasoning effort checked and sent by each engine
 # May also default the list/table fields, all optional:
 # system_prompt = "..."
 # skills = ["apm"]
@@ -219,8 +219,12 @@ Notes:
   explicit empty list `[]` ⇒ no built-in tools; a non-empty list ⇒ exactly those.
   In code this is the `None`-vs-`()`-vs-tuple distinction on
   `ScenarioConfig.allowed_builtin_tools`. For Claude (`dontAsk` permission mode)
-  the "all" case pre-approves the full `CLAUDE_BUILTIN_TOOLS` set; for Codex the
-  field is informational only (Codex does not gate built-ins on it). For pi the
+  the "all" case pre-approves the full `CLAUDE_BUILTIN_TOOLS` set. Codex maps
+  names to tool controls as listed in the README. It always turns off
+  `request_user_input`; `apply_patch` remains declared, but denied approvals and
+  the read-only sandbox prevent writes when edits are not allowed. MCP servers
+  can add `tool_search` and resource tools; other models can declare different
+  tools. For pi the
   list becomes `--tools` (Claude names such as `Read`/`Glob` are mapped to the pi
   tools `read`/`find`; "all" = `PI_BUILTIN_TOOLS`), plus `mcp__*` when any MCP
   server exists, because pi declares an MCP tool only when `--tools` matches it.
@@ -386,7 +390,10 @@ Notes:
     trust covers the model's commands too, not only the repo code.
     Pi has no turn limit: the runner counts `turn_start` events and stops the
     pi process group above `max_turns`. `effort` becomes `--thinking` when it
-    is a pi thinking level.
+    is a pi thinking level. Codex counts model requests from usage updates and
+    interrupts above `max_turns`; the cap requires usage in each response.
+    Codex validates and sends the requested effort, which Codex can change when
+    the model does not support it.
   - Filesystem paths in the config (`[skills]` entries, workdir local `repo`
     paths, `write.source`) resolve relative to `experiment.toml`'s directory.
     Command-style values (MCP `command`/`args`, gateway `credentials_helper`) are
