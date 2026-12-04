@@ -7,9 +7,11 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 
 import pytest
 
+from airedale import experiment as exp
 from airedale.config.experiment import ExperimentConfig, McpServerConfig, ScenarioConfig, TaskConfig
 from airedale.experiment import _experiment_name, _managed_server_specs, _normalize_filter
 from airedale.types import ModelSpec
@@ -465,3 +467,87 @@ class TestPiScenarioRefusedBeforeStart:
 
         servers = (McpServerConfig(name="ok", url="http://localhost:8000/mcp", command="serve"),)
         check_scenario_for_pi(ScenarioConfig(name="s", harness="pi", mcp_servers=servers))
+
+
+@pytest.fixture
+def matrix_setup(monkeypatch):
+    order = []
+
+    class Managed:
+        def __init__(self, specs):
+            pass
+
+        async def __aenter__(self):
+            pass
+
+        async def __aexit__(self, *args):
+            order.append("teardown")
+
+    monkeypatch.setattr(exp, "managed_servers", Managed)
+    monkeypatch.setattr(exp, "enable_llmobs", lambda *args, **kwargs: None)
+    monkeypatch.setattr(exp.dataset_module, "get_or_create_dataset", lambda *args, **kwargs: None)
+    config = ExperimentConfig(
+        project="p",
+        models=("anthropic/claude-sonnet-4-6",),
+        scenarios=(ScenarioConfig(name="s"),),
+        tasks=(
+            TaskConfig(id="first", prompt="p", criteria=("c",)),
+            TaskConfig(id="second", prompt="p", criteria=("c",)),
+        ),
+    )
+    return config, order
+
+
+class TestCellCleanup:
+    @pytest.mark.parametrize("mode", ["cancel", "fail", "one", "every"])
+    async def test_cleanup_before_teardown(self, mode, matrix_setup, monkeypatch, capsys):
+        config, order = matrix_setup
+        started = asyncio.Event()
+        release = asyncio.Event()
+        remaining = []
+        monkeypatch.setattr(exp, "CELL_CLEANUP_GRACE_SECONDS", 0.02)
+
+        async def run_cell(cell, **kwargs):
+            if cell[2].id == "first":
+                await started.wait()
+                if mode == "cancel":
+                    raise asyncio.CancelledError
+                raise exp.ExperimentTaskError("failed")
+            remaining.append(asyncio.current_task())
+            started.set()
+            try:
+                if mode in ("one", "every"):
+                    try:
+                        await release.wait()
+                    except asyncio.CancelledError:
+                        if mode == "one":
+                            await release.wait()
+                        else:
+                            while not release.is_set():
+                                with contextlib.suppress(asyncio.CancelledError):
+                                    await release.wait()
+                else:
+                    await release.wait()
+            finally:
+                order.append("cell 2 cleanup")
+
+        monkeypatch.setattr(exp, "_run_cell", run_cell)
+        try:
+            if mode == "cancel":
+                await asyncio.wait_for(exp.run_experiments(config, gateway=None, jobs=2, show_progress=False), 2)
+            else:
+                with pytest.raises(exp.ExperimentTaskError, match="failed"):
+                    await asyncio.wait_for(exp.run_experiments(config, gateway=None, jobs=2, show_progress=False), 2)
+            if mode == "every":
+                assert order == ["teardown"]
+            else:
+                assert order == ["cell 2 cleanup", "teardown"]
+            stderr = capsys.readouterr().err
+            if mode in ("one", "every"):
+                assert "did not stop" in stderr and "cancelling again" in stderr
+                assert "anthropic/claude-sonnet-4-6 / s / second" in stderr
+            assert ("still run" in stderr) == (mode == "every")
+        finally:
+            release.set()
+            if remaining:
+                await asyncio.gather(*remaining, return_exceptions=True)

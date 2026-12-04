@@ -68,6 +68,34 @@ class ExperimentRunSummary:
     row_warning: str | None = None
 
 
+CELL_CLEANUP_GRACE_SECONDS = 30.0
+
+
+async def _stop_cells(cell_tasks: list[asyncio.Task[ExperimentRunSummary]]) -> None:
+    for task in cell_tasks:
+        if not task.done() and task.cancelling() == 0:
+            task.cancel()
+    pending = {task for task in cell_tasks if not task.done()}
+    if pending:
+        _, pending = await asyncio.wait(pending, timeout=CELL_CLEANUP_GRACE_SECONDS)
+    if pending:
+        names = ", ".join(sorted(task.get_name() for task in pending))
+        print(
+            f"warning: {names} did not stop {CELL_CLEANUP_GRACE_SECONDS:g}s after the cancel; cancelling again",
+            file=sys.stderr,
+            flush=True,
+        )
+        for task in pending:
+            task.cancel()
+        _, pending = await asyncio.wait(pending, timeout=CELL_CLEANUP_GRACE_SECONDS)
+    if pending:
+        names = ", ".join(sorted(task.get_name() for task in pending))
+        print(f"warning: {names} still run; the cleanup goes on without them", file=sys.stderr, flush=True)
+    for task in cell_tasks:
+        if task.done() and not task.cancelled():
+            task.exception()
+
+
 def _collect_rows(result: Any) -> tuple[list[dict[str, Any]], str | None]:
     if not isinstance(result, Mapping):
         return [], None
@@ -205,11 +233,17 @@ async def run_experiments(
             # handler. Cancelling the child (not this task) lets the surrounding
             # ``async with`` teardown run uncancelled, so workspaces and managed
             # MCP servers are still cleaned up.
-            matrix_task = asyncio.ensure_future(asyncio.gather(*(_bounded(cell) for cell in matrix)))
+            cell_tasks = [
+                asyncio.create_task(_bounded(cell), name=f"{cell[0].label} / {cell[1].name} / {cell[2].id}")
+                for cell in matrix
+            ]
+            matrix_task = asyncio.gather(*cell_tasks)
             try:
                 summaries = list(await matrix_task)
             except asyncio.CancelledError:
                 interrupted = True
+            finally:
+                await _stop_cells(cell_tasks)
     finally:
         if signal_installed:
             with contextlib.suppress(NotImplementedError, RuntimeError, ValueError):
