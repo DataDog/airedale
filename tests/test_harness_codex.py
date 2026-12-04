@@ -52,11 +52,13 @@ class TestRunnerEngine:
         scenario = ScenarioConfig(name="s", harness=harness)
         assert runner_engine(ModelSpec.parse(label), scenario) == engine
 
-    @pytest.mark.parametrize(("label", "harness", "engine", "runner_class"), ENGINE_CASES)
-    def test_create_runner_matches_runner_engine(self, label, harness, engine, runner_class, tmp_path):
+    @pytest.mark.parametrize(
+        ("label", "harness", "runner_class"),
+        [(label, harness, runner_class) for label, harness, _, runner_class in ENGINE_CASES],
+    )
+    def test_create_runner_matches_runner_engine(self, label, harness, runner_class, tmp_path):
         scenario = ScenarioConfig(name="s", harness=harness)
         model = ModelSpec.parse(label)
-        assert runner_engine(model, scenario) == engine
         assert isinstance(create_runner(model, scenario=scenario, gateway=None, cwd=str(tmp_path)), runner_class)
 
 

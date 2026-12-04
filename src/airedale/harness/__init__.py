@@ -60,7 +60,7 @@ Engine = Literal["pi", "claude", "codex"]
 
 
 def runner_engine(model: ModelSpec, scenario: ScenarioConfig) -> Engine:
-    """Return the engine for one model and scenario."""
+    """Keep runner creation and pre-matrix validation on the same engine rule."""
     if scenario.harness == HARNESS_PI:
         return "pi"
     return "claude" if model.provider == "anthropic" else "codex"
@@ -168,7 +168,7 @@ def check_scenario_for_pi(scenario: ScenarioConfig) -> None:
 
 
 def check_cell_for_codex(model: ModelSpec, scenario: ScenarioConfig) -> None:
-    """Refuse unsupported effort for Codex cells."""
+    """Raise ConfigError without I/O, so dry runs can check the configuration."""
     if runner_engine(model, scenario) != "codex":
         return
     try:
