@@ -168,7 +168,21 @@ def test_launcher_lookup_order(tmp_path, monkeypatch):
     assert agent_env.find_launcher() is None
 
 
-@pytest.mark.parametrize("raw", [None, "{", '{"version":"wrong"}'])
+@pytest.mark.parametrize(
+    "raw",
+    [
+        None,
+        "{",
+        json.dumps(
+            {
+                "version": "wrong",
+                "target": [sys.executable],
+                "keep": [],
+                "rules": {"allow": ["*"], "deny": [], "always_remove": []},
+            }
+        ),
+    ],
+)
 def test_invalid_spec_fails_closed(raw):
     env = base_env()
     if raw is not None:

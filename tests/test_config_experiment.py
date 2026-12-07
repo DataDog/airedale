@@ -73,6 +73,21 @@ class TestAgentEnv:
         with pytest.raises(ConfigError):
             load_experiment(write_toml(tmp_path, text))
 
+    @pytest.mark.parametrize(
+        "table",
+        [
+            {"allow": ["BAD\x00NAME"]},
+            {"deny": ["BAD\x00NAME"]},
+            {"set": {"BAD\x00NAME": "x"}},
+            {"set": {"GOOD": "x\x00y"}},
+        ],
+    )
+    def test_nul_is_rejected(self, table):
+        from airedale.config.experiment import _parse_env_table
+
+        with pytest.raises(ConfigError):
+            _parse_env_table(table, "env")
+
     def test_reserved_names_in_both_cases(self, tmp_path):
         from airedale.agent_env import RESERVED_SET_NAMES
 

@@ -44,10 +44,20 @@ def test_credentials_and_gateway_names():
 
 
 def test_pi_session_and_windows_requirements():
-    parent = {"pi_model": "outer", "systemroot": "root", "windir": "win"}
+    parent = {
+        "pi_model": "outer",
+        "systemroot": "root",
+        "windir": "win",
+        "systemdrive": "drive",
+        "comspec": "shell",
+        "pathext": "ext",
+    }
     assert resolve(parent, provider="openai", pi=True, windows=True, deny=["*"]).env == {
         "SYSTEMROOT": "root",
         "WINDIR": "win",
+        "SYSTEMDRIVE": "drive",
+        "COMSPEC": "shell",
+        "PATHEXT": "ext",
     }
 
 
