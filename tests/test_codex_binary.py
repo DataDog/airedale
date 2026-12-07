@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import shlex
 import sys
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -28,9 +29,28 @@ def fake_responses():
         requests = []
         actions = []
         include_usage = True
+        shell_line = ""
 
         def log_message(self, format, *args):
             pass
+
+        def shell_call(self, request, index):
+            """Call the shell tool that the request declares with `shell_line`."""
+            tools = {tool.get("name"): tool for tool in request.get("tools", [])}
+            if "exec_command" in tools:
+                name, arguments = "exec_command", {"cmd": self.shell_line}
+            elif "shell_command" in tools:
+                name, arguments = "shell_command", {"command": self.shell_line}
+            else:
+                name, arguments = "shell", {"command": ["bash", "-lc", self.shell_line]}
+            return {
+                "type": "function_call",
+                "id": f"item_{index}",
+                "call_id": f"call_{index}",
+                "name": name,
+                "arguments": json.dumps(arguments),
+                "status": "completed",
+            }
 
         def do_POST(self):
             request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
@@ -54,6 +74,8 @@ def fake_responses():
                     "input": "*** Begin Patch\n*** Add File: hello.txt\n+hello\n*** End Patch\n",
                     "status": "completed",
                 }
+            elif action == "shell":
+                item = self.shell_call(request, index)
             else:
                 item = {
                     "type": "function_call",
@@ -93,6 +115,33 @@ def fake_responses():
     thread.start()
     try:
         yield Handler, f"http://127.0.0.1:{server.server_port}/v1"
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join()
+
+
+@pytest.fixture
+def listener():
+    """A local HTTP server that records the paths it is asked for."""
+
+    class Handler(BaseHTTPRequestHandler):
+        paths = []
+
+        def log_message(self, format, *args):
+            pass
+
+        def do_GET(self):
+            self.paths.append(self.path)
+            self.send_response(200)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield Handler, server.server_port
     finally:
         server.shutdown()
         server.server_close()
@@ -254,6 +303,23 @@ def test_networked_thread_ignores_repository_sandbox_config(tmp_path, fake_respo
     assert policy.network_access is True
     assert policy.writable_roots == []
     assert (policy.exclude_slash_tmp, policy.exclude_tmpdir_env_var) == (False, False)
+
+
+@pytest.mark.parametrize("network_access", [True, False])
+def test_agent_turn_network_access(tmp_path, fake_responses, listener, network_access):
+    handler, port = listener
+    fetch = (
+        "import urllib.request; "
+        "urllib.request.build_opener(urllib.request.ProxyHandler({}))"
+        f".open('http://127.0.0.1:{port}/probe', timeout=3)"
+    )
+    fake_responses[0].shell_line = f"{shlex.quote(sys.executable)} -c {shlex.quote(fetch)}"
+    fake_responses[0].actions = ["shell", "answer"]
+    # Shell allowed, edit tools not: approvals are denied, so the command stays in the sandbox.
+    run_binary(tmp_path, fake_responses, allowed=["Bash"], sandbox="workspace-write", network_access=network_access)
+    assert len(fake_responses[0].requests) == 2
+    assert any(item.get("type") == "function_call_output" for item in fake_responses[0].requests[1]["input"])
+    assert handler.paths == (["/probe"] if network_access else [])
 
 
 def test_no_usage_fails_at_end(tmp_path, fake_responses):
