@@ -66,6 +66,7 @@ def test_filter_keep_and_round_trip(tmp_path):
         code=7,
     )
     assert process.returncode == 7 and process.stdout == b"round trip"
+    assert record is not None
     assert record["values"]["TZ"] == "UTC" and record["values"]["DD_SITE"] == "site"
     assert all(record["values"][name] is None for name in ("OPENAI_API_KEY", "GATEWAY_KEY", "AWS_LATE"))
     assert record["values"]["LATE"] == "ok" and LAUNCH_VARIABLE not in record["names"]
@@ -81,6 +82,7 @@ def test_late_names_and_runner_values(tmp_path):
         late={"LATE": "secret", "GATEWAY_KEY": "secret"},
     )
     assert process.returncode == 0
+    assert record is not None
     assert record["values"]["LATE"] is None
     assert record["values"]["GATEWAY_KEY"] is None
     assert record["values"]["ANTHROPIC_API_KEY"] == "gateway"
@@ -89,7 +91,49 @@ def test_late_names_and_runner_values(tmp_path):
 def test_datadog_pattern_does_not_allow_name(tmp_path):
     process, record = invoke(tmp_path, {**base_env(), "DD_SITE": "site"}, allow=["*", "D*"])
     assert process.returncode == 0
+    assert record is not None
     assert record["values"]["DD_SITE"] is None
+
+
+def test_windows_parent_open_failure_does_not_spawn(capsys):
+    from airedale.env_launcher import _run_windows
+
+    class Api:
+        def OpenProcess(self, *args):  # noqa: N802
+            return None
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("must not spawn")
+
+    assert _run_windows(["target"], {}, api=Api(), popen=forbidden) == 2
+    assert "Windows process error" in capsys.readouterr().err
+
+
+def test_windows_attach_failure_stops_process(monkeypatch, capsys):
+    from airedale.env_launcher import _run_windows
+
+    calls = []
+
+    class Api:
+        def OpenProcess(self, *args):  # noqa: N802
+            return 42
+
+        def CloseHandle(self, handle):  # noqa: N802
+            calls.append(("close", handle))
+
+    class Process:
+        pid = 123
+
+        def kill(self):
+            calls.append("kill")
+
+        def wait(self):
+            calls.append("wait")
+
+    monkeypatch.setattr(subprocess, "run", lambda *args, **kwargs: calls.append(args[0]))
+    assert _run_windows(["target"], {}, api=Api(), popen=lambda *a, **kw: Process(), attach=lambda pid: None) == 2
+    assert calls == [["taskkill", "/PID", "123", "/T", "/F"], "kill", "wait", ("close", 42)]
+    assert "Windows process error" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize("raw", [None, "{", '{"version":"wrong"}'])
