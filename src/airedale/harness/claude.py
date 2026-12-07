@@ -44,7 +44,14 @@ from claude_agent_sdk import query as claude_query
 from claude_agent_sdk._internal.transport.subprocess_cli import SubprocessCLITransport
 from ddtrace.llmobs import LLMObs
 
-from airedale.agent_env import CLAUDE_RUNTIME_NAMES, LAUNCH_VARIABLE, find_launcher, launch_spec, resolve
+from airedale.agent_env import (
+    CLAUDE_RUNTIME_NAMES,
+    LAUNCH_VARIABLE,
+    WINDOWS_REQUIRED_NAMES,
+    find_launcher,
+    launch_spec,
+    resolve,
+)
 from airedale.config.experiment import EnvConfig
 from airedale.harness.base import (
     AgentRunner,
@@ -286,6 +293,9 @@ class ClaudeRunner(AgentRunner):
             raise RuntimeError("agent environment launcher not found")
         target = _claude_cli_target()
         runner_values = {**self._gateway_env(), "CLAUDE_CODE_SDK_READS_SESSION_STATE": "1"}
+        runtime_names = set(CLAUDE_RUNTIME_NAMES)
+        if os.name == "nt":
+            runtime_names.update(WINDOWS_REQUIRED_NAMES - {name.upper() for name in self.gateway_api_key_envs})
         resolved = resolve(
             os.environ,
             provider="anthropic",
@@ -295,7 +305,7 @@ class ClaudeRunner(AgentRunner):
             deny=self.env_policy.deny,
             set_values=self.env_policy.set,
             runner_values=runner_values,
-            runtime_names=tuple(CLAUDE_RUNTIME_NAMES),
+            runtime_names=tuple(runtime_names),
         )
         self.agent_env_report = resolved.report
         launch_env = {**self.env_policy.set, **runner_values}
