@@ -64,6 +64,16 @@ def identity(name: str, *, windows: bool) -> str:
     return name.upper() if windows else name
 
 
+def sdk_environment(
+    set_values: Mapping[str, str], runner_values: Mapping[str, str], *, windows: bool
+) -> dict[str, str]:
+    return {
+        identity(name, windows=windows): value
+        for values in (set_values, runner_values)
+        for name, value in values.items()
+    }
+
+
 def valid_entry(entry: str, *, pattern: bool = True) -> bool:
     return (
         bool(entry)

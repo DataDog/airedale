@@ -65,7 +65,7 @@ from openai_codex import ApprovalMode, AsyncCodex, CodexConfig, Sandbox
 from openai_codex.errors import CodexError, InvalidRequestError
 from openai_codex.types import ReasoningEffort
 
-from airedale.agent_env import LAUNCH_VARIABLE, find_launcher, launch_spec, resolve
+from airedale.agent_env import LAUNCH_VARIABLE, find_launcher, launch_spec, resolve, sdk_environment
 from airedale.config.experiment import EnvConfig
 from airedale.harness.base import (
     AgentOutputSegment,
@@ -395,7 +395,7 @@ class CodexRunner(DecoratorSpanAgentRunner):
         resolved = resolve(
             os.environ,
             provider="openai",
-            gateway_credential=bool(self.gateway_token),
+            gateway_credential=bool(self.gateway_base_url and self.gateway_token),
             gateway_names=self.gateway_api_key_envs,
             allow=self.env_policy.allow,
             deny=self.env_policy.deny,
@@ -416,7 +416,7 @@ class CodexRunner(DecoratorSpanAgentRunner):
         resolved = resolve(
             os.environ,
             provider="openai",
-            gateway_credential=bool(self.gateway_token),
+            gateway_credential=bool(self.gateway_base_url and self.gateway_token),
             gateway_names=self.gateway_api_key_envs,
             allow=self.env_policy.allow,
             deny=self.env_policy.deny,
@@ -424,7 +424,7 @@ class CodexRunner(DecoratorSpanAgentRunner):
             runner_values=runner_values,
         )
         self.agent_env_report = resolved.report
-        env = {**self.env_policy.set, **runner_values}
+        env = sdk_environment(self.env_policy.set, runner_values, windows=os.name == "nt")
         env[LAUNCH_VARIABLE] = launch_spec(
             version=importlib.metadata.version("airedale"),
             target=[str(bundled_codex_path())],

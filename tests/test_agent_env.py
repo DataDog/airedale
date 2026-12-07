@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import pytest
 
-from airedale.agent_env import EnvRules, inherited, launch_spec, resolve, valid_entry
+from airedale.agent_env import EnvRules, inherited, launch_spec, resolve, sdk_environment, valid_entry
 
 
 @pytest.mark.parametrize(
@@ -72,6 +72,14 @@ def test_set_runner_precedence_and_identity():
     assert result.env == {"TZ": "runner"}
     assert result.keep == ("TZ",)
     assert not result.report.removed
+
+
+def test_sdk_environment_uses_platform_identity():
+    assert sdk_environment({"path": "set"}, {"PATH": "runner"}, windows=True) == {"PATH": "runner"}
+    assert sdk_environment({"path": "set"}, {"PATH": "runner"}, windows=False) == {
+        "path": "set",
+        "PATH": "runner",
+    }
 
 
 def test_gateway_set_rejected_and_runner_can_replace_gateway_name():

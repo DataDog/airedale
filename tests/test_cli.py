@@ -170,9 +170,11 @@ class TestMainDryRun:
             original.replace("[scenarios.default]", '[defaults.env.set]\nmy_key = "literal"\n\n[scenarios.default]')
         )
         gateway = tmp_path / "gateway.toml"
-        gateway.write_text('[providers.anthropic]\napi_key_env = "MY_KEY"\n')
+        gateway.write_text('[providers.anthropic]\nbase_url = "https://example.test"\napi_key_env = "MY_KEY"\n')
         assert main([str(config), "--gateway-config", str(gateway), "--dry-run"]) == 2
-        assert "literal" not in capsys.readouterr().err
+        error = capsys.readouterr().err
+        assert "conflicts with a gateway key" in error
+        assert "literal" not in error
 
     def test_dry_run_shows_timeout_tag(self, tmp_path, capsys):
         config = write_experiment_toml(tmp_path)

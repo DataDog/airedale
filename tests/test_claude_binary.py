@@ -48,7 +48,10 @@ def _tool_results(request):
 
 
 @pytest.fixture
-def fake_messages():
+def fake_messages(monkeypatch):
+    for name in ("CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY"):
+        monkeypatch.delenv(name, raising=False)
+
     class Handler(BaseHTTPRequestHandler):
         requests = []
 

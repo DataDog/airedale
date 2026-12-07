@@ -51,6 +51,7 @@ from airedale.agent_env import (
     find_launcher,
     launch_spec,
     resolve,
+    sdk_environment,
 )
 from airedale.config.experiment import EnvConfig
 from airedale.harness.base import (
@@ -299,7 +300,9 @@ class ClaudeRunner(AgentRunner):
         resolved = resolve(
             os.environ,
             provider="anthropic",
-            gateway_credential=bool(self.gateway_api_key or self.gateway_credentials_helper),
+            gateway_credential=bool(
+                self.gateway_base_url and (self.gateway_api_key or self.gateway_credentials_helper)
+            ),
             gateway_names=self.gateway_api_key_envs,
             allow=self.env_policy.allow,
             deny=self.env_policy.deny,
@@ -308,7 +311,7 @@ class ClaudeRunner(AgentRunner):
             runtime_names=tuple(runtime_names),
         )
         self.agent_env_report = resolved.report
-        launch_env = {**self.env_policy.set, **runner_values}
+        launch_env = sdk_environment(self.env_policy.set, runner_values, windows=os.name == "nt")
         launch_env[LAUNCH_VARIABLE] = launch_spec(
             version=importlib.metadata.version("airedale"), target=[target], keep=resolved.keep, rules=resolved.rules
         )

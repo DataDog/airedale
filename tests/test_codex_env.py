@@ -59,6 +59,28 @@ def test_codex_client_receives_filtered_environment(tmp_path, monkeypatch, path_
     assert result["values"]["PATH"] == os.pathsep.join(part for part in (prefix, expected_path) if part)
 
 
+def test_native_gateway_key_without_base_url_remains_inherited(tmp_path, monkeypatch):
+    monkeypatch.setenv("OPENAI_API_KEY", "native-key")
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "operator"))
+    runner = codex.CodexRunner(cwd=tmp_path, gateway_token="native-key", gateway_api_key_envs=["OPENAI_API_KEY"])
+    env = runner._codex_env()
+    spec = json.loads(env["AIREDALE_ENV_LAUNCH"])
+    assert "OPENAI_API_KEY" not in spec["rules"]["always_remove"]
+    assert runner.agent_env_report is not None
+    assert "OPENAI_API_KEY" in runner.agent_env_report.passed
+    assert not (tmp_path / codex.ISOLATED_CODEX_HOME_DIRNAME / "auth.json").exists()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows environment identity")
+def test_windows_path_set_is_normalized_before_sdk_merge(tmp_path, monkeypatch):
+    monkeypatch.setenv("PATH", "parent-path")
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "operator"))
+    env = codex.CodexRunner(cwd=tmp_path, env_policy=EnvConfig(set={"path": "set-path"}))._codex_env()
+    assert "path" not in env
+    prefix = str(bundled_path_dir()) if bundled_path_dir() is not None else ""
+    assert env["PATH"] == os.pathsep.join(part for part in (prefix, "set-path") if part)
+
+
 @pytest.mark.parametrize("policy", [EnvConfig(allow=()), EnvConfig(deny=("OPENAI_API_KEY",))])
 def test_filtered_key_copies_auth_json(tmp_path, monkeypatch, policy):
     operator = tmp_path / "operator"

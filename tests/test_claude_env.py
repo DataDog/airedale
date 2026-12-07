@@ -68,6 +68,26 @@ def test_sdk_transport_launches_filtered_environment(tmp_path, monkeypatch, poli
     }
 
 
+def test_native_gateway_key_without_base_url_remains_inherited(tmp_path, monkeypatch):
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "native-key")
+    runner = claude.ClaudeRunner(cwd=tmp_path, gateway_api_key="native-key", gateway_api_key_envs=["ANTHROPIC_API_KEY"])
+    options = runner._build_options(model=MODEL, system_prompt="", trace_headers={})
+    spec = json.loads(options.env[LAUNCH_VARIABLE])
+    assert "ANTHROPIC_API_KEY" not in spec["rules"]["always_remove"]
+    assert runner.agent_env_report is not None
+    assert "ANTHROPIC_API_KEY" in runner.agent_env_report.passed
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows environment identity")
+def test_windows_set_name_is_normalized_before_sdk_merge(tmp_path, monkeypatch):
+    monkeypatch.setenv("TZ", "parent")
+    options = claude.ClaudeRunner(cwd=tmp_path, env_policy=EnvConfig(set={"tz": "UTC"}))._build_options(
+        model=MODEL, system_prompt="", trace_headers={}
+    )
+    assert options.env["TZ"] == "UTC"
+    assert "tz" not in options.env
+
+
 def test_sdk_adds_no_unlisted_environment_names(tmp_path, monkeypatch):
     for name in list(os.environ):
         if name.upper() not in WINDOWS_REQUIRED_NAMES:
