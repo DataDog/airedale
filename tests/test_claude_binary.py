@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import shlex
 import sys
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -16,6 +17,7 @@ from pathlib import Path
 import pytest
 
 from airedale.harness.claude import ClaudeRunner
+from airedale.mcp import McpServerSpec
 from airedale.types import ModelSpec
 
 _MANAGED_DIRS = (
@@ -142,3 +144,52 @@ def test_bash_environment_reaches_fake_endpoint(tmp_path, monkeypatch, fake_mess
     assert len(handler.requests) >= 2
     results = _tool_results(handler.requests[1])
     assert any("PATH" in json.dumps(block.get("content")) for block in results)
+
+
+@pytest.mark.parametrize("use_helper", [False, True])
+def test_bash_mcp_and_gateway_helper_receive_filtered_environment(tmp_path, monkeypatch, fake_messages, use_helper):
+    markers = ("DD_API_KEY", "DATADOG_MARKER", "_DD_MARKER", "OPENAI_API_KEY")
+    for name in markers:
+        monkeypatch.setenv(name, "marker-value")
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1")
+    record = tmp_path / "mcp-env.json"
+    helper_record = tmp_path / "helper-env.txt"
+    helper = tmp_path / "helper.sh"
+    helper.write_text(f"#!/bin/sh\nenv | cut -d= -f1 > {shlex.quote(str(helper_record))}\necho fake\n")
+    helper.chmod(0o700)
+    server = McpServerSpec(
+        name="echo",
+        type="stdio",
+        command=sys.executable,
+        args=(str(Path(__file__).parent / "support" / "env_record_mcp.py"), str(record)),
+    )
+    handler, url = fake_messages
+    runner = ClaudeRunner(
+        cwd=tmp_path,
+        gateway_base_url=url,
+        gateway_api_key=None if use_helper else "fake",
+        gateway_credentials_helper=shlex.quote(str(helper)) if use_helper else None,
+        allowed_builtin_tools=["Bash"],
+        mcp_servers=[server],
+    )
+
+    async def run():
+        await asyncio.wait_for(
+            runner.run(
+                model=ModelSpec.parse("anthropic/claude-sonnet-4-6"),
+                system_prompt="Answer briefly.",
+                user_prompt="Hello.",
+                prompt_version="v",
+                harness="h",
+            ),
+            timeout=120,
+        )
+
+    asyncio.run(run())
+    shell = json.dumps(_tool_results(handler.requests[1]))
+    assert "PATH" in shell
+    assert all(name not in shell for name in markers)
+    assert all(name not in json.loads(record.read_text()) for name in markers)
+    if use_helper:
+        assert all(name not in helper_record.read_text().splitlines() for name in markers)
