@@ -277,6 +277,9 @@ def test_shell_environment_reaches_fake_endpoint(tmp_path, fake_responses):
 
 
 def test_shell_and_mcp_receive_filtered_environment(tmp_path, fake_responses, monkeypatch):
+    from ddtrace.llmobs import LLMObs
+
+    monkeypatch.setattr(LLMObs, "enabled", False)
     markers = ("DD_API_KEY", "DATADOG_MARKER", "_DD_MARKER", "ANTHROPIC_API_KEY")
     for name in markers:
         monkeypatch.setenv(name, "marker-value")
@@ -287,8 +290,9 @@ def test_shell_and_mcp_receive_filtered_environment(tmp_path, fake_responses, mo
     shell = next(item["output"] for item in outputs if item.get("type") == "function_call_output")
     assert "PATH" in shell
     assert all(name not in shell for name in markers)
-    mcp_names = json.loads(record.read_text())
-    assert all(name not in mcp_names for name in markers)
+    records = [json.loads(line) for line in record.read_text().splitlines()]
+    assert len(records) >= 1
+    assert all(name not in records[-1] for name in markers)
 
 
 def test_no_usage_fails_at_end(tmp_path, fake_responses):

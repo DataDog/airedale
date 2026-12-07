@@ -11,7 +11,8 @@ from pathlib import Path
 
 from mcp.server.fastmcp import FastMCP
 
-Path(sys.argv[1]).write_text(json.dumps(sorted(os.environ)))
+with Path(sys.argv[1]).open("a") as record:
+    record.write(json.dumps(sorted(os.environ)) + "\n")
 server = FastMCP("env-record")
 
 

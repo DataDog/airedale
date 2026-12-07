@@ -190,6 +190,7 @@ def test_bash_mcp_and_gateway_helper_receive_filtered_environment(tmp_path, monk
     shell = json.dumps(_tool_results(handler.requests[1]))
     assert "PATH" in shell
     assert all(name not in shell for name in markers)
-    assert all(name not in json.loads(record.read_text()) for name in markers)
+    mcp_names = json.loads(record.read_text().splitlines()[-1])
+    assert all(name not in mcp_names for name in markers)
     if use_helper:
         assert all(name not in helper_record.read_text().splitlines() for name in markers)
