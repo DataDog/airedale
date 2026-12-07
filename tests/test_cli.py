@@ -159,6 +159,21 @@ def test_main_passes_run_timeout(tmp_path, monkeypatch):
 
 
 class TestMainDryRun:
+    def test_rejects_inherit_and_gateway_key_in_set(self, tmp_path, capsys):
+        config = write_experiment_toml(tmp_path)
+        original = config.read_text()
+        config.write_text(
+            original.replace("[scenarios.default]", '[defaults.env]\ninherit = "all"\n\n[scenarios.default]')
+        )
+        assert main([str(config), "--dry-run"]) == 2
+        config.write_text(
+            original.replace("[scenarios.default]", '[defaults.env.set]\nmy_key = "literal"\n\n[scenarios.default]')
+        )
+        gateway = tmp_path / "gateway.toml"
+        gateway.write_text('[providers.anthropic]\napi_key_env = "MY_KEY"\n')
+        assert main([str(config), "--gateway-config", str(gateway), "--dry-run"]) == 2
+        assert "literal" not in capsys.readouterr().err
+
     def test_dry_run_shows_timeout_tag(self, tmp_path, capsys):
         config = write_experiment_toml(tmp_path)
         config.write_text(

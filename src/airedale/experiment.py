@@ -203,6 +203,15 @@ async def run_experiments(
         for task in selected_tasks
     ]
 
+    if gateway is not None:
+        gateway_names = {
+            provider.api_key_env.upper() for provider in gateway.providers.values() if provider.api_key_env
+        }
+        for scenario in selected_scenarios:
+            for name in scenario.env.set:
+                if name.upper() in gateway_names:
+                    raise ConfigError(f"Scenario '{scenario.name}' env set name '{name}' conflicts with a gateway key")
+
     if selected_tasks:
         for model in selected_models:
             for scenario in selected_scenarios:

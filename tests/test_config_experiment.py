@@ -41,6 +41,50 @@ criteria = ["Defines X correctly"]
 """
 
 
+class TestAgentEnv:
+    def test_defaults_and_per_key_fallback(self, tmp_path):
+        default = load_experiment(write_toml(tmp_path, MINIMAL)).scenarios[0].env
+        assert default.allow == ("*",) and default.deny == () and default.set == {}
+        text = MINIMAL.replace(
+            "[scenarios.default]",
+            '[defaults.env]\nallow = ["PATH"]\ndeny = ["AWS_*"]\n\n'
+            '[scenarios.default.env]\nset = { TZ = "UTC" }\n\n[scenarios.default]',
+        )
+        env = load_experiment(write_toml(tmp_path, text)).scenarios[0].env
+        assert (env.allow, env.deny, env.set) == (("PATH",), ("AWS_*",), {"TZ": "UTC"})
+
+    @pytest.mark.parametrize(
+        "entry",
+        [
+            'inherit = "all"',
+            'allow = "PATH"',
+            'allow = [""]',
+            'allow = ["A*B"]',
+            'allow = ["DD_*"]',
+            'deny = ["A=B"]',
+            'set = "TZ"',
+            "set = { TZ = 1 }",
+            'set = { TZ = "x", tz = "y" }',
+            'set = { "X*" = "x" }',
+        ],
+    )
+    def test_invalid_env(self, tmp_path, entry):
+        text = MINIMAL.replace("[scenarios.default]", f"[defaults.env]\n{entry}\n\n[scenarios.default]")
+        with pytest.raises(ConfigError):
+            load_experiment(write_toml(tmp_path, text))
+
+    def test_reserved_names_in_both_cases(self, tmp_path):
+        from airedale.agent_env import RESERVED_SET_NAMES
+
+        for name in RESERVED_SET_NAMES:
+            for spelling in (name, name.lower()):
+                text = MINIMAL.replace(
+                    "[scenarios.default]", f'[defaults.env.set]\n{spelling} = "x"\n\n[scenarios.default]'
+                )
+                with pytest.raises(ConfigError):
+                    load_experiment(write_toml(tmp_path, text))
+
+
 class TestTimeoutSeconds:
     def test_absent_is_none(self, tmp_path):
         assert load_experiment(write_toml(tmp_path, MINIMAL)).scenarios[0].timeout_seconds is None

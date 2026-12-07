@@ -24,6 +24,23 @@ from airedale.types import ModelSpec
 # ---------------------------------------------------------------------------
 
 
+def test_gateway_set_conflict_is_checked_on_dry_run():
+    from airedale.config.experiment import EnvConfig
+    from airedale.config.gateway import GatewayConfig, ProviderGatewayConfig
+
+    config = ExperimentConfig(
+        project="p",
+        models=("anthropic/claude-sonnet-4-6",),
+        scenarios=(ScenarioConfig(name="s", env=EnvConfig(set={"secret_key": "value"})),),
+        tasks=(TaskConfig(id="t", prompt="p", criteria=("c",)),),
+    )
+    gateway = GatewayConfig(
+        providers={"anthropic": ProviderGatewayConfig(provider="anthropic", api_key_env="SECRET_KEY")}
+    )
+    with pytest.raises(ConfigError, match="secret_key"):
+        asyncio.run(exp.run_experiments(config, gateway=gateway, dry_run=True))
+
+
 class TestNormalizeFilter:
     def test_none_returns_empty_set(self):
         assert _normalize_filter(None) == set()
