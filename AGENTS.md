@@ -261,8 +261,10 @@ Notes:
   (checked against the `openai-codex` 0.172.0 app-server). The span metadata
   records `codex_sandbox` (and `codex_network_access` when on). macOS:
   openai/codex#10390 (Seatbelt ignores `network_access`, DNS blocked) did not
-  reproduce with 0.172.0 `command/exec` in `workspace-write` with network
-  (DNS and a localhost server reachable); the README tells users to fall back
+  reproduce with 0.172.0 in `workspace-write` with network, in `command/exec`
+  and in a `CodexRunner` agent turn driven by a local fake model through the
+  gateway path (DNS and a localhost server reachable; a turn that repeats the
+  sandbox preset loses the network); the README tells users to fall back
   to `danger-full-access` if agent commands still cannot reach the network.
   Re-check on a Codex upgrade.
 - A scenario need not reference any MCP server — scenarios with no MCP servers
