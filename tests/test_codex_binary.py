@@ -119,6 +119,7 @@ def run_binary(
     mcp=False,
     model="gpt-5.5",
     codex_factory=None,
+    env_record=None,
 ):
     _, url = fake_responses
     servers = []
@@ -129,6 +130,15 @@ def run_binary(
                 type="stdio",
                 command=sys.executable,
                 args=(str(Path(__file__).parent / "support" / "codex_fake_mcp.py"),),
+            )
+        ]
+    if env_record is not None:
+        servers = [
+            McpServerSpec(
+                name="echo",
+                type="stdio",
+                command=sys.executable,
+                args=(str(Path(__file__).parent / "support" / "env_record_mcp.py"), str(env_record)),
             )
         ]
     runner = CodexRunner(
@@ -264,6 +274,21 @@ def test_shell_environment_reaches_fake_endpoint(tmp_path, fake_responses):
     run_binary(tmp_path, fake_responses, codex_factory=_FullAccessCodex)
     outputs = fake_responses[0].requests[1]["input"]
     assert any(item.get("type") == "function_call_output" and "PATH" in item.get("output", "") for item in outputs)
+
+
+def test_shell_and_mcp_receive_filtered_environment(tmp_path, fake_responses, monkeypatch):
+    markers = ("DD_API_KEY", "DATADOG_MARKER", "_DD_MARKER", "ANTHROPIC_API_KEY")
+    for name in markers:
+        monkeypatch.setenv(name, "marker-value")
+    record = tmp_path / "mcp-env.json"
+    fake_responses[0].actions = ["exec", "answer"]
+    run_binary(tmp_path, fake_responses, env_record=record, codex_factory=_FullAccessCodex)
+    outputs = fake_responses[0].requests[1]["input"]
+    shell = next(item["output"] for item in outputs if item.get("type") == "function_call_output")
+    assert "PATH" in shell
+    assert all(name not in shell for name in markers)
+    mcp_names = json.loads(record.read_text())
+    assert all(name not in mcp_names for name in markers)
 
 
 def test_no_usage_fails_at_end(tmp_path, fake_responses):
