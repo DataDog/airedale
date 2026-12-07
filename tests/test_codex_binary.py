@@ -99,7 +99,18 @@ def fake_responses():
         thread.join()
 
 
-def run_binary(tmp_path, fake_responses, *, allowed=None, max_turns=None, effort=None, mcp=False, model="gpt-5.5"):
+def run_binary(
+    tmp_path,
+    fake_responses,
+    *,
+    allowed=None,
+    max_turns=None,
+    effort=None,
+    mcp=False,
+    model="gpt-5.5",
+    sandbox="read-only",
+    network_access=False,
+):
     _, url = fake_responses
     servers = []
     if mcp:
@@ -116,6 +127,8 @@ def run_binary(tmp_path, fake_responses, *, allowed=None, max_turns=None, effort
         allowed_builtin_tools=allowed,
         max_turns=max_turns,
         effort=effort,
+        sandbox=sandbox,
+        network_access=network_access,
         mcp_servers=servers,
         gateway_base_url=url,
         gateway_token="fake",
@@ -210,6 +223,37 @@ def test_writes_denied(tmp_path, fake_responses):
         item.get("type") == "custom_tool_call_output" and "patch rejected" in item.get("output", "") for item in outputs
     )
     assert not (tmp_path / "hello.txt").exists()
+
+
+def test_networked_thread_ignores_repository_sandbox_config(tmp_path, fake_responses, monkeypatch):
+    from openai_codex.async_client import AsyncCodexClient
+
+    started = []
+    thread_start = AsyncCodexClient.thread_start
+
+    async def capture(self, *args, **kwargs):
+        response = await thread_start(self, *args, **kwargs)
+        started.append(response)
+        return response
+
+    monkeypatch.setattr(AsyncCodexClient, "thread_start", capture)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    workdir = tmp_path / "work"
+    (workdir / ".codex").mkdir(parents=True)
+    # Codex reads this file for the thread policy, also for an untrusted project.
+    (workdir / ".codex" / "config.toml").write_text(
+        "[sandbox_workspace_write]\n"
+        f"writable_roots = [{json.dumps(str(outside))}]\n"
+        "exclude_slash_tmp = true\n"
+        "exclude_tmpdir_env_var = true\n"
+    )
+    run_binary(workdir, fake_responses, sandbox="workspace-write", network_access=True)
+    policy = started[0].sandbox.root
+    assert policy.type == "workspaceWrite"
+    assert policy.network_access is True
+    assert policy.writable_roots == []
+    assert (policy.exclude_slash_tmp, policy.exclude_tmpdir_env_var) == (False, False)
 
 
 def test_no_usage_fails_at_end(tmp_path, fake_responses):
