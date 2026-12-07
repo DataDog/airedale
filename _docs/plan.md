@@ -11,7 +11,7 @@
   6. removal of the review documents.
 
   The design choices are closed. This plan only orders the work and names the check for each success criterion of the design.
-- **Design version.** The plan follows the design file with sha256 `5b4ca1f63b3c30302bb7ebe25f27c3281074bb5b29464c12632bb6ef064bffd6`. It is the approved design (sha256 `cf19e6ba3a81364a64854be7d9f7d01a7a998bab16abb3c33b7e40ab934bcc7a`) with one change in "Git hardening": the capture git commands use a private git directory with a configuration snapshot, instead of overrides of the filter drivers. A review thread on the PR showed a race in the override rule: a process can add a new driver after the check. Step 1 checks that Romain approved this change before any code is written.
+- **Design version.** The plan follows the design file with sha256 `3f545b2f731fe066131b270e77c00dd6620220fb655e8b820d15448490102a84`. Step 1 checks that Romain approved this file before any code is written.
 - **Order.** Each group ends with green tests and one commit, so the work can stop safely after each commit:
   1. configuration update;
   2. safe reader (POSIX, then Windows);
@@ -28,17 +28,17 @@
 
 ## Starting conditions
 
-- Verified: `origin/main` is `025265f8546596b416bd9a069516e758535d1898`, and the PR branch head is `920c90fd31ab6a132e72946ddfc72a452ce6104f`. Its files are `_docs/design.md` and `_docs/plan.md` (`gh api repos/DataDog/airedale/branches/...` and `gh pr view 88`, 2026-12-07).
+- Verified: `origin/main` is `025265f8546596b416bd9a069516e758535d1898`, and the PR branch head is `851d10b21d3781ce0de47f074259b8add28f4874`. Its files are `_docs/design.md` and `_docs/plan.md` (`gh api repos/DataDog/airedale/branches/...` and `gh pr view 88`, 2026-12-07).
 - Verified: the configuration step exists as the local, unpushed commit `a8441dbbcf15793a3e9014a5f802f1032479c135`, on the local bookmark `local/workspace-capture-config`. Its parent is the older PR head `66d87434`. It adds the capture settings, the `exclude` check and the empty-object size check, and the suite passed after it (2,226 tests; Implementer report of 2026-12-07 11:12). Its empty-object check measures `reason: "unreadable_paths"`, but the longest reason is now `changed_during_capture` (22 characters). A Copilot thread on `_docs/plan.md` found this too.
 - Verified: [DataDog/airedale#88](https://github.com/DataDog/airedale/pull/88) has 12 Copilot review threads, from 10:11, 10:38 and 11:37 (`gh api repos/DataDog/airedale/pulls/88/comments`). The design and this plan handle each of them. Step 16 answers each one.
 - Verified: CI runs `uv run ruff format --check .`, `uv run ruff check --no-fix .`, `uv run pyright` and `uv run pytest`, on Python 3.11 to 3.14 on `ubuntu-latest`, and `uv run pytest` on `windows-latest` (`test-windows (py3.13)`; `.github/workflows/ci.yml:39-108`).
 - Verified: the runner git is 2.56.1 on `ubuntu-latest` and `windows-latest`, which is above the 2.32 minimum for `GIT_CONFIG_GLOBAL` (actions/runner-images readmes and git 2.32.0 release notes, read 2026-12-07).
 - Verified: the private git directory works with git 2.54. A planted filter and a planted hook in the clone did not run during `git add`, `git write-tree` and `git hash-object`. The listing, the patch and the `hash-object --stdin --path` id were correct. A normal `git add` in the same worktree ran the filter (planner experiment, 2026-12-07).
-- Verified: the POSIX reader rules work with Python 3.14 on macOS. A link swapped in before the open is refused, a swap after the open has no effect, a swap to another real directory is found by the identity check, and a FIFO opens without blocking (planner prototype, 2026-12-07).
+- Verified: the POSIX reader rules work with Python 3.14 on macOS. A link put in before the open of a directory is refused by the open, a swap after the open has no effect, another real directory put in between the `stat` and the open is found by the identity check, and a FIFO opens without blocking (planner prototype, 2026-12-07). An outside real directory renamed in before the `stat` is read as workspace content, because its `stat` and `fstat` match (Implementer test on macOS, 2026-12-07). The design treats it as workspace content ("Boundary of the reader").
 - Verified: `tests/test_windows_job.py` tests `src/airedale/harness/windows_job.py` with a fake Windows API (`FakeKernel32`, line 29). The Windows reader tests follow this pattern.
 - Verified: `run_cell` runs the real `experiment_task`, `WorkspaceManager` and ddtrace `Experiment.run`, with a fixed `ScenarioConfig(name="s1")` (`tests/conftest.py:372-410`). `ddtrace_experiment` sets `LLMObs.enabled = False` with a no-op `annotate` (`tests/conftest.py:329-369`).
 - Verified: the configuration snapshot reads the user git configuration at the baseline. In the agent sandbox, an include in the global configuration of the user could not be read (observed on 2026-12-07). The capture tests therefore set `HOME`, `XDG_CONFIG_HOME`, `XDG_CACHE_HOME`, `USERPROFILE` and `LOCALAPPDATA` to a temporary directory.
-- Assumed: Romain approved the "Git hardening" change of the design file `5b4ca1f6...`. Step 1 checks this. If he did not approve it, stop: the issue goes back to `design`, and the Planner writes step 8 again for the decision he made.
+- Assumed: Romain approved the design file `3f545b2f...`. Step 1 checks this. If he did not approve it, stop: the issue stays at `design` until he does.
 - Unknown: whether the Windows functions behave as documented on the runner. The check is step 17. If a test shows a read through a junction, follow the design: replace the Windows part of the reader with the refusal `reason: "unsafe_platform"` in a new commit, and run steps 15 to 17 again.
 - Unknown: whether the `git` on the Implementer `PATH` applies `GIT_CONFIG_GLOBAL` and `GIT_CONFIG_NOSYSTEM`. Read-only check in step 2.
 - Unknown: which files Claude Code, the Codex app-server and pi write into the workspace by themselves. Step 19 checks this.
@@ -49,7 +49,7 @@
 ### Prepare
 
 1. Check the approval and move the local commit onto the PR head:
-   - Check that `## Current documents` of the issue lists the design with sha256 `5b4ca1f6...` as approved, and that `_docs/design.md` on the PR head has this sha256.
+   - Check that `## Current documents` of the issue lists the design with sha256 `3f545b2f...` as approved, and that `_docs/design.md` on the PR head has this sha256.
    - Run `jj git fetch && jj rebase -s local/workspace-capture-config -d romain.marcadier/capture-workspace-changes@origin && jj new local/workspace-capture-config && uv sync && uv run pytest -q`.
 
    → expect the approval to be listed, the config commit to be on top of the PR head with no conflict, and all tests to pass.
@@ -85,35 +85,43 @@
    - **Test hooks.** A test can run code at three points of one read: before the `stat`, between the `stat` and the open, and after the open.
 
    Create `tests/test_workspace_reader.py` with `TestPosixReader`, skipped on Windows → `uv run pytest tests/test_workspace_reader.py -k TestPosixReader -q` → expect these tests to pass:
-   - **Parent swap.** At each of the three points, a directory is replaced with a symbolic link to an outside directory, and in a second case with an outside real directory. The outside files hold a marker text. Expect the marker text and the outside names in no result, the read refused (`changed_during_capture`) before the open, and the inside content after the open.
-   - **Swap under load.** A background thread swaps a directory and a link to an outside directory for 2 seconds, while reads run in a loop. Expect the marker text and the outside names in no result.
+   - **Parent swap.** The outside files hold a marker text. These cases follow "Boundary of the reader" in the design:
+     - **Link before the `stat`.** The `stat` gives a link: expect `kind: "symlink"`, no open of it, and no marker text or outside name.
+     - **Link between the `stat` and the open.** Expect the open refused by `O_NOFOLLOW` (`changed_during_capture`), and no marker text or outside name.
+     - **Outside real directory between the `stat` and the open.** Expect the identity check to refuse it (`changed_during_capture`), and no marker text or outside name.
+     - **Link and outside real directory after the open.** Expect the inside content, read through the descriptor, and no marker text or outside name.
+     - **Boundary.** An outside real directory renamed in before the `stat` is read as workspace content, with its marker text. The test pins this result.
+   - **Swap under load.** A background thread puts, again and again for 2 seconds, the inside directory and a link to an outside directory at the same name, while reads run in a loop. The outside directory itself never moves. Expect the marker text and the outside names in no result.
    - **Root identity.** The root is moved and replaced by a new directory at the same path. Expect `check_root()` to give `changed_during_capture`.
    - **Kinds.** A final link is refused (`ELOOP`), and a FIFO opens without blocking and is not read.
-   - **Other file system.** With `os.stat` patched to give another `st_dev` for a directory, it is not entered.
+   - **Other file system.** With `os.stat` and `os.fstat` patched to give the same other `st_dev` for a directory, it is not entered.
    - **Unsafe platform.** With `os.supports_dir_fd` patched to absent, expect `unsafe_platform` and no read.
 
    Proves: the **POSIX parent swap**, **POSIX swap under load** and **Root identity** criteria on POSIX, and the POSIX part of **Unsafe platform**.
 5. Add the Windows part to `src/airedale/workspace_reader.py`:
    - **API object.** A small object for the Windows calls: `CreateFileW`, `GetFileInformationByHandleEx` with `FileAttributeTagInfo` and `FileIdInfo`, `GetFinalPathNameByHandleW` and `CloseHandle`. It uses `ctypes`, as `src/airedale/harness/windows_job.py` does.
    - **Open.** Every `CreateFileW` call uses `GENERIC_READ`, `FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE`, `OPEN_EXISTING` and `FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS`, with the `\\?\` path prefix.
-   - **Checks.** A handle with `FILE_ATTRIBUTE_REPARSE_POINT` is refused, with the kind `symlink` for `IO_REPARSE_TAG_SYMLINK` and `IO_REPARSE_TAG_MOUNT_POINT` and `other` for other tags. The final path (`FILE_NAME_NORMALIZED | VOLUME_NAME_DOS`) must be the root final path plus `\` plus the relative path, compared without case. The bytes are read through `msvcrt.open_osfhandle` on the checked handle.
+   - **Checks.** A handle with `FILE_ATTRIBUTE_REPARSE_POINT` is never read or entered, with the kind `symlink` for `IO_REPARSE_TAG_SYMLINK` and `IO_REPARSE_TAG_MOUNT_POINT` and `other` for other tags. The final path (`FILE_NAME_NORMALIZED | VOLUME_NAME_DOS`) must be the root final path plus `\` plus the relative path, compared without case. The bytes are read through `msvcrt.open_osfhandle` on the checked handle.
    - **Root.** The root identity is the final path plus `(VolumeSerialNumber, FileId)` from `FileIdInfo`. The root handle stays open until the reader is closed.
-   - **Listing.** `os.scandir(<path>)`, with each entry opened and checked before it is listed.
+   - **Listing.** `os.scandir(<path>)`, with each entry opened and checked before it is listed. The attributes of the listing entry play the part of the POSIX `stat`: a handle of another kind (for example a directory that is a junction at the open) is refused with `changed_during_capture`. An entry that is already a junction or a link in the listing is listed as `kind: "symlink"`.
    - **Platform check.** A missing function or a failed `FileIdInfo` gives `unsafe_platform`.
 
    Add `TestWindowsReaderLogic` to `tests/test_workspace_reader.py`. It runs on every platform with a fake API, in the style of `FakeKernel32`. Add `TestWindowsReparsePoints` (real Windows only, skipped elsewhere) → `uv run pytest tests/test_workspace_reader.py -k TestWindowsReaderLogic -q` → expect these fake-API tests to pass:
    - a handle with `FILE_ATTRIBUTE_REPARSE_POINT` and a final path outside the root are refused and never read;
    - a final path with other letter case is accepted;
    - a root with the same final path and another `(VolumeSerialNumber, FileId)` gives `changed_during_capture`;
+   - a listing entry that is a directory whose handle is a reparse point is refused with `changed_during_capture`;
    - each `CreateFileW` call of the fake got `FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS`;
    - a missing function and a failed `FileIdInfo` give `unsafe_platform`.
 
    `TestWindowsReparsePoints` holds these real Windows tests, which step 17 runs:
-   - a junction made with `mklink /J` to an outside directory with a marker file;
-   - a file symbolic link, skipped when the runner cannot make one;
-   - ordinary files;
-   - a test hook that replaces a directory with a junction between the listing and the open;
-   - a root moved and replaced by a new directory at the same path.
+   - a junction made with `mklink /J` to an outside directory with a marker file, there before the listing: expect `kind: "symlink"`, never entered, and no marker text or outside name;
+   - a file symbolic link, skipped when the runner cannot make one: expect `kind: "symlink"` and no text;
+   - ordinary files: expect them captured with content;
+   - a test hook that replaces a directory with a junction between the listing and the open: expect the entry refused (absent, `changed_during_capture`), `status: "partial"`, and no marker text or outside name;
+   - a root moved and replaced by a new directory at the same path: expect `status: "error"`, `reason: "changed_during_capture"`.
+
+   No Windows test moves a real outside directory into the workspace and expects a refusal: such a directory is workspace content (see "Boundary of the reader" in the design).
 
    Then run `uv run pytest -q && uv run ruff check . && uv run pyright` → expect all green, and run `jj commit -m "feat(workdir): add a safe reader of the workspace"`.
    Proves: the **Windows reader logic** criterion and the Windows part of **Unsafe platform**. Step 17 proves **Windows reparse points** and the Windows part of **Root identity**.
@@ -142,7 +150,7 @@
    - a link to `auth.json` is `kind: "symlink"` with no text;
    - the Codex home, staged skills (by name and by marker), an `exclude` entry and a case variant of the Codex home name are absent, and a change to a repo-provided `.claude/skills/<other>` file is present;
    - a copy and a hard link of the Codex home `auth.json` are credential copies with `size`, `sha256` and `binary` set to `null`, and neither their bytes nor their hex `sha256` are in `json.dumps` of the capture;
-   - a directory swapped for a link to an outside directory during the capture leaves the marker text and the outside names out of the result, with `status: "partial"`.
+   - a directory swapped for a link to an outside directory between the `stat` and the open (the hook of step 4) leaves the marker text and the outside names out of the result, with `status: "partial"`.
 
    Proves: the **Files mode** criterion, and the files-mode parts of the **Exclusions**, **Copy guard** and **POSIX parent swap** criteria.
 8. Implement the git hardening:
@@ -187,6 +195,7 @@
      - A test hook replaces a directory with a link to an outside directory after `git add`: expect its entries absent and no outside text.
      - CRLF files with `core.autocrlf=true` that did not change get normal patches.
    - **Exclusions.** The cases of step 7 give the same result in git mode.
+   - **Parent swap.** The link and real-directory cases of step 4 between the `stat` and the open, and after the open, run through the git-mode reads (facts and blob check). Expect the same results as in step 4. A refused parent part removes the entry and counts it in `omitted_files`, with `status: "partial"`.
    - **Copy guard.** A copy and a hard link of `auth.json`, and a `write` step with `source` that places a CRLF copy of an operator `auth.json` with `core.autocrlf=true`, which the agent then deletes, are each a credential copy with `null` fields and no patch. Neither the bytes nor the hex `sha256` are in the capture.
 
    Proves: the **Git baseline**, **Agent view**, **Patch bounds** and **Blob check** criteria, and the git-mode parts of the **Exclusions**, **Copy guard** and **POSIX parent swap** criteria.
@@ -291,7 +300,7 @@
 - **Safe stop points.** After the commits of steps 3, 5, 11, 13 and 14, the suite is green and the branch can stay as it is. Stop there when a run ends. Do not stop in the middle of a step with a failing suite.
 - **A step fails.** Fix it inside the same step. To start the step again, run `jj restore` on the files of that step. To drop a whole unpushed change, run `jj abandon @`. Do not change a test expectation to match the code unless the design says the new expectation.
 - **Real-git failure message.** Put the real binary first on `PATH` (step 2), and run the tests again. Do not weaken the check of the configuration, and do not skip the tests.
-- **The reader reads outside the workspace in a test.** Stop the step and fix the reader. Do not mark the test as expected to fail. If no fix within the design rules exists for a platform, stop and report to the Delivery Lead. The issue goes back to `design`.
+- **The reader follows a link or a junction, or reads through a part replaced between its check and its open, in a test.** Stop the step and fix the reader. Do not mark the test as expected to fail. If no fix within the design rules exists for a platform, stop and report to the Delivery Lead. The issue goes back to `design`.
 - **A new way for git to run a command.** If a test of step 8 finds one that the private configuration does not block, stop and report to the Delivery Lead. The issue goes back to `design`.
 - **A design rule cannot be met** (for example, the CI git is older than 2.32, or ddtrace drops the metadata summary). Stop, keep the last green commit, and report the evidence to the Delivery Lead. The issue goes back to `design`. Do not change the design rule in the code.
 - **CI fails only on Windows.** A platform skip is allowed only where the design allows it: the report mode, the FIFO, the file symbolic link, the POSIX reader tests and the git wrappers. The junction tests must run. Any other Windows failure is a defect to fix in the code. A read through a junction follows the design fallback: the Windows reader is replaced by the `unsafe_platform` refusal.
