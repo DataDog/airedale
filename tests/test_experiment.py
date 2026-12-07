@@ -24,6 +24,21 @@ from airedale.types import ModelSpec
 # ---------------------------------------------------------------------------
 
 
+def test_missing_launcher_fails_before_observability(monkeypatch):
+    config = ExperimentConfig(
+        project="p",
+        models=("anthropic/claude-sonnet-4-6",),
+        scenarios=(ScenarioConfig(name="s"),),
+        tasks=(TaskConfig(id="t", prompt="p", criteria=("c",)),),
+    )
+    monkeypatch.setattr(exp, "find_launcher", lambda: None)
+    monkeypatch.setattr(exp, "enable_llmobs", lambda *args, **kwargs: pytest.fail("observability started"))
+    monkeypatch.setattr(exp, "create_runner", lambda *args, **kwargs: pytest.fail("runner started"))
+    assert asyncio.run(exp.run_experiments(config, gateway=None, dry_run=True)) == []
+    with pytest.raises(RuntimeError, match="agent environment launcher not found"):
+        asyncio.run(exp.run_experiments(config, gateway=None))
+
+
 def test_gateway_set_conflict_is_checked_on_dry_run():
     from airedale.config.experiment import EnvConfig
     from airedale.config.gateway import GatewayConfig, ProviderGatewayConfig

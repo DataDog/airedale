@@ -6,9 +6,13 @@
 
 from __future__ import annotations
 
+import importlib.metadata
 import json
 import os
+import sys
+import sysconfig
 from dataclasses import dataclass
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -162,6 +166,34 @@ def resolve(
     keep.update(identity(name, windows=windows) for name in runtime_names)
     removed = {identity(name, windows=windows) for name in parent} - env.keys() - keep
     return ResolvedEnv(env, rules, tuple(sorted(keep)), EnvReport(tuple(sorted(env)), tuple(sorted(removed))))
+
+
+def find_launcher(*, windows: bool | None = None) -> tuple[Path, str] | None:
+    windows = os.name == "nt" if windows is None else windows
+    filename = "airedale-env-launcher.exe" if windows else "airedale-env-launcher"
+    try:
+        files = importlib.metadata.distribution("airedale").files or ()
+        for entry in files:
+            if entry.name.lower() == filename.lower():
+                candidate = Path(entry.locate())
+                if candidate.is_file():
+                    return candidate.resolve(), "distribution"
+    except importlib.metadata.PackageNotFoundError:
+        pass
+    candidates = [(Path(sys.executable).parent / filename, "executable")]
+    scripts = sysconfig.get_path("scripts")
+    if scripts:
+        candidates.append((Path(scripts) / filename, "scripts"))
+    try:
+        user_scripts = sysconfig.get_path("scripts", scheme="nt_user" if windows else "posix_user")
+    except KeyError:
+        user_scripts = None
+    if user_scripts:
+        candidates.append((Path(user_scripts) / filename, "user"))
+    for candidate, source in candidates:
+        if candidate.is_file():
+            return candidate.resolve(), source
+    return None
 
 
 def launch_spec(*, version: str, target: Sequence[str], keep: Sequence[str], rules: EnvRules) -> str:

@@ -136,6 +136,38 @@ def test_windows_attach_failure_stops_process(monkeypatch, capsys):
     assert "Windows process error" in capsys.readouterr().err
 
 
+def test_real_launcher_lookup():
+    from airedale.agent_env import find_launcher
+
+    result = find_launcher()
+    assert result is not None
+    path, source = result
+    assert source == "distribution"
+    assert path == LAUNCHER.resolve()
+
+
+def test_launcher_lookup_order(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from airedale import agent_env
+
+    filename = "airedale-env-launcher.exe" if os.name == "nt" else "airedale-env-launcher"
+    paths = [tmp_path / name / filename for name in ("dist", "bin", "scripts", "user")]
+    for path in paths:
+        path.parent.mkdir()
+        path.touch()
+    entry = SimpleNamespace(name=filename, locate=lambda: paths[0])
+    monkeypatch.setattr(agent_env.importlib.metadata, "distribution", lambda name: SimpleNamespace(files=[entry]))
+    monkeypatch.setattr(agent_env.sys, "executable", str(paths[1].parent / "python"))
+    monkeypatch.setattr(
+        agent_env.sysconfig, "get_path", lambda name, scheme=None: str(paths[3 if scheme else 2].parent)
+    )
+    for path, source in zip(paths, ("distribution", "executable", "scripts", "user"), strict=True):
+        assert agent_env.find_launcher() == (path.resolve(), source)
+        path.unlink()
+    assert agent_env.find_launcher() is None
+
+
 @pytest.mark.parametrize("raw", [None, "{", '{"version":"wrong"}'])
 def test_invalid_spec_fails_closed(raw):
     env = base_env()

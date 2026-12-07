@@ -28,9 +28,16 @@ from typing import TYPE_CHECKING, Any
 from ddtrace.llmobs import LLMObs
 
 from airedale import dataset as dataset_module
+from airedale.agent_env import find_launcher
 from airedale.config import ConfigError
 from airedale.config.experiment import HARNESS_NATIVE
-from airedale.harness import check_cell_for_codex, check_scenario_for_pi, create_runner, mcp_system_prompt
+from airedale.harness import (
+    check_cell_for_codex,
+    check_scenario_for_pi,
+    create_runner,
+    mcp_system_prompt,
+    runner_engine,
+)
 from airedale.mcp import McpServerSpec, managed_servers
 from airedale.observability import enable_llmobs
 from airedale.progress import ProgressReporter
@@ -223,6 +230,12 @@ async def run_experiments(
 
     if not matrix:
         return []
+
+    if (
+        any(runner_engine(model, scenario) in ("claude", "codex") for model, scenario, _ in matrix)
+        and find_launcher() is None
+    ):
+        raise RuntimeError("agent environment launcher not found")
 
     effective_runs = runs if runs is not None else config.runs
     effective_judge_model = judge_model or config.judge_model
