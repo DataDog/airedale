@@ -512,9 +512,10 @@ Notes:
   can still pass under the default rules. A gateway credential goes to pi in
   its private `models.json`; a native provider key can pass when no gateway
   credential is used. A stdio MCP server can receive an explicitly allowed
-  Datadog name, but `$NAME` in an MCP `env` value is not expanded, and literal
-  MCP `env` values go to experiment metadata. The MCP tool-list probe uses the
-  MCP SDK defaults and the server's own `env`, not the scenario rules.
+  Datadog name, but `$NAME` in an MCP `env` value is not expanded. Experiment
+  metadata records MCP `env` names with `<set>` in place of each value. The
+  MCP tool-list probe uses the MCP SDK defaults and the server's own `env`, not
+  the scenario rules.
   The task prompt goes to pi on stdin, so a prompt
   that starts with `@` is not read as a file.
 
