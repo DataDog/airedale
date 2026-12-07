@@ -136,7 +136,7 @@ env = { FOO = "bar" }
 tool_names = ["do_thing"]
 
 # Optional defaults applied to every scenario unless the scenario sets the same
-# field. A scenario that sets a field overrides the default ENTIRELY (no merge).
+# field. A scenario replaces each field entirely. The env keys fall back separately.
 [defaults]
 max_turns = 64          # outer agent loop cap (each engine counts it in its own way)
 effort = "medium"       # reasoning effort checked and sent by each engine
@@ -207,8 +207,12 @@ Notes:
 - `harness` (scenario or `[defaults]`): `"native"` (default; engine selected
   from the model provider) or `"pi"`. Any other value is a `ConfigError`.
 - `[defaults]` may set `harness`, `max_turns`, `timeout_seconds`, `effort`, `system_prompt`, `skills`,
-  `allowed_builtin_tools`, and `mcp_servers`. When a scenario sets one of these,
-  its value replaces the default **entirely** — lists/tables are never merged.
+  `allowed_builtin_tools`, `mcp_servers`, and `env`. A scenario value replaces
+  the matching default entirely. For `env`, `allow`, `deny`, and `set` each
+  fall back separately; their lists or tables are not merged. Agent CLI and
+  child shell environments use these rules, but managed HTTP MCP servers and
+  Airedale's own helpers do not. The filter is not an OS sandbox: trust the
+  evaluated repo and model commands.
 - `system_prompt` is optional on both scenarios and `[defaults]`; when present it
   is appended to the base system prompt.
 - Tasks are a table keyed by id (`[tasks.<id>]`), not an array of tables. The id

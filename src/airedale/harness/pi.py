@@ -54,27 +54,13 @@ files of a cloned repo load, like ``.claude/`` for Claude). ``PI_OFFLINE`` stops
 model-catalog refreshes, so each run uses the catalog bundled with the
 installed pi. ``PI_*`` session variables of a parent pi process are removed.
 
-The pi process gets no Datadog variable from the operator: every ``DD_*``,
-``DATADOG_*`` and ``_DD_*`` variable is removed, except the names in
-``PI_DATADOG_ENV_ALLOWLIST`` (empty: pi needs none). The operator sets these
-for the airedale process only (LLMObs). They hold credentials (``DD_API_KEY``,
-``DD_APP_KEY``, keys inside values such as ``DD_ADDITIONAL_ENDPOINTS``, proxy
-URLs with a password, ...) and settings that would make Datadog-instrumented
-repo code under test report to the operator's account. A denylist of
-credential names cannot be complete, so the filter is an allowlist. Without
-it, pi, its ``bash`` tool, stdio MCP servers and repo code that pi loads
-(``--approve``) get them in their environment. This is not a sandbox: repo
-code runs as the same OS user, so only evaluate trusted repositories. Only
-the variables above are removed: a Datadog key stored under another name
-(for example in ``OTEL_EXPORTER_OTLP_HEADERS``) still reaches pi. A
-gateway credential that ``gateway.toml`` names explicitly (``api_key_env``)
-goes to pi in ``models.json`` only: the variable with that name, and the
-``api_key_env`` variables of the other gateway providers, are removed from the
-pi environment (see ``PiRunner._dropped_gateway_envs``). Of the provider key
-variables (``ANTHROPIC_API_KEY``, ``OPENAI_API_KEY``), pi gets only the one of
-the evaluated provider, and only when ``models.json`` holds no token (see
-``PiRunner._dropped_provider_key_envs``). A stdio MCP server that
-used an inherited Datadog variable (for example ``DD_API_KEY``) does not get it any more.
+Pi uses the shared scenario environment rules. The Datadog prefixes ``DD_``,
+``DATADOG_`` and ``_DD_`` are denied unless ``allow`` names a variable exactly.
+Unused provider credentials and gateway key names are removed. A gateway
+credential goes to pi in ``models.json``; a native provider credential can
+pass when no gateway credential is used. Other names pass by default, so a
+secret under another name can still reach pi. This is not a sandbox: repo
+code runs as the same OS user, so only evaluate trusted repositories.
 
 Gateway and model details
 -------------------------
