@@ -504,6 +504,29 @@ class TestCodexEffortRefusedBeforeStart:
         assert "unsupported Codex effort 'bogus'" in str(error.value)
         assert calls == []
 
+    @pytest.mark.parametrize(
+        ("sandbox", "network", "message"),
+        [
+            ("full-access", False, "unsupported Codex sandbox 'full-access'"),
+            ("read-only", True, "requires the 'workspace-write' sandbox"),
+        ],
+    )
+    def test_dry_run_refuses_invalid_sandbox(self, capsys, sandbox, network, message):
+        from airedale.experiment import run_experiments
+
+        scenario = ScenarioConfig(name="s", codex_sandbox=sandbox, codex_network_access=network)
+        config = self._config(["openai/gpt-5.5"], scenario)
+        with pytest.raises(ConfigError, match=message):
+            asyncio.run(run_experiments(config, gateway=None, dry_run=True))
+        assert "Matrix:" not in capsys.readouterr().out
+
+    def test_invalid_sandbox_ignored_outside_codex(self):
+        from airedale.experiment import run_experiments
+
+        scenario = ScenarioConfig(name="s", codex_sandbox="full-access")
+        config = self._config(["anthropic/claude-sonnet-4-6"], scenario)
+        assert asyncio.run(run_experiments(config, gateway=None, dry_run=True)) == []
+
     def test_dry_run_refuses_unsupported_effort(self, capsys):
         from airedale.experiment import run_experiments
 

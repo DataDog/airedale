@@ -28,7 +28,7 @@ from airedale.harness.base import (
     ProgressCallback,
 )
 from airedale.harness.claude import ClaudeRunner
-from airedale.harness.codex import CodexRunner, codex_effort
+from airedale.harness.codex import CodexRunner, codex_effort, codex_sandbox_plan
 from airedale.harness.pi import PiRunner
 from airedale.mcp import McpServerSpec, discover_claude_project_mcp_servers
 
@@ -175,6 +175,7 @@ def check_cell_for_codex(model: ModelSpec, scenario: ScenarioConfig) -> None:
         return
     try:
         codex_effort(scenario.effort)
+        codex_sandbox_plan(scenario.codex_sandbox, network_access=scenario.codex_network_access)
     except ValueError as error:
         raise ConfigError(
             f"Scenario '{scenario.name}' cannot run with Codex for model '{model.label}': {error}"
