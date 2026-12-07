@@ -149,12 +149,12 @@ from airedale.harness.pi_spans import (
     message_text,
     tool_result_text,
 )
-from airedale.harness.windows_job import WindowsJob
 from airedale.mcp import pi_literal, pi_possible_tool_name_collisions
 from airedale.pi_mcp import discover_pi_project_mcp_servers, merge_project_mcp_config, validate_server_config
 from airedale.private_report import PI_OUTPUT_DIR_ENV, open_private_report  # noqa: F401 - the old import path
 from airedale.skills import pi_skill_dirs
 from airedale.types import ModelSpec, UsageMetrics, is_valid_pi_usage
+from airedale.windows_job import WindowsJob
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Mapping
