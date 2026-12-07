@@ -163,7 +163,14 @@ class CodexSandboxPlan:
 
 
 def codex_sandbox_plan(sandbox: str, *, network_access: bool) -> CodexSandboxPlan:
-    """Map the scenario sandbox settings to the thread, the turn and the Codex config."""
+    """Keep the network switch of the thread when the turn starts.
+
+    The SDK turn preset always sends `networkAccess: false`, and a turn policy
+    replaces the thread policy for this turn and the next ones. So without
+    network access the turn repeats the preset (as before this setting existed),
+    and with network access the thread gets the switch from the Codex config and
+    the turn sends no sandbox.
+    """
     preset = CODEX_SANDBOX_PRESETS.get(sandbox)
     if preset is None:
         raise ValueError(f"unsupported Codex sandbox '{sandbox}' (expected one of: {', '.join(CODEX_SANDBOX_PRESETS)})")
@@ -173,9 +180,6 @@ def codex_sandbox_plan(sandbox: str, *, network_access: bool) -> CodexSandboxPla
         raise ValueError(
             f"Codex network access requires the '{CODEX_SANDBOX_WORKSPACE_WRITE}' sandbox, not '{sandbox}'"
         )
-    # The thread takes the network switch from the config. The SDK turn preset
-    # always sends `networkAccess: false`, and a turn policy replaces the thread
-    # policy for this and later turns, so the turn must not repeat the preset.
     return CodexSandboxPlan(thread_sandbox=preset, turn_sandbox=None, config_overrides=CODEX_NETWORK_ACCESS_OVERRIDES)
 
 
