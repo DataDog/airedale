@@ -137,6 +137,8 @@ def create_runner(
         skills=skills,
         max_turns=scenario.max_turns,
         effort=scenario.effort,
+        sandbox=scenario.codex_sandbox,
+        network_access=scenario.codex_network_access,
         cwd=cwd,
         gateway_base_url=resolved.base_url,
         gateway_token=resolved.bearer_token or resolved.api_key,

@@ -25,6 +25,10 @@ reconstructed from that aggregate rather than from per-model-call events.
 Codex uses scenario effort, a model-request cap, and supported built-in tool
 controls. The cap requires usage in each model response.
 
+The scenario ``codex_sandbox`` selects the Codex sandbox (default
+``read-only``); ``codex_network_access`` turns on network access for the
+``workspace-write`` sandbox (see ``codex_sandbox_plan``).
+
 MCP servers are wired through ``CodexConfig(config_overrides=...)`` rendered by
 ``McpServerSpec.to_codex_config_overrides``; distributed-tracing headers from
 ``current_trace_headers()`` are merged into the per-server ``http_headers``
@@ -63,6 +67,11 @@ from openai_codex import ApprovalMode, AsyncCodex, CodexConfig, Sandbox
 from openai_codex.errors import CodexError, InvalidRequestError
 from openai_codex.types import ReasoningEffort
 
+from airedale.config.experiment import (
+    CODEX_SANDBOX_DANGER_FULL_ACCESS,
+    CODEX_SANDBOX_READ_ONLY,
+    CODEX_SANDBOX_WORKSPACE_WRITE,
+)
 from airedale.harness.base import (
     AgentOutputSegment,
     AgentRunResult,
@@ -126,6 +135,39 @@ def codex_effort(effort: str | None) -> ReasoningEffort | None:
     if effort not in CODEX_EFFORTS:
         raise ValueError(f"unsupported Codex effort '{effort}' (expected one of: {', '.join(CODEX_EFFORTS)})")
     return ReasoningEffort(effort)
+
+
+# Scenario ``codex_sandbox`` names (the Codex CLI's sandbox modes) to SDK presets.
+CODEX_SANDBOX_PRESETS: dict[str, Sandbox] = {
+    CODEX_SANDBOX_READ_ONLY: Sandbox.read_only,
+    CODEX_SANDBOX_WORKSPACE_WRITE: Sandbox.workspace_write,
+    CODEX_SANDBOX_DANGER_FULL_ACCESS: Sandbox.full_access,
+}
+CODEX_NETWORK_ACCESS_OVERRIDE = "sandbox_workspace_write.network_access=true"
+
+
+@dataclass(frozen=True)
+class CodexSandboxPlan:
+    thread_sandbox: Sandbox
+    turn_sandbox: Sandbox | None
+    config_overrides: tuple[str, ...]
+
+
+def codex_sandbox_plan(sandbox: str, *, network_access: bool) -> CodexSandboxPlan:
+    """Map the scenario sandbox settings to the thread, the turn and the Codex config."""
+    preset = CODEX_SANDBOX_PRESETS.get(sandbox)
+    if preset is None:
+        raise ValueError(f"unsupported Codex sandbox '{sandbox}' (expected one of: {', '.join(CODEX_SANDBOX_PRESETS)})")
+    if not network_access:
+        return CodexSandboxPlan(thread_sandbox=preset, turn_sandbox=preset, config_overrides=())
+    if sandbox != CODEX_SANDBOX_WORKSPACE_WRITE:
+        raise ValueError(
+            f"Codex network access requires the '{CODEX_SANDBOX_WORKSPACE_WRITE}' sandbox, not '{sandbox}'"
+        )
+    # The thread takes the network switch from the config. The SDK turn preset
+    # always sends `networkAccess: false`, and a turn policy replaces the thread
+    # policy for this and later turns, so the turn must not repeat the preset.
+    return CodexSandboxPlan(thread_sandbox=preset, turn_sandbox=None, config_overrides=(CODEX_NETWORK_ACCESS_OVERRIDE,))
 
 
 @dataclass(frozen=True)
@@ -260,6 +302,8 @@ class CodexRunner(DecoratorSpanAgentRunner):
         skills: Iterable[str] = (),
         max_turns: int | None = None,
         effort: str | None = None,
+        sandbox: str = CODEX_SANDBOX_READ_ONLY,
+        network_access: bool = False,
         gateway_base_url: str | None = None,
         gateway_token: str | None = None,
         gateway_headers: Mapping[str, str] | None = None,
@@ -273,6 +317,8 @@ class CodexRunner(DecoratorSpanAgentRunner):
             max_turns=max_turns,
             effort=effort,
         )
+        self.sandbox = sandbox
+        self.network_access = network_access
         self.gateway_base_url = gateway_base_url
         self.gateway_token = gateway_token
         self.gateway_headers = dict(gateway_headers or {})
@@ -280,10 +326,14 @@ class CodexRunner(DecoratorSpanAgentRunner):
 
     def _check_before_probe(self, trace_headers: Mapping[str, str]) -> None:
         codex_effort(self.effort)
+        codex_sandbox_plan(self.sandbox, network_access=self.network_access)
 
     def _run_metadata(self) -> dict[str, Any]:
         plan = codex_tool_plan(self.allowed_builtin_tools, has_mcp_servers=bool(self.mcp_servers))
         metadata: dict[str, Any] = {"effort": self.effort} if self.effort is not None else {}
+        metadata["codex_sandbox"] = self.sandbox
+        if self.network_access:
+            metadata["codex_network_access"] = True
         if plan.unremovable:
             metadata["codex_unremovable_builtin_tools"] = list(plan.unremovable)
         if plan.ignored:
@@ -307,9 +357,11 @@ class CodexRunner(DecoratorSpanAgentRunner):
         plan = codex_tool_plan(self.allowed_builtin_tools, has_mcp_servers=bool(self.mcp_servers))
         if plan.ignored:
             logger.warning("Codex ignores built-in tool names: %s", ", ".join(plan.ignored))
+        sandbox = codex_sandbox_plan(self.sandbox, network_access=self.network_access)
         overrides = _codex_mcp_config_overrides(self.mcp_servers, trace_headers)
         overrides.extend(self._gateway_config_overrides())
         overrides.extend(plan.config_overrides)
+        overrides.extend(sandbox.config_overrides)
         config = CodexConfig(config_overrides=tuple(overrides), cwd=self.cwd, env=self._codex_env())
         thread_config: JsonObject | None = {"skill_approval": True} if skill_names else None
         async with self._codex_factory(config) as codex:
@@ -320,17 +372,18 @@ class CodexRunner(DecoratorSpanAgentRunner):
                 developer_instructions=system_prompt,
                 ephemeral=True,
                 model=model.name,
-                sandbox=Sandbox.read_only,
+                sandbox=sandbox.thread_sandbox,
             )
             await _notify(progress, f"{SDK_NAME}/{model.label}: thread {getattr(thread, 'id', '<unknown>')}")
             effort = codex_effort(self.effort)
             turn_kwargs: dict[str, Any] = {"effort": effort} if effort is not None else {}
+            if sandbox.turn_sandbox is not None:
+                turn_kwargs["sandbox"] = sandbox.turn_sandbox
             handle = await thread.turn(
                 user_prompt,
                 approval_mode=plan.approval_mode,
                 cwd=self.cwd,
                 model=model.name,
-                sandbox=Sandbox.read_only,
                 **turn_kwargs,
             )
             result = await read_codex_turn(handle, max_turns=self.max_turns, drain_seconds=INTERRUPT_DRAIN_SECONDS)

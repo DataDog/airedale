@@ -145,6 +145,8 @@ effort = "medium"       # reasoning effort checked and sent by each engine
 # skills = ["apm"]
 # allowed_builtin_tools = ["Read", "Grep", "Glob"]
 # mcp_servers = ["apm"]
+# codex_sandbox = "read-only"         # Codex only; "read-only" (default) | "workspace-write" | "danger-full-access"
+# codex_network_access = false        # Codex only; true requires codex_sandbox = "workspace-write"
 # A default workdir is also allowed; a scenario setting its own [scenarios.X.workdir]
 # replaces it entirely (no merge).
 # [defaults.workdir]
@@ -163,6 +165,8 @@ skills = ["apm"]                      # optional; names from the [skills] regist
 mcp_servers = ["apm"]                 # names from the [mcp_servers.<name>] registry
 max_turns = 64                        # optional per-scenario override
 effort = "medium"                     # optional per-scenario override
+# codex_sandbox = "workspace-write"   # optional per-scenario override (Codex only)
+# codex_network_access = true         # optional per-scenario override (Codex only)
 
 # --- Working directory: where the agent runs (optional) ------------------
 # Without a `workdir` the cell runs in a fresh empty temp dir (hermetic
@@ -207,7 +211,7 @@ Notes:
 - `harness` (scenario or `[defaults]`): `"native"` (default; engine selected
   from the model provider) or `"pi"`. Any other value is a `ConfigError`.
 - `[defaults]` may set `harness`, `max_turns`, `timeout_seconds`, `effort`, `system_prompt`, `skills`,
-  `allowed_builtin_tools`, and `mcp_servers`. When a scenario sets one of these,
+  `allowed_builtin_tools`, `mcp_servers`, `codex_sandbox`, and `codex_network_access`. When a scenario sets one of these,
   its value replaces the default **entirely** — lists/tables are never merged.
 - `system_prompt` is optional on both scenarios and `[defaults]`; when present it
   is appended to the base system prompt.
@@ -222,7 +226,9 @@ Notes:
   the "all" case pre-approves the full `CLAUDE_BUILTIN_TOOLS` set. Codex maps
   names to tool controls as listed in the README. It always turns off
   `request_user_input`; `apply_patch` remains declared, but denied approvals and
-  the read-only sandbox prevent writes when edits are not allowed. MCP servers
+  the read-only sandbox (the default `codex_sandbox`) prevent writes when edits
+  are not allowed; a writable sandbox lets `apply_patch` and the shell write in
+  the workdir. MCP servers
   can add `tool_search` and resource tools; other models can declare different
   tools. For pi the
   list becomes `--tools` (Claude names such as `Read`/`Glob` are mapped to the pi
@@ -240,6 +246,25 @@ Notes:
   change how an engine applies `allowed_builtin_tools`,
   `max_turns`, or `effort`, update this bullet and the README table "Engine
   support for scenario limits".
+- **Codex sandbox:** `codex_sandbox` (`"read-only"` default, `"workspace-write"`,
+  `"danger-full-access"`: the Codex CLI `--sandbox` names) and
+  `codex_network_access` (bool, default `false`) are scenario/`[defaults]`
+  fields, checked at load (`ConfigError`); `codex_network_access = true`
+  requires `"workspace-write"`. Only Codex uses them; Claude and pi ignore
+  them (airedale turns on no sandbox for those engines; see the README section
+  "Codex sandbox"). `codex_sandbox_plan` (`harness/codex.py`) maps them: the
+  thread always gets the SDK preset; without network the turn repeats it (the
+  former behavior for `read-only`); with network the Codex config gets
+  `sandbox_workspace_write.network_access=true` and the turn gets **no**
+  sandbox, because the SDK turn preset always sends `networkAccess: false` and a
+  turn policy replaces the thread policy for that turn and the next ones
+  (checked against the `openai-codex` 0.172.0 app-server). The span metadata
+  records `codex_sandbox` (and `codex_network_access` when on). macOS:
+  openai/codex#10390 (Seatbelt ignores `network_access`, DNS blocked) did not
+  reproduce with 0.172.0 `command/exec` in `workspace-write` with network
+  (DNS and a localhost server reachable); the README tells users to fall back
+  to `danger-full-access` if agent commands still cannot reach the network.
+  Re-check on a Codex upgrade.
 - A scenario need not reference any MCP server — scenarios with no MCP servers
   are valid (model answers from skills/builtins only).
 - `type` is optional; when omitted it is inferred ("http" if `url` is set,
