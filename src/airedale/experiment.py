@@ -394,6 +394,12 @@ async def _run_cell(
             except Exception:
                 if not deadline.expired():
                     raise
+            finally:
+                report = getattr(runner, "agent_env_report", None)
+                if report is not None and LLMObs.enabled:
+                    LLMObs.annotate(
+                        metadata={"agent_env": {"passed": list(report.passed), "removed": list(report.removed)}}
+                    )
             if deadline.expired():
                 assert timeout_seconds is not None
                 elapsed = time.monotonic() - started
@@ -462,6 +468,11 @@ async def _run_cell(
                 else {}
             ),
             "mcp_servers": [server.to_safe_dict() for server in cell_mcp_servers],
+            "agent_env": {
+                "allow": list(scenario.env.allow),
+                "deny": list(scenario.env.deny),
+                "set": sorted(scenario.env.set),
+            },
             "gateway_enabled": gateway is not None,
         },
         runs=runs,
