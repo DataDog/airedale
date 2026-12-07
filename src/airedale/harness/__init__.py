@@ -148,6 +148,12 @@ def create_runner(
         gateway_base_url=resolved.base_url,
         gateway_token=resolved.bearer_token or resolved.api_key,
         gateway_headers=resolved.headers,
+        gateway_api_key_envs=[
+            config.api_key_env
+            for config in (gateway.providers.values() if gateway is not None else ())
+            if config.api_key_env
+        ],
+        env_policy=scenario.env,
     )
 
 
