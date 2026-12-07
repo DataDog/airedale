@@ -1538,22 +1538,19 @@ class TestRunnerConfig:
         assert secret not in env.values()
 
     def test_env_datadog_allowlist(self, tmp_path, monkeypatch):
-        import airedale.harness.pi as pi_module
+        from airedale.config.experiment import EnvConfig
 
-        monkeypatch.setattr(pi_module, "PI_DATADOG_ENV_ALLOWLIST", frozenset({"DD_SITE"}))
         monkeypatch.setenv("DD_SITE", "datadoghq.com")
         monkeypatch.setenv("dd_site_other", "x")
         monkeypatch.setenv("DD_API_KEY", "operator-secret")
-        env = PiRunner(cwd=tmp_path)._env(tmp_path / "agent", model=MODEL)
+        env = PiRunner(cwd=tmp_path, env_policy=EnvConfig(allow=("*", "DD_SITE")))._env(tmp_path / "agent", model=MODEL)
         assert env["DD_SITE"] == "datadoghq.com"
         assert "DD_API_KEY" not in env
         assert "dd_site_other" not in env
 
-    def test_env_allowlist_is_empty(self):
-        # Pi needs no Datadog variable. Adding one is a decision: see the constant.
-        from airedale.harness.pi import PI_DATADOG_ENV_ALLOWLIST
-
-        assert frozenset() == PI_DATADOG_ENV_ALLOWLIST
+    def test_env_allowlist_is_empty(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("DD_SITE", "datadoghq.com")
+        assert "DD_SITE" not in PiRunner(cwd=tmp_path)._env(tmp_path / "agent", model=MODEL)
 
     def test_env_keeps_other_variables(self, tmp_path, monkeypatch):
         # The key of the evaluated provider (pi reads ANTHROPIC_API_KEY itself
@@ -1869,6 +1866,38 @@ class TestRunnerConfig:
         agent2.mkdir()
         PiRunner(cwd=tmp_path)._write_agent_dir(agent2, model=MODEL, system_prompt="S", trace_headers={})
         assert not (agent2 / "auth.json").exists()
+
+    @pytest.mark.parametrize("policy", ["empty", "deny"])
+    def test_filtered_key_copies_auth_json(self, tmp_path, monkeypatch, policy):
+        from airedale.config.experiment import EnvConfig
+
+        operator = tmp_path / "operator"
+        operator.mkdir()
+        (operator / "auth.json").write_text('{"anthropic": "x"}')
+        monkeypatch.setenv("PI_CODING_AGENT_DIR", str(operator))
+        monkeypatch.setenv("ANTHROPIC_API_KEY", "parent-key")
+        agent = tmp_path / "agent"
+        agent.mkdir()
+        env_policy = EnvConfig(allow=()) if policy == "empty" else EnvConfig(deny=("ANTHROPIC_API_KEY",))
+        runner = PiRunner(cwd=tmp_path, env_policy=env_policy)
+        runner._write_agent_dir(agent, model=MODEL, system_prompt="S", trace_headers={})
+        assert (agent / "auth.json").read_text() == '{"anthropic": "x"}'
+        assert "ANTHROPIC_API_KEY" not in runner._env(agent, model=MODEL)
+
+    @pytest.mark.skipif(os.name == "nt", reason="Windows normalizes environment names")
+    def test_lowercase_credentials_and_additional_unused_credentials(self, tmp_path, monkeypatch):
+        names = ("openai_api_key", "CODEX_API_KEY", "pi_session_id")
+        for name in names:
+            monkeypatch.setenv(name, "secret")
+        env = PiRunner(cwd=tmp_path)._env(tmp_path / "agent", model=MODEL)
+        assert all(name not in env for name in names)
+        monkeypatch.setenv("ANTHROPIC_AUTH_TOKEN", "secret")
+        monkeypatch.setenv("ANTHROPIC_OAUTH_TOKEN", "secret")
+        monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "secret")
+        env = PiRunner(cwd=tmp_path)._env(tmp_path / "agent", model=ModelSpec.parse("openai/gpt-5.5"))
+        assert all(
+            name not in env for name in ("ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_OAUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN")
+        )
 
     @pytest.mark.parametrize("names", [("docs-api", "docs_api"), ("a_b-c", "a-b_c")])
     def test_scenario_mcp_servers_with_the_same_pi_name_raise(self, tmp_path, names):

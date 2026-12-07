@@ -129,6 +129,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from airedale import js_json
+from airedale.agent_env import NATIVE_API_KEY_ENVS, resolve
+from airedale.config.experiment import EnvConfig
 from airedale.harness import base as _base
 from airedale.harness.base import (
     AgentOutputSegment,
@@ -200,31 +202,6 @@ PI_THINKING_LEVELS: tuple[str, ...] = ("off", "minimal", "low", "medium", "high"
 #: Context file names that pi reads in a directory, in pi's order: the first
 #: one that is a file is used.
 PI_CONTEXT_FILE_NAMES: tuple[str, ...] = ("AGENTS.override.md", "AGENTS.md", "AGENTS.MD", "CLAUDE.md", "CLAUDE.MD")
-#: Provider API-key env vars that pi reads natively for the supported providers.
-PI_PROVIDER_API_KEY_ENVS: dict[str, str] = {"anthropic": "ANTHROPIC_API_KEY", "openai": "OPENAI_API_KEY"}
-#: Variables of a parent pi process (session state, config location) that must
-#: not reach the child pi process.
-PI_INHERITED_ENV_TO_DROP: tuple[str, ...] = (
-    "PI_CODING_AGENT_DIR",
-    "PI_CODING_AGENT_SESSION_DIR",
-    "PI_SESSION_ID",
-    "PI_SESSION_FILE",
-    "PI_PROVIDER",
-    "PI_MODEL",
-    "PI_REASONING_LEVEL",
-    "PI_CODING_AGENT",
-    "PI_OFFLINE",
-    "PI_TELEMETRY",
-    "PI_SKIP_VERSION_CHECK",
-)
-#: Name prefixes of Datadog variables (``_DD_`` is used by Datadog tools for
-#: internal settings). Variables with these prefixes do not reach pi, except the
-#: names in ``PI_DATADOG_ENV_ALLOWLIST``. Case is ignored.
-DATADOG_ENV_PREFIXES: tuple[str, ...] = ("DD_", "DATADOG_", "_DD_")
-#: Datadog variables (upper case names) that reach pi. Empty: pi needs none.
-#: Add a name here only when pi, or repo code run by pi, must read it, and its
-#: value is not a secret.
-PI_DATADOG_ENV_ALLOWLIST: frozenset[str] = frozenset()
 
 #: Maximum size of one JSONL record on pi stdout (agent_end carries every message).
 PI_STREAM_LIMIT_BYTES = 64 * 1024 * 1024
@@ -261,6 +238,7 @@ class PiRunner(DecoratorSpanAgentRunner):
         other_gateway_api_key_envs: Iterable[str] = (),
         pi_models: Iterable[Mapping[str, Any]] = (),
         pi_command: Iterable[str] | None = None,
+        env_policy: EnvConfig | None = None,
     ) -> None:
         super().__init__(
             cwd=cwd,
@@ -270,6 +248,8 @@ class PiRunner(DecoratorSpanAgentRunner):
             max_turns=max_turns,
             effort=effort,
         )
+        self.env_policy = env_policy or EnvConfig()
+        self.agent_env_report = None
         self.gateway_base_url = gateway_base_url
         self.gateway_headers = dict(gateway_headers or {})
         self.gateway_bearer_token = gateway_bearer_token
@@ -491,7 +471,7 @@ class PiRunner(DecoratorSpanAgentRunner):
         mcp_config = self._mcp_config(trace_headers)
         if mcp_config:
             _write_private_json(agent_dir / "mcp.json", mcp_config)
-        if not self._has_env_auth(model):
+        if not self._has_env_auth(model, self._env(agent_dir, model=model)):
             operator_auth = _operator_agent_dir() / "auth.json"
             if operator_auth.is_file():
                 shutil.copyfile(operator_auth, agent_dir / "auth.json")
@@ -752,43 +732,36 @@ class PiRunner(DecoratorSpanAgentRunner):
         ``ANTHROPIC_API_KEY``) stays, because pi can need it to authenticate.
         """
         names = [name for name in (self.gateway_api_key_env, *self.other_gateway_api_key_envs) if name]
-        native = PI_PROVIDER_API_KEY_ENVS.get(provider)
+        native = NATIVE_API_KEY_ENVS.get(provider)
         if native and self._models_json_token() is None:
             names = [name for name in names if not _same_env_name(name, native)]
         return names
 
-    def _dropped_provider_key_envs(self, provider: str) -> list[str]:
-        """Return the provider key variables (``PI_PROVIDER_API_KEY_ENVS``) that must not reach pi.
-
-        Pi needs at most the key variable of the evaluated provider, and only
-        when ``models.json`` holds no token. The key variables of the other
-        providers are always removed: pi, its tools, stdio MCP servers and
-        repo extensions do not get a credential that the run does not use.
-        """
-        native = PI_PROVIDER_API_KEY_ENVS.get(provider)
-        keep = native if native and self._models_json_token() is None else None
-        return [name for name in PI_PROVIDER_API_KEY_ENVS.values() if keep is None or not _same_env_name(name, keep)]
-
-    def _has_env_auth(self, model: ModelSpec) -> bool:
+    def _has_env_auth(self, model: ModelSpec, env: Mapping[str, str]) -> bool:
         if self._models_json_token():
             return True
-        env_name = PI_PROVIDER_API_KEY_ENVS.get(model.provider)
-        return bool(env_name and os.environ.get(env_name))
+        env_name = NATIVE_API_KEY_ENVS.get(model.provider)
+        return bool(env_name and env.get(env_name))
 
     def _env(self, agent_dir: Path, *, model: ModelSpec) -> dict[str, str]:
-        dropped_envs = [*self._dropped_gateway_envs(model.provider), *self._dropped_provider_key_envs(model.provider)]
-        env = {
-            name: value
-            for name, value in os.environ.items()
-            if name not in PI_INHERITED_ENV_TO_DROP
-            and not _is_blocked_datadog_env(name)
-            and not any(_same_env_name(name, dropped) for dropped in dropped_envs)
-        }
-        env["PI_CODING_AGENT_DIR"] = str(agent_dir)
-        env["PI_OFFLINE"] = "1"
-        env["PI_SKIP_VERSION_CHECK"] = "1"
-        env["PI_TELEMETRY"] = "0"
-        return env
+        result = resolve(
+            os.environ,
+            provider=model.provider,
+            gateway_credential=bool(self._models_json_token()),
+            gateway_names=[name for name in (self.gateway_api_key_env, *self.other_gateway_api_key_envs) if name],
+            pi=True,
+            allow=self.env_policy.allow,
+            deny=self.env_policy.deny,
+            set_values=self.env_policy.set,
+            runner_values={
+                "PI_CODING_AGENT_DIR": str(agent_dir),
+                "PI_OFFLINE": "1",
+                "PI_SKIP_VERSION_CHECK": "1",
+                "PI_TELEMETRY": "0",
+            },
+        )
+        self.agent_env_report = result.report
+        return result.env
 
     # ------------------------------------------------------------------ #
     # Command line
@@ -1103,12 +1076,6 @@ def _collector_extension_failed(collector: _PiEventCollector, returncode: int | 
         and "Failed to load extension" in stderr_tail
         and str(PI_LLMOBS_EXTENSION_PATH) in stderr_tail
     )
-
-
-def _is_blocked_datadog_env(name: str) -> bool:
-    """Return True when a Datadog variable must not reach pi (see ``PI_DATADOG_ENV_ALLOWLIST``)."""
-    upper = name.upper()
-    return upper.startswith(DATADOG_ENV_PREFIXES) and upper not in PI_DATADOG_ENV_ALLOWLIST
 
 
 def _same_env_name(name: str, other: str) -> bool:

@@ -109,6 +109,7 @@ def create_runner(
                 if name != model.provider and config.api_key_env
             ],
             pi_models=provider_config.pi_models if provider_config is not None else (),
+            env_policy=scenario.env,
         )
 
     mcp_servers = _merge_project_mcp_servers(engine, scenario_specs, cwd=cwd)
