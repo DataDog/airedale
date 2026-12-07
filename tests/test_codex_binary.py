@@ -14,6 +14,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
+from openai_codex import AsyncCodex, Sandbox
 
 from airedale.harness.codex import CodexRunner
 from airedale.mcp import McpServerSpec
@@ -44,6 +45,15 @@ def fake_responses():
                     "role": "assistant",
                     "status": "completed",
                     "content": [{"type": "output_text", "text": "done", "annotations": []}],
+                }
+            elif action == "exec":
+                item = {
+                    "type": "function_call",
+                    "id": f"item_{index}",
+                    "call_id": f"call_{index}",
+                    "name": "exec_command",
+                    "arguments": json.dumps({"cmd": "env | cut -d= -f1"}),
+                    "status": "completed",
                 }
             elif action == "patch":
                 item = {
@@ -99,7 +109,17 @@ def fake_responses():
         thread.join()
 
 
-def run_binary(tmp_path, fake_responses, *, allowed=None, max_turns=None, effort=None, mcp=False, model="gpt-5.5"):
+def run_binary(
+    tmp_path,
+    fake_responses,
+    *,
+    allowed=None,
+    max_turns=None,
+    effort=None,
+    mcp=False,
+    model="gpt-5.5",
+    codex_factory=None,
+):
     _, url = fake_responses
     servers = []
     if mcp:
@@ -119,6 +139,7 @@ def run_binary(tmp_path, fake_responses, *, allowed=None, max_turns=None, effort
         mcp_servers=servers,
         gateway_base_url=url,
         gateway_token="fake",
+        codex_factory=codex_factory,
     )
     result = asyncio.run(
         runner.run(
@@ -210,6 +231,39 @@ def test_writes_denied(tmp_path, fake_responses):
         item.get("type") == "custom_tool_call_output" and "patch rejected" in item.get("output", "") for item in outputs
     )
     assert not (tmp_path / "hello.txt").exists()
+
+
+class _FullAccessThread:
+    def __init__(self, thread):
+        self._thread = thread
+        self.id = thread.id
+
+    async def turn(self, *args, **kwargs):
+        kwargs["sandbox"] = Sandbox.full_access
+        return await self._thread.turn(*args, **kwargs)
+
+
+class _FullAccessCodex:
+    def __init__(self, config):
+        self._codex = AsyncCodex(config)
+
+    async def __aenter__(self):
+        await self._codex.__aenter__()
+        return self
+
+    async def __aexit__(self, *args):
+        return await self._codex.__aexit__(*args)
+
+    async def thread_start(self, **kwargs):
+        kwargs["sandbox"] = Sandbox.full_access
+        return _FullAccessThread(await self._codex.thread_start(**kwargs))
+
+
+def test_shell_environment_reaches_fake_endpoint(tmp_path, fake_responses):
+    fake_responses[0].actions = ["exec", "answer"]
+    run_binary(tmp_path, fake_responses, codex_factory=_FullAccessCodex)
+    outputs = fake_responses[0].requests[1]["input"]
+    assert any(item.get("type") == "function_call_output" and "PATH" in item.get("output", "") for item in outputs)
 
 
 def test_no_usage_fails_at_end(tmp_path, fake_responses):
