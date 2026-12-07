@@ -2,306 +2,366 @@
 
 ## Execution brief
 
-- **Goal.** Implement `_docs/design.md` in draft PR [DataDog/airedale#88](https://github.com/DataDog/airedale/pull/88), on the branch `romain.marcadier/capture-workspace-changes`. The PR gets six `jj` commits:
-  1. configuration (the existing local commit, updated);
-  2. safe reader of the workspace;
-  3. capture module;
-  4. run wiring;
-  5. docs;
-  6. removal of the review documents.
+- **Goal.** Implement `_docs/design.md` in draft PR [DataDog/airedale#88](https://github.com/DataDog/airedale/pull/88), on the branch `romain.marcadier/capture-workspace-changes`. The design choices are closed. This plan orders the work and names the check for each success criterion of the design.
+- **Commits.** The PR gets six `jj` commits:
+  1. `feat(config): parse workdir capture settings` (the existing local commit, updated);
+  2. `feat(workdir): add a safe reader of the workspace`;
+  3. `feat(workdir): capture workspace changes before cleanup`;
+  4. `feat(experiment): add workspace capture to run output and failed-run reports`;
+  5. `docs: document workspace capture`;
+  6. `chore: remove design and plan documents`.
 
-  The design choices are closed. This plan only orders the work and names the check for each success criterion of the design.
-- **Design version.** The plan follows the design file with sha256 `3f545b2f731fe066131b270e77c00dd6620220fb655e8b820d15448490102a84`. Step 1 checks that Romain approved this file before any code is written.
-- **Order.** Each group ends with green tests and one commit, so the work can stop safely after each commit:
-  1. configuration update;
-  2. safe reader (POSIX, then Windows);
-  3. capture module (exclusions, files mode, git hardening, git mode, limits, reports);
-  4. run wiring;
-  5. docs;
-  6. full checks, live check, and removal of the review documents.
-- **Riskiest steps.** These two steps have the most planted-attack tests:
-  - **Step 4 (POSIX reader) and step 5 (Windows reader).** If one of them is wrong, the capture reads bytes or names from outside the workspace.
-  - **Step 8 (git hardening).** If it is wrong, a command from the repository or agent git configuration runs during the capture.
-
-  The Windows reader cannot run on the Implementer machine (macOS). Its logic is tested locally with a fake Windows API, and its real behavior only on the `test-windows (py3.13)` job (step 17).
-- **Real git for the tests (required).** The capture fails closed when git ignores `GIT_CONFIG_GLOBAL` or `GIT_CONFIG_NOSYSTEM`. On the planner machine, the agent sandbox has a `git` shim that drops all `GIT_CONFIG_*` variables (observed on 2026-12-07). With that shim, every git-mode capture test gives `reason: "git_unsafe"`. Thus the Implementer runs the test suite with a real git binary first on `PATH` (step 2). The tests do not skip on a shim. They fail with a message that names the cause, so CI can never lose these checks without notice.
+  Each commit ends with green local checks, so the work can stop safely after each one.
+- **Riskiest steps.** Step 4 (the POSIX reader), and steps 9 and 10 (the private git directory and git mode). If one is wrong, the capture reads outside the workspace or runs a command from the clone configuration. Both steps have planted-attack tests with positive controls.
+- **Platforms.** The capture runs on Linux and macOS. On Windows it gives `unsafe_platform`, so there is no Windows reader to build. The Windows CI job checks the refusal and the rest of the suite.
+- **Real git for the tests (required).** The capture fails closed when the effective git configuration is not the private snapshot. On the planner machine, the agent sandbox has a `git` shim that drops all `GIT_CONFIG_*` variables (observed on 2026-12-07). With that shim, every git-mode capture test gives `reason: "git_unsafe"`. Step 1 checks the git on `PATH` before any test runs. The tests do not skip on a shim: a session fixture fails them with a message that names the cause.
+- **Test names.** Each check of this plan is a named test function. The commands select a test class with `-v`, and the expected observation names the tests that must show `PASSED`. A `-k` filter is never the only proof.
 
 ## Starting conditions
 
-- Verified: `origin/main` is `025265f8546596b416bd9a069516e758535d1898`, and the PR branch head is `851d10b21d3781ce0de47f074259b8add28f4874`. Its files are `_docs/design.md` and `_docs/plan.md` (`gh api repos/DataDog/airedale/branches/...` and `gh pr view 88`, 2026-12-07).
-- Verified: the configuration step exists as the local, unpushed commit `a8441dbbcf15793a3e9014a5f802f1032479c135`, on the local bookmark `local/workspace-capture-config`. Its parent is the older PR head `66d87434`. It adds the capture settings, the `exclude` check and the empty-object size check, and the suite passed after it (2,226 tests; Implementer report of 2026-12-07 11:12). Its empty-object check measures `reason: "unreadable_paths"`, but the longest reason is now `changed_during_capture` (22 characters). A Copilot thread on `_docs/plan.md` found this too.
-- Verified: [DataDog/airedale#88](https://github.com/DataDog/airedale/pull/88) has 12 Copilot review threads, from 10:11, 10:38 and 11:37 (`gh api repos/DataDog/airedale/pulls/88/comments`). The design and this plan handle each of them. Step 16 answers each one.
-- Verified: CI runs `uv run ruff format --check .`, `uv run ruff check --no-fix .`, `uv run pyright` and `uv run pytest`, on Python 3.11 to 3.14 on `ubuntu-latest`, and `uv run pytest` on `windows-latest` (`test-windows (py3.13)`; `.github/workflows/ci.yml:39-108`).
-- Verified: the runner git is 2.56.1 on `ubuntu-latest` and `windows-latest`, which is above the 2.32 minimum for `GIT_CONFIG_GLOBAL` (actions/runner-images readmes and git 2.32.0 release notes, read 2026-12-07).
-- Verified: the private git directory works with git 2.54. A planted filter and a planted hook in the clone did not run during `git add`, `git write-tree` and `git hash-object`. The listing, the patch and the `hash-object --stdin --path` id were correct. A normal `git add` in the same worktree ran the filter (planner experiment, 2026-12-07).
-- Verified: the POSIX reader rules work with Python 3.14 on macOS. A link put in before the open of a directory is refused by the open, a swap after the open has no effect, another real directory put in between the `stat` and the open is found by the identity check, and a FIFO opens without blocking (planner prototype, 2026-12-07). An outside real directory renamed in before the `stat` is read as workspace content, because its `stat` and `fstat` match (Implementer test on macOS, 2026-12-07). The design treats it as workspace content ("Boundary of the reader").
-- Verified: `tests/test_windows_job.py` tests `src/airedale/harness/windows_job.py` with a fake Windows API (`FakeKernel32`, line 29). The Windows reader tests follow this pattern.
-- Verified: `run_cell` runs the real `experiment_task`, `WorkspaceManager` and ddtrace `Experiment.run`, with a fixed `ScenarioConfig(name="s1")` (`tests/conftest.py:372-410`). `ddtrace_experiment` sets `LLMObs.enabled = False` with a no-op `annotate` (`tests/conftest.py:329-369`).
-- Verified: the configuration snapshot reads the user git configuration at the baseline. In the agent sandbox, an include in the global configuration of the user could not be read (observed on 2026-12-07). The capture tests therefore set `HOME`, `XDG_CONFIG_HOME`, `XDG_CACHE_HOME`, `USERPROFILE` and `LOCALAPPDATA` to a temporary directory.
-- Assumed: Romain approved the design file `3f545b2f...`. Step 1 checks this. If he did not approve it, stop: the issue stays at `design` until he does.
-- Unknown: whether the Windows functions behave as documented on the runner. The check is step 17. If a test shows a read through a junction, follow the design: replace the Windows part of the reader with the refusal `reason: "unsafe_platform"` in a new commit, and run steps 15 to 17 again.
-- Unknown: whether the `git` on the Implementer `PATH` applies `GIT_CONFIG_GLOBAL` and `GIT_CONFIG_NOSYSTEM`. Read-only check in step 2.
-- Unknown: which files Claude Code, the Codex app-server and pi write into the workspace by themselves. Step 19 checks this.
-- Unknown: whether the Implementer machine has the credentials for step 19. Read-only check: `test -n "$ANTHROPIC_API_KEY"` (or a gateway configuration), `codex login status`, `pi --version`. If it does not, the Implementer reports `Live check: not run (<missing item>)`, and the Delivery Lead asks Romain to run the script of step 19 (about 5 minutes).
+- Verified: `origin/main` is `025265f8546596b416bd9a069516e758535d1898`, and the PR head is `4eca9c5b8f419e2cf1d892951ea8d59d72a587ae`, with the files `_docs/design.md` and `_docs/plan.md` (`gh api repos/DataDog/airedale/branches/...`, `gh pr view 88`, 2026-12-07).
+- Verified: the configuration step exists only as the local, unpushed commit `a8441dbbcf15793a3e9014a5f802f1032479c135`, on the local bookmark `local/workspace-capture-config` (Implementer reports of 2026-12-07). It is not in the PR, so its content is checked in step 2 and changed in step 3.
+- Verified: on 2026-12-07, [DataDog/airedale#88](https://github.com/DataDog/airedale/pull/88) had 22 review threads, 13 resolved and 9 open (GraphQL `reviewThreads`). The open threads were on `_docs/design.md` lines 183, 192, 201, 206 and 226, and on `_docs/plan.md` lines 104, 171, 178 and 180. These counts can change, so step 17 reads the threads again after the push.
+- Verified: the checks on the PR head are `checks (format, lint)`, `test (py3.11)` to `test (py3.14)` and `test-windows (py3.13)` (workflow `CI`), `verify LICENSE-3rdparty.csv` (workflow `LICENSE-3rdparty`), `CodeQL` and `Analyze (actions)`, `Analyze (javascript-typescript)` and `Analyze (python)`, and `devflow/mergegate`, which waits for a human (`gh pr checks 88`, 2026-12-07). `CI` runs plain `uv run pytest` (`.github/workflows/ci.yml:80, 108`).
+- Verified: the runner git is 2.56.1 on `ubuntu-latest` (actions/runner-images readme, read on 2026-12-07), above the 2.32 minimum for `GIT_CONFIG_GLOBAL`.
+- Verified: the capture git commands of the design work with the git 2.54 binary of the Apple command line tools, with the private directory (planner experiments, 2026-12-07):
+  - `read-tree`, `add -A` and `add --refresh` with `--pathspec-from-file` and `--pathspec-file-nul`, `ls-files -s -z`, `diff-files -z --ignore-submodules=all`, `ls-files -z --others --exclude-standard`, `cat-file --batch` and `config --list --show-scope -z`;
+  - planted filters, an `fsmonitor` command and a hook in the clone did not run, while a normal `git status` and `git add` ran them;
+  - a `core.fsmonitor` command in a tracked submodule ran during `add -A` and `diff-files`, and did not run with the git link excluded from `add` and `--ignore-submodules=all` on `diff-files`;
+  - `add --refresh -- .` on an empty index exited with 128; `add -A`, `diff-files` and `ls-files --others` did not;
+  - `cat-file --batch` answered `<id> missing` with exit code 0; a missing object directory made `diff-files` and `cat-file` exit with 128, while `config --list --show-scope -z` exited with 0 and printed nothing;
+  - an excluded `.gitignore` still hid another file from `ls-files --others` (a review observation with git 2.54); on macOS, a decomposed entry in a `--pathspec-from-file` file was not composed (a review observation);
+  - a whole-directory deletion gave one `D` record for each file, and a file replaced by a directory gave `D notes` and an untracked `notes/new.txt`;
+  - on macOS, git with `core.precomposeunicode=true` listed and excluded the composed form of a decomposed name;
+  - creation through the canonical base, after a test changed the base link to a refused target between the check and the creation, made the directories in the checked place and nothing in the new target (planner prototype with Python 3.14 on macOS, 2026-12-07);
+  - on macOS, for a tracked name that the tree holds in decomposed form, a composed exclusion did not stop `add -A` from hashing it, and `diff-files` reported it; an added `:(exclude,literal)` entry with the decomposed bytes kept the blob of the tree, while `diff-files` still reported the path, with no content check, because `read-tree` left no file status in its entry (planner experiment, also seen by the Reviewer).
+- Verified: the POSIX reader rules work with Python 3.14 on macOS (planner prototype and Implementer test, 2026-12-07). A real directory renamed in before its `stat` is read as workspace content, as the design states.
+- Verified: `run_cell` runs the real `experiment_task`, `WorkspaceManager` and ddtrace `Experiment.run`, with a fixed `ScenarioConfig(name="s1")` (`tests/conftest.py:372-410`). `ddtrace_experiment` sets `LLMObs.enabled = False` with a no-op `annotate` (`tests/conftest.py:329-369`). `private_report_dir` (autouse) sends private reports to a temporary directory (`tests/conftest.py:28-30`). `pytest_report_header` exists (`tests/conftest.py:23`).
+- Verified: pytest puts `tmp_path` under the system temporary directory, which the storage rule refuses. So the capture tests replace the list of refused places (the design's location check) with a test list, and a second fixture checks the refusal.
+- Assumed: Romain approved the design and this plan, in the versions whose sha256 values the Delivery Lead records in `## Current documents`. Step 2 checks this. If it is false, stop: the issue stays at `design` or `plan` until he does.
+- Unknown: whether the `git` on the Implementer `PATH` applies `GIT_CONFIG_GLOBAL` and `GIT_CONFIG_NOSYSTEM`. Read-only check in step 1.
+- Unknown: which files Claude Code, the Codex app-server and pi write into the workspace by themselves. Step 19 checks this. A live check that does not run leaves the **Harness files** criterion unproved.
+- Unknown: whether the Implementer machine has the credentials for step 19. Read-only checks:
+  - **Claude:** `test -n "$ANTHROPIC_API_KEY"`, or a gateway configuration for `anthropic`;
+  - **Codex:** `test -n "$OPENAI_API_KEY" || codex login status`, or a gateway configuration for `openai`;
+  - **pi:** `pi --version`, and `test -n "$ANTHROPIC_API_KEY" || test -f "${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}/auth.json"`, or a gateway configuration for `anthropic`.
+
+  If one is missing, the Implementer reports `Live check: not run (<missing item>)`, and the Delivery Lead asks Romain to run the script of step 19 (about 5 minutes).
 
 ## Steps
 
 ### Prepare
 
-1. Check the approval and move the local commit onto the PR head:
-   - Check that `## Current documents` of the issue lists the design with sha256 `3f545b2f...` as approved, and that `_docs/design.md` on the PR head has this sha256.
-   - Run `jj git fetch && jj rebase -s local/workspace-capture-config -d romain.marcadier/capture-workspace-changes@origin && jj new local/workspace-capture-config && uv sync && uv run pytest -q`.
+1. Check the git on `PATH` before any test:
+   - Run, outside any repository: `d="$(mktemp -d)" && cd "$d" && printf '[airedale]\n\tprobe = global\n' > g.gitconfig && printf '[airedale]\n\tsystemprobe = system\n' > s.gitconfig && GIT_CEILING_DIRECTORIES="$(dirname "$d")" GIT_CONFIG_GLOBAL="$d/g.gitconfig" GIT_CONFIG_SYSTEM="$d/s.gitconfig" GIT_CONFIG_NOSYSTEM=1 git config --list --show-scope && git --version`.
+   - If the output has another line than `global	airedale.probe=global` (for example a `system` line, or user keys), or the version is below 2.32, use a real binary for all commands of this plan, for example `export PATH="$(dirname "$(xcrun --find git)"):$PATH"` on macOS, and run the check again.
 
-   → expect the approval to be listed, the config commit to be on top of the PR head with no conflict, and all tests to pass.
-   Proves: the work starts from the approved design head, with a green suite.
-2. Check that the `git` on `PATH` reads the files that the capture gives it:
-   - Run `printf '[airedale]\n\tprobe = yes\n' > "$TMPDIR/probe.gitconfig" && GIT_CONFIG_GLOBAL="$TMPDIR/probe.gitconfig" GIT_CONFIG_NOSYSTEM=1 git config --show-scope --get airedale.probe`.
-   - If it does not print `global	yes`, use the real binary for all test commands of this plan, for example `export PATH="$(dirname "$(xcrun --find git)"):$PATH"` on macOS, and run the probe again.
+   → expect exactly one line `global	airedale.probe=global`, no `airedale.systemprobe` line, and a version of 2.32 or later.
+   Proves: the tests run against a git that reads the given global file and no system file, as the CI git does.
+2. Preflight:
+   - **Approval gate.** Check that `## Current documents` of the issue lists this exact design and plan as approved (the sha256 values of the attached pair), and that `_docs/design.md` and `_docs/plan.md` on the PR head have the same sha256 values (`shasum -a 256`). Otherwise stop.
+   - Run `jj git fetch && jj log -r 'bookmarks(exact:"local/workspace-capture-config")'`.
+   - **When the bookmark exists.** Run `jj rebase -s local/workspace-capture-config -d romain.marcadier/capture-workspace-changes@origin && jj new local/workspace-capture-config && uv sync && uv run pytest -q`. Step 3 then updates that commit with `jj squash`.
+   - **When the bookmark is missing.** Run `jj new romain.marcadier/capture-workspace-changes@origin && uv sync && uv run pytest -q`. Step 3 then writes the whole config change and commits it with `jj commit`.
 
-   → expect `global	yes`.
-   Proves: the git-mode tests run against a git that applies the private configuration, as the CI git does.
+   → expect the approval and the same sha256 values, one of the two cases, and all tests to pass.
+   Proves: the work starts from the approved documents and a green suite, whether or not the earlier local commit still exists.
 
-### Configuration update (commit `feat(config): parse workdir capture settings`)
+### Configuration (commit `feat(config): parse workdir capture settings`)
 
-3. Update the empty-object check of the local commit:
-   - In `src/airedale/config/experiment.py`, keep the fixed lists of `status`, `reason` and `text_omitted` codes next to `capture_envelope(...)`. Measure the longest code of each list (`max(..., key=len)`), not a named code. The longest reason is then `changed_during_capture`, and a new code can never be missed.
-   - Add a test to `TestWorkdirCapture`: an `exclude` list whose object fits with `unreadable_paths` but not with `changed_during_capture` raises `ConfigError`.
-   - Run `uv run pytest tests/test_config_experiment.py tests/test_cli.py -k "TestWorkdirCapture or capture" -q && uv run pytest -q && uv run ruff check . && uv run pyright`, then `jj squash --into local/workspace-capture-config`.
+3. Bring `src/airedale/config/experiment.py` to the design rules:
+   - **Settings.** `WorkdirCaptureConfig` (`max_bytes = 262144`, `max_files = 200`, `max_file_bytes = 65536`, `exclude = ()`) and `WorkdirConfig.capture: WorkdirCaptureConfig | None = None`. `capture` is parsed from `true`, `false` or a table, with the ranges of the design.
+   - **`exclude` check.** Remove one leading `./` and one trailing `/`. Refuse an empty entry, `.`, empty, `.` or `..` parts, absolute paths, backslashes, NUL, more than 64 entries, and an entry above 255 bytes in UTF-8 (Unicode text encoding).
+   - **Command-line bound.** Refuse a scenario whose exclusion pathspecs are above 16 KiB together. They are `:(exclude,icase,literal)` plus each `exclude` entry, the Codex home, and `.claude/skills/<name>` for each scenario skill (the longer root).
+   - **Size bound.** Keep the fixed lists of `status`, `reason` and `text_omitted` codes of the design. `capture_envelope(...)` returns the object without entries. `capture_envelope_bound(config)` serializes it with `json.dumps(..., ensure_ascii=True)`, with the longest code of each list (`max(..., key=len)`), 20-digit counts and `files: []`. The parser refuses a configuration when this length is above `max_bytes`.
 
-   → expect all green and one config commit.
-   Proves: the **Config** criterion of the design (the commit already has its other cases: `true`, a table, `false`, no key, the type and range errors, the 9 refused `exclude` entries and `./node_modules/`, the `[defaults.workdir]` replacement and exit code `2` with `--dry-run`).
+   Update `TestWorkdirCapture` in `tests/test_config_experiment.py` and the capture case in `tests/test_cli.py` → `uv run pytest tests/test_config_experiment.py::TestWorkdirCapture tests/test_cli.py -v -k "capture or TestWorkdirCapture"`, then `uv run pytest -q && uv run ruff check . && uv run pyright`, then `jj squash --into local/workspace-capture-config` (when the bookmark exists) or `jj commit -m "feat(config): parse workdir capture settings"` (when it is missing) → expect these tests to show `PASSED`:
+   - `test_capture_true_defaults`, `test_capture_table`, `test_capture_false_and_absent`;
+   - `test_capture_bad_type`, `test_capture_unknown_key`, `test_capture_ranges` (each bound and one past it), `test_max_file_bytes_above_max_bytes`;
+   - `test_exclude_refused` (parametrized over `""`, `.`, `./`, `/abs`, `a/../b`, `a//b`, `a/./b`, `foo\bar`, NUL), `test_exclude_normalized` (`./node_modules/` becomes `node_modules`), `test_exclude_too_many`, `test_exclude_entry_too_long`, `test_pathspecs_too_long`;
+   - `test_envelope_bound_uses_longest_codes`: an `exclude` list whose object fits with `unreadable_paths` but not with `changed_during_capture` is refused;
+   - `test_defaults_workdir_replaced`;
+   - `test_cli_invalid_capture_exit_2` (with `--dry-run`).
+
+   Also expect one config commit and all checks green. The lists of codes include `control_name` and `guard_incomplete`, and the longest `reason` and `text_omitted` code is `changed_during_capture`.
+   Proves: the **Config** criterion.
 
 ### Safe reader (commit `feat(workdir): add a safe reader of the workspace`)
 
-4. Create `src/airedale/workspace_reader.py` (Apache-2.0 and Datadog header, 2026) with the POSIX part:
-   - **Root.** Open the root with `O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`, record `(st_dev, st_ino)`, and keep the descriptor open until the reader is closed. `check_root()` opens the root again by path and compares.
-   - **Parts.** Open one path part at a time with `dir_fd`:
-     - directories with `O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`;
-     - files with `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`;
-     - an `os.stat(..., dir_fd=..., follow_symlinks=False)` before each open and an `os.fstat` after it, with the same kind and the same `(st_dev, st_ino)`;
-     - no entry into a directory whose `st_dev` is not the `st_dev` of the root.
-   - **Listing.** `os.scandir(<descriptor>)`.
-   - **Platform check.** `os.open in os.supports_dir_fd`, `os.stat in os.supports_dir_fd`, `os.scandir in os.supports_fd`, `os.O_DIRECTORY` and `os.O_NOFOLLOW`. A missing one gives `unsafe_platform`.
-   - **Test hooks.** A test can run code at three points of one read: before the `stat`, between the `stat` and the open, and after the open.
+4. Create `src/airedale/workspace_reader.py` (Apache-2.0 and Datadog header, 2026) with the rules of "Safe reads in the workspace":
+   - **Platform check.** The 4 function checks and the 4 flags of the design, giving `unsafe_platform` when one is missing.
+   - **Root identity.** Opened first, `(st_dev, st_ino)` recorded, and the descriptor held until `close()`. `check_root()` opens the root by its path and compares.
+   - **Part opens.** One part at a time with `dir_fd`. A `stat` with `follow_symlinks=False` before each open and an `fstat` after it, with the same kind and `(st_dev, st_ino)`. No entry into another `st_dev`. `O_NONBLOCK` on file opens.
+   - **Results.** Each read returns a link entry, a regular file, another kind, refused (`changed_during_capture`) or unreadable (permission error), never an `errno` value.
+   - **One read per file.** One pass of bounded reads gives the size (the bytes read), the `sha256` up to the 64 MiB hash limit, and the bytes up to the 1 MiB diff input limit. The caps apply while reading. A count that is not the `fstat` size at the open gives `changed_during_capture`. Both limits are module constants.
+   - **Test hooks.** A test can run code before the `stat`, between the `stat` and the open, and after the open, for one named part.
 
-   Create `tests/test_workspace_reader.py` with `TestPosixReader`, skipped on Windows → `uv run pytest tests/test_workspace_reader.py -k TestPosixReader -q` → expect these tests to pass:
-   - **Parent swap.** The outside files hold a marker text. These cases follow "Boundary of the reader" in the design:
-     - **Link before the `stat`.** The `stat` gives a link: expect `kind: "symlink"`, no open of it, and no marker text or outside name.
-     - **Link between the `stat` and the open.** Expect the open refused by `O_NOFOLLOW` (`changed_during_capture`), and no marker text or outside name.
-     - **Outside real directory between the `stat` and the open.** Expect the identity check to refuse it (`changed_during_capture`), and no marker text or outside name.
-     - **Link and outside real directory after the open.** Expect the inside content, read through the descriptor, and no marker text or outside name.
-     - **Boundary.** An outside real directory renamed in before the `stat` is read as workspace content, with its marker text. The test pins this result.
-   - **Swap under load.** A background thread puts, again and again for 2 seconds, the inside directory and a link to an outside directory at the same name, while reads run in a loop. The outside directory itself never moves. Expect the marker text and the outside names in no result.
-   - **Root identity.** The root is moved and replaced by a new directory at the same path. Expect `check_root()` to give `changed_during_capture`.
-   - **Kinds.** A final link is refused (`ELOOP`), and a FIFO opens without blocking and is not read.
-   - **Other file system.** With `os.stat` and `os.fstat` patched to give the same other `st_dev` for a directory, it is not entered.
-   - **Unsafe platform.** With `os.supports_dir_fd` patched to absent, expect `unsafe_platform` and no read.
+   Create `tests/test_workspace_reader.py`, skipped on Windows. The outside files hold a marker text → `uv run pytest tests/test_workspace_reader.py -v` → expect these tests to show `PASSED`:
+   - `test_link_before_stat` (a link entry, never opened);
+   - `test_link_between_stat_and_open` and `test_directory_between_stat_and_open` (refused);
+   - `test_swap_after_open` (the inside content, read through the descriptor, for a link and for an outside real directory);
+   - `test_moved_in_directory_is_content` (read with its marker text);
+   - `test_swap_under_load` (2 seconds: the inside directory and a link to the outside directory at one name; the outside directory never moves; no marker text in any result);
+   - `test_root_replaced` and `test_root_removed` (`check_root()` gives `changed_during_capture`);
+   - `test_final_link_refused`, `test_fifo_not_read`, `test_other_device_not_entered` (with `os.stat` and `os.fstat` patched together), `test_unreadable_file` (mode `000`, skipped for the root user);
+   - `test_missing_capability` (parametrized over each function check and each flag: `unsafe_platform`, no open);
+   - `test_one_read_per_file` (an instrumented `os.read` sees one pass for each file);
+   - `test_hash_and_diff_limits` (with the constants patched lower);
+   - `test_file_grows_during_read` and `test_file_shrinks_during_read` (a test hook writes or truncates the file during the pass: `changed_during_capture`, no facts).
 
-   Proves: the **POSIX parent swap**, **POSIX swap under load** and **Root identity** criteria on POSIX, and the POSIX part of **Unsafe platform**.
-5. Add the Windows part to `src/airedale/workspace_reader.py`:
-   - **API object.** A small object for the Windows calls: `CreateFileW`, `GetFileInformationByHandleEx` with `FileAttributeTagInfo` and `FileIdInfo`, `GetFinalPathNameByHandleW` and `CloseHandle`. It uses `ctypes`, as `src/airedale/harness/windows_job.py` does.
-   - **Open.** Every `CreateFileW` call uses `GENERIC_READ`, `FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE`, `OPEN_EXISTING` and `FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS`, with the `\\?\` path prefix.
-   - **Checks.** A handle with `FILE_ATTRIBUTE_REPARSE_POINT` is never read or entered, with the kind `symlink` for `IO_REPARSE_TAG_SYMLINK` and `IO_REPARSE_TAG_MOUNT_POINT` and `other` for other tags. The final path (`FILE_NAME_NORMALIZED | VOLUME_NAME_DOS`) must be the root final path plus `\` plus the relative path, compared without case. The bytes are read through `msvcrt.open_osfhandle` on the checked handle.
-   - **Root.** The root identity is the final path plus `(VolumeSerialNumber, FileId)` from `FileIdInfo`. The root handle stays open until the reader is closed.
-   - **Listing.** `os.scandir(<path>)`, with each entry opened and checked before it is listed. The attributes of the listing entry play the part of the POSIX `stat`: a handle of another kind (for example a directory that is a junction at the open) is refused with `changed_during_capture`. An entry that is already a junction or a link in the listing is listed as `kind: "symlink"`.
-   - **Platform check.** A missing function or a failed `FileIdInfo` gives `unsafe_platform`.
-
-   Add `TestWindowsReaderLogic` to `tests/test_workspace_reader.py`. It runs on every platform with a fake API, in the style of `FakeKernel32`. Add `TestWindowsReparsePoints` (real Windows only, skipped elsewhere) → `uv run pytest tests/test_workspace_reader.py -k TestWindowsReaderLogic -q` → expect these fake-API tests to pass:
-   - a handle with `FILE_ATTRIBUTE_REPARSE_POINT` and a final path outside the root are refused and never read;
-   - a final path with other letter case is accepted;
-   - a root with the same final path and another `(VolumeSerialNumber, FileId)` gives `changed_during_capture`;
-   - a listing entry that is a directory whose handle is a reparse point is refused with `changed_during_capture`;
-   - each `CreateFileW` call of the fake got `FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS`;
-   - a missing function and a failed `FileIdInfo` give `unsafe_platform`.
-
-   `TestWindowsReparsePoints` holds these real Windows tests, which step 17 runs:
-   - a junction made with `mklink /J` to an outside directory with a marker file, there before the listing: expect `kind: "symlink"`, never entered, and no marker text or outside name;
-   - a file symbolic link, skipped when the runner cannot make one: expect `kind: "symlink"` and no text;
-   - ordinary files: expect them captured with content;
-   - a test hook that replaces a directory with a junction between the listing and the open: expect the entry refused (absent, `changed_during_capture`), `status: "partial"`, and no marker text or outside name;
-   - a root moved and replaced by a new directory at the same path: expect `status: "error"`, `reason: "changed_during_capture"`.
-
-   No Windows test moves a real outside directory into the workspace and expects a refusal: such a directory is workspace content (see "Boundary of the reader" in the design).
-
-   Then run `uv run pytest -q && uv run ruff check . && uv run pyright` → expect all green, and run `jj commit -m "feat(workdir): add a safe reader of the workspace"`.
-   Proves: the **Windows reader logic** criterion and the Windows part of **Unsafe platform**. Step 17 proves **Windows reparse points** and the Windows part of **Root identity**.
+   For each refusal, expect the result code, not an `errno` value. Then run `uv run pytest -q && uv run ruff check . && uv run pyright` → expect all green, and run `jj commit -m "feat(workdir): add a safe reader of the workspace"`.
+   Proves: the reader part of the **POSIX parent swap**, **POSIX swap under load**, **Root identity**, **Unsafe platform** and **Verified bytes** criteria. Steps 8 and 10 run the same cases through the captures.
 
 ### Capture module (commit `feat(workdir): capture workspace changes before cleanup`)
 
-6. Create `src/airedale/workspace_capture.py` (Apache-2.0 and Datadog header, 2026). It imports `WorkdirCaptureConfig` and `capture_envelope` from `airedale.config.experiment`, and the reader from `airedale.workspace_reader`.
-   - **Exclusion rules.** The Codex home (`ISOLATED_CODEX_HOME_DIRNAME`), staged skill names for the engine (`runner_engine`, `_derive_skill_name`), directories that hold `STAGED_MARKER`, the `exclude` entries, and `.git` in files mode. Matching ignores letter case.
-   - **Copy guard.** The credential hash set: the Codex home `auth.json` (read through the reader), `CodexRunner._operator_codex_home() / "auth.json"` and `_operator_agent_dir() / "auth.json"`. At the baseline, the recorder checks the raw bytes of each `write` target through the reader against the operator files, and remembers the matches.
+5. Create `src/airedale/workspace_capture.py` (Apache-2.0 and Datadog header, 2026), importing the config module and the reader, with these functions. Each is tested alone here; steps 8 and 10 test them inside the captures.
+   - **Platform check.** `capture_supported(os_name=os.name)`: `"nt"`, or a failed reader check, gives `unsafe_platform`. The parameter lets a test check the Windows rule without a patch of `os.name`.
+   - **Exclusion rules.** These cover the Codex home, the staged names for the engine (`runner_engine` and `_derive_skill_name`), the `exclude` entries, and `.git` entries in files mode. Matching uses equality or a `/` prefix, with ASCII-only case folding.
+   - **Name form.** `match_form(name, *, platform, precompose)` gives the composed form (NFC) only when `platform == "darwin"` and, in git mode, `precompose` is true; otherwise the name stays as it is. `pathspec_entries(...)` puts each exclusion entry in that form before it is written to the `pathspecs` file or the command line. The native name stays the name for opens.
+   - **Storage.** `prepare_private_storage(workspace, cache_root)`: the cache base from `XDG_CACHE_HOME` (absolute) or `HOME`, resolved once to `<canonical base>` (`os.path.realpath`); `<canonical base>` and the real path of `<canonical base>/airedale` checked against the refused places before anything is made; after the check, only `<canonical base>` used, never the original name, for each creation (`os.makedirs` of the base, `os.mkdir` of `airedale`, both mode `0700`), open, check and deletion; `<canonical base>/airedale` opened with `O_DIRECTORY | O_NOFOLLOW` and checked with `fstat` (a directory of the user, mode `0700`); the new directory made and later removed through that descriptor; the canonical path `<canonical base>/airedale` (its real path still the same, and the same `st_dev` and `st_ino` as the descriptor) returned for every private path given to git; and the descriptor of `capture-<random>` returned for every private file that Python writes, reads or deletes. The refused places come from one function, `refused_storage_roots(workspace, cache_root)`, so a test can replace it. A test hook runs after the check and before the first creation.
 
-   Create `tests/test_workspace_capture.py` with an autouse fixture that sets `HOME`, `XDG_CONFIG_HOME`, `XDG_CACHE_HOME`, `USERPROFILE` and `LOCALAPPDATA` to `tmp_path` → `uv run pytest tests/test_workspace_capture.py -k TestExclusionRules -q` → expect these matches:
-   - `.DD-AI-DEVX-CODEX-HOME/auth.json`, `.claude/skills/<staged>/SKILL.md` for a Claude engine, a marker directory under `.codex/skills`, and `node_modules/x` for `exclude = ["node_modules"]` match;
-   - `.claude/skills/<repo skill>/SKILL.md` and `node_modules2/x` do not match.
+   Add test fixtures to `tests/test_workspace_capture.py`:
+   - **Normal fixture (autouse).** It sets `HOME`, `XDG_CONFIG_HOME` and `XDG_CACHE_HOME` to directories under `tmp_path`, patches `tempfile.tempdir` to `tmp_path / "tmp"`, and patches `refused_storage_roots` to that temporary directory, the workspace and the clone cache.
+   - **Unsafe fixture.** It undoes the patch of `refused_storage_roots` and of `tempfile.tempdir`, so the real cache selection and the real list run. pytest puts `tmp_path` in the system temporary directory, so a cache under `tmp_path` is refused on Linux and on macOS.
 
-   Proves: the exclusion rules are one function that both modes use, as the design requires.
-7. Implement files mode with the reader:
-   - **Baseline map.** Kind, size, and `sha256` up to the 64 MiB hash limit.
-   - **Capture walk.** The second walk compares with the map. It applies the NUL rule on the first 8,000 bytes, gives full `content` for text files at or below `max_file_bytes`, and applies the copy guard, with the remembered `write` targets.
-   - **Refused entries.** An entry that the reader refuses is not listed and is counted in `omitted_files`, with `partial`/`changed_during_capture`.
+   Run `uv run pytest tests/test_workspace_capture.py -v -k "TestPlatform or TestExclusionRules or TestNameForm or TestStorageLocation"` → expect these tests to show `PASSED`:
+   - `TestPlatform`: `test_windows_refused` (`capture_supported(os_name="nt")` is false) and `test_reader_capability_missing`;
+   - `TestExclusionRules`: `test_codex_home_and_ascii_variant`, `test_staged_names_per_engine`, `test_exclude_prefix` (`node_modules/x` matched, `node_modules2/x` not), `test_repo_skill_not_matched` and `test_non_ascii_variant_not_matched`;
+   - `TestNameForm`: `test_composed_only_on_darwin` (with `platform="linux"` and `precompose=True`, a decomposed name stays decomposed), `test_decomposed_config_entry_composed_for_pathspecs` (`platform="darwin"`, `precompose=True`: the `pathspecs` entry is NFC) and `test_native_name_kept_for_open`;
+   - `TestStorageLocation`, with the unsafe fixture: `test_xdg_cache_in_temp_refused`, `test_home_in_temp_refused` (no `XDG_CACHE_HOME`, so the base comes from `HOME`), and `test_cache_link_into_temp_refused`. Each gives `unsafe_storage`, and nothing is made in the refused place;
+   - `TestStorageLocation`, with the normal fixture, where the base `tmp_path / "cache"` is outside the patched refused places:
+     - `test_airedale_child_link_into_temp_refused`: first, the base with a normal `airedale` directory passes; then, with the same base, an `airedale` link into the patched temporary directory gives `unsafe_storage`, and nothing is made in that directory;
+     - `test_alias_base_uses_canonical_paths`: `XDG_CACHE_HOME` is a link inside the patched temporary directory to `tmp_path / "cache"`; the storage passes, and each returned private path starts with the canonical path, not with the link;
+     - `test_base_link_swapped_after_check`: `XDG_CACHE_HOME` is a link inside the patched temporary directory to `tmp_path / "cache"`, which does not exist yet. The test hook changes the link to `tmp_path / "tmp" / "target"` after the check and before the creation. Expect `tmp_path / "cache" / "airedale" / "capture-<random>"` to be made, and `tmp_path / "tmp" / "target"` to stay empty. Run it also with an existing `tmp_path / "cache"`;
+     - `test_canonical_airedale_replaced_after_check`: the test hook replaces `tmp_path / "cache" / "airedale"` with a link into the patched temporary directory after the check. Expect `unsafe_storage` from the `O_NOFOLLOW` open, and nothing made in the target;
+     - `test_airedale_child_bad_mode_refused` (mode `0755`), `test_airedale_child_other_owner_refused` (`os.getuid` patched), and `test_cache_outside_ok` (the new directory is made in `<base>/airedale` and removed through its descriptor).
 
-   Add `TestFilesMode`, plus the files-mode cases of `TestExclusions`, `TestCopyGuard` and of the reader swap (reuse the hooks of step 4) → `uv run pytest tests/test_workspace_capture.py -k "TestFilesMode or (TestExclusions and files) or (TestCopyGuard and files) or (TestCaptureSwap and files)" -q` → expect these tests to pass:
-   - added and modified text files have `content`, `size` and `sha256`;
-   - a binary file has `binary: true` and `text_omitted: "binary"`;
-   - the `write` file is `deleted` with `text_omitted: "deleted"`;
-   - a FIFO is `kind: "other"` and is not read (POSIX only);
-   - a link to `auth.json` is `kind: "symlink"` with no text;
-   - the Codex home, staged skills (by name and by marker), an `exclude` entry and a case variant of the Codex home name are absent, and a change to a repo-provided `.claude/skills/<other>` file is present;
-   - a copy and a hard link of the Codex home `auth.json` are credential copies with `size`, `sha256` and `binary` set to `null`, and neither their bytes nor their hex `sha256` are in `json.dumps` of the capture;
-   - a directory swapped for a link to an outside directory between the `stat` and the open (the hook of step 4) leaves the marker text and the outside names out of the result, with `status: "partial"`.
+   Proves: the **Storage location** criterion (without its git part, which step 10 adds), the platform part of **Unsafe platform**, and the shared match and name rules of **Exclusions**.
+6. Add the copy guard:
+   - **Fingerprints.** Size and `sha256` of the operator files at the baseline, through `CodexRunner._operator_codex_home()` and `_operator_agent_dir()`, patched to test directories, reading at most 1 MiB of each. An existing file that cannot be read, or that is larger than 1 MiB, gives `guard_incomplete`.
+   - **Codex home copy.** The capture-time fingerprint of `.dd-ai-devx-codex-home/auth.json`, through the reader, with the same bound. A file that the reader refuses, cannot read, or finds above 1 MiB gives `guard_incomplete`.
+   - **`write` targets.** The resolution of `_apply_write` (`(workspace / path).resolve()`, relative to the resolved root), read through the reader, with the matches remembered.
+   - **Match.** It uses the size and the digest of the reader pass (new side), the checked old blob read only when its size is a fingerprint size, or the remembered path. A match gives `null` facts and no text.
+   - **Unfinished check.** An old blob that is `missing` or has another digest gives `null` facts and `changed_during_capture`.
+   - **Order.** The decision for an entry comes before any of its facts or text is published.
+   - **Never written.** No fingerprint goes into any serialized object.
 
-   Proves: the **Files mode** criterion, and the files-mode parts of the **Exclusions**, **Copy guard** and **POSIX parent swap** criteria.
-8. Implement the git hardening:
-   - **Private git directory.** Created under the user cache directory with mode `0700`, with `HEAD`, empty `refs/`, `objects/` and `hooks/`, a `config` file and an empty global file. It is made without `git init`, and deleted when the recorder ends. The test fixture of step 6 puts the cache directory in `tmp_path`.
-   - **Configuration snapshot.** The fixed list of keys, read at the baseline with the clean environment, plus `core.fsmonitor=false`, `core.hooksPath=<private hooks>`, `gc.auto=0` and `advice.addEmbeddedRepo=false`.
-   - **Clean environment.** All inherited `GIT_*` variables removed. Then `GIT_DIR`, `GIT_WORK_TREE`, `GIT_INDEX_FILE`, `GIT_OBJECT_DIRECTORY` (from `git rev-parse --git-path objects` at the baseline), `GIT_CONFIG_GLOBAL=<empty private file>`, `GIT_CONFIG_NOSYSTEM=1`, `GIT_PAGER=cat` and `GIT_TERMINAL_PROMPT=0`, with `--no-pager` on each command.
-   - **Check of the configuration.** Before each `git add`, `git write-tree` and `git hash-object`, `git config --list --show-scope -z` must be exactly the snapshot, all in the `local` scope. Otherwise the capture gives `git_unsafe`.
-   - **Pathspecs.** `-- .`, then `:(exclude,icase,literal)<path>` for each exclusion.
-   - **Diff options.** `--no-ext-diff --no-textconv --no-renames` on each diff command.
-   - **Test hook.** A test can run code right before each git command of the capture.
-   - **Real-git fixture.** A session fixture runs the probe of step 2 and calls `pytest.fail` with the message `git ignores GIT_CONFIG_GLOBAL or GIT_CONFIG_NOSYSTEM (a git wrapper, or git older than 2.32): put a real git binary first on PATH, for example $(dirname "$(xcrun --find git)") on macOS` when the probe fails.
+   Run `uv run pytest tests/test_workspace_capture.py::TestCopyGuardRules -v` → expect these tests to show `PASSED`:
+   - `test_unreadable_operator_file_guard_incomplete` and `test_large_operator_file_guard_incomplete` (above 1 MiB);
+   - `test_codex_copy_unreadable_guard_incomplete`, `test_codex_copy_too_large_guard_incomplete` and `test_codex_copy_is_link_guard_incomplete` (at the capture);
+   - `test_write_target_canonical` (a non-canonical `source` and target path) and `test_codex_home_refreshed_copy`;
+   - `test_guard_uses_digest_of_large_file`: the diff input limit (the retained bytes) is patched to 4 KiB, and the fake credential is 16 KiB, below the 1 MiB fingerprint bound. An exact copy of it is found by its digest, although only 4 KiB are retained. A file above 1 MiB that holds the credential is not a match;
+   - `test_unverified_old_side_null_facts`: a modified file whose new side was read, with an old side given as `missing` or with another digest. Expect `size`, `sha256` and `binary` all `null`, and `changed_during_capture`;
+   - `test_fingerprint_never_serialized`.
 
-   Add `TestGitHardening`, `TestCleanEnvironment` and `TestConfigurationCheck` (real git; `TestConfigurationCheck` is skipped on Windows) → `uv run pytest tests/test_workspace_capture.py -k "TestGitHardening or TestCleanEnvironment or TestConfigurationCheck" -q` → expect these tests to pass:
-   - **Planted commands.** Each writes a marker file: filter drivers `Ev.il` and `lfs` (`clean` and `process`) in the clone configuration with a matching `.gitattributes`; `core.fsmonitor`; `diff.external`; a `post-index-change` hook in the clone hooks directory and through a planted `core.hooksPath`. Expect no marker file after a baseline and a capture.
-   - **Race.** The test hook adds a new filter driver to the clone configuration and `* filter=<new>` to `.gitattributes` right before each `git add`, `git write-tree` and `git hash-object` of the capture. Expect no marker file.
-   - **Line ends.** With `core.autocrlf=true` in the user configuration at the baseline, the snapshot holds it, and the CRLF files that did not change get normal patches.
-   - **Hostile variables.** The test process sets `GIT_DIR` and `GIT_INDEX_FILE` to another repository, `GIT_CONFIG_PARAMETERS` with a planted filter, and `GIT_EXTERNAL_DIFF` to a marker script. Expect the same capture as without them, and no marker file.
-   - **Wrappers.** A `git` wrapper first on `PATH` removes the `GIT_CONFIG_*` variables, and a second wrapper adds `GIT_CONFIG_PARAMETERS` with a filter. Each wrapper logs its subcommands to a file. Expect `status: "error"`, `reason: "git_unsafe"`, no marker file, and no `add`, `write-tree` or `hash-object` in the log.
-   - **No private directory.** When the cache directory cannot be created, expect `status: "error"`, `reason: "baseline_failed"`.
+   Proves: the rule part of the **Copy guard** criterion. Steps 8 and 10 prove it through the captures.
+7. Implement the text builder and the fill, as functions with no workspace access:
+   - **Texts.** The line rule of the design, `difflib.unified_diff(old, new, "a/<path>", "b/<path>", n=3, lineterm="")` for git mode, the 1 MiB and 20,000-line bounds, the binary and UTF-8 rules, `control_name`, `no_text_change`, and the decoded text for files mode.
+   - **Fill.** The fill order of the design, measured with `capture_envelope_bound` and the entries added so far, and the priority of the `partial` reasons.
 
-   Proves: the **Git hardening**, **Clean environment** and **Configuration check** criteria.
-9. Implement git mode:
-   - **Baseline.** Record the git directory of the worktree and the object directory of the clone, take the snapshot, create the private directory, copy the real index, run `git add -A -- . <exclusions>` on the copy, then `git write-tree`. Record the root identity with the reader.
-   - **Capture.** Run `check_root()`. Run a second index copy with `git add -A --ignore-errors`. Read the stream of `git diff-index --cached --raw -z <baseline tree>`: keep the first `max_files` entries and count the rest.
-   - **Facts.** Read them through the reader (size, `sha256`, NUL rule). A deleted file uses its old blob (`git cat-file blob`). A refused parent part removes the entry, counted in `omitted_files`. A last part of another kind gives `changed_during_capture` with `null` facts.
-   - **Copy guard on both sides.** Check the new raw bytes, the old blob and the remembered `write` targets, before any patch call.
-   - **Blob check.** For a new side, read the whole file through the reader (up to the 64 MiB hash limit, else `too_large`). Run `git hash-object --stdin --path=<path>` on those bytes and compare with the new blob id of the `--raw` record. A different id gives `changed_during_capture`.
-   - **Patches.** `git diff-index --cached -p <baseline tree> -- ':(literal)<path>'`, read up to `max_file_bytes + 1` bytes.
-   - **Read bounds.** Skip the patch call for an `added` file above `max_file_bytes` and for a `deleted` file whose old blob is above it.
+   Run `uv run pytest tests/test_workspace_capture.py -v -k "TestTextBuilder or TestFill"` → expect these tests to show `PASSED`:
+   - `TestTextBuilder`: `test_line_split_rule` (CRLF and LF sides compare by their lines), `test_patch_exact_text` (a small known change gives exactly the expected patch, with no empty line after a control line), `test_added_and_deleted_patches`, `test_no_text_change`, `test_final_newline_not_shown`, `test_control_name` (a path with a line feed), `test_binary_and_not_utf8`, `test_diff_input_bounds` (above 1 MiB and above 20,000 lines: `too_large`, with the limits patched lower) and `test_files_content_decoded`;
+   - `TestFill`: `test_max_files` (ten entries with `max_files = 3`: 3 entries, `omitted_files: 7`), `test_text_above_max_file_bytes` (`too_large`), `test_budget_fill` (200 texts of 10 KiB to 64 KiB: `truncated: true`, `budget` on the later entries, whole texts only), `test_reserve_longest_codes` (a fill up to `max_bytes = 4096`, then `ok` changed to `partial`/`timeout` and `budget` to `timeout`: the length stays at or below 4,096) and `test_reason_priority`.
 
-   Add `TestGitBaseline`, `TestAgentView`, `TestPatchBounds`, `TestBlobCheck`, and the git cases of `TestExclusions`, `TestCopyGuard` and `TestCaptureSwap`. The test repositories set `core.autocrlf=false` in their local configuration, except in the CRLF cases → `uv run pytest tests/test_workspace_capture.py -k "TestGitBaseline or TestAgentView or TestPatchBounds or TestBlobCheck or (TestExclusions and git) or (TestCopyGuard and git) or (TestCaptureSwap and git)" -q` → expect these tests to pass:
-   - **Setup steps.** After `write`, `restore` and `remove` steps, only the agent changes are listed, each with its patch.
-   - **Agent view.** The real index bytes, `HEAD` and `info/exclude` are the same before and after the baseline and the capture, and `git status --porcelain` after the baseline is the same as without capture.
-   - **Patch bounds.**
-     - A one-line change in a tracked 100 KiB file has its `patch`.
-     - A link replaced by a file, next to a modified file, gives one `type_changed` patch with both blocks, and a correct patch on the next file.
-     - A patch above `max_file_bytes` gives only that file `too_large`.
-     - A modified file above the hash limit (the limit patched to 1 MiB for the test) gets `too_large` with no patch call.
-     - A nested repository with no commit gives `partial`/`unreadable_paths`.
-   - **Blob check.**
-     - A test hook changes a file between `git add` and its patch call: expect `changed_during_capture`, no patch for it, and `partial`.
-     - A test hook replaces a directory with a link to an outside directory after `git add`: expect its entries absent and no outside text.
-     - CRLF files with `core.autocrlf=true` that did not change get normal patches.
-   - **Exclusions.** The cases of step 7 give the same result in git mode.
-   - **Parent swap.** The link and real-directory cases of step 4 between the `stat` and the open, and after the open, run through the git-mode reads (facts and blob check). Expect the same results as in step 4. A refused parent part removes the entry and counts it in `omitted_files`, with `status: "partial"`.
-   - **Copy guard.** A copy and a hard link of `auth.json`, and a `write` step with `source` that places a CRLF copy of an operator `auth.json` with `core.autocrlf=true`, which the agent then deletes, are each a credential copy with `null` fields and no patch. Neither the bytes nor the hex `sha256` are in the capture.
+   Proves: the text part of **Changes and texts** and the fill part of **Limits** and **Capture time**, before any capture uses them.
+8. Implement files mode with the reader, the copy guard, the text builder and the fill:
+   - **Baseline map.** Size, `st_mtime_ns` and `sha256` for regular files; the kind, `st_ino` and `st_mtime_ns` for other entries.
+   - **Name form.** `match_form` for matching and output; native names for opens.
+   - **Walk.** The second walk compares with the map. Above the hash limit it uses the size and the modification time.
+   - **Content.** It comes from the buffer of the one read, through the text builder.
+   - **Skipped and refused entries.** `.git` entries are skipped. Refused entries are dropped and counted, with `partial`/`changed_during_capture`.
+   - **Refused platform.** With `capture_supported()` false, the recorder gives the refusal object and calls no reader function.
 
-   Proves: the **Git baseline**, **Agent view**, **Patch bounds** and **Blob check** criteria, and the git-mode parts of the **Exclusions**, **Copy guard** and **POSIX parent swap** criteria.
-10. Implement the fill order and the time limit:
-    - **Fill order.** Sort by path. While filling, measure the object as if `status`, `reason` and each `text_omitted` had their longest code and the counts had 20 digits. Add names up to `max_files` within `max_bytes`, then whole texts in path order. Give `too_large` or `budget`, and stop the text step when the remaining budget cannot hold an empty text field. Write the real values at the end.
-    - **Time limit.** `CAPTURE_TIME_LIMIT_SECONDS = 60.0`. A limit during the listing gives `error`/`timeout`. A limit during the texts gives `partial`/`timeout` and `text_omitted: "timeout"`. Stop the git processes on the limit and on cancellation.
+   Run `uv run pytest tests/test_workspace_capture.py -v -k "files_mode"` → expect these tests to show `PASSED`:
+   - `TestFilesMode`: `test_files_mode_added_modified_deleted` (with `content`, `size` and `sha256`), `test_files_mode_binary`, `test_files_mode_hash_limit_uses_size_and_mtime`, `test_files_mode_dot_git_entries_skipped` (a directory, a file and a link), `test_files_mode_fifo_is_other`, `test_files_mode_link_entry`, `test_files_mode_link_to_link_modified` (`modified`, no text) and `test_files_mode_refused_platform_no_read` (a spy on the reader);
+   - `TestExclusions`: `test_files_mode_exclusions` (the Codex home, staged names, an `exclude` entry, an ASCII case variant excluded, a non-ASCII case variant kept, and a change to a repo-provided `.claude/skills/<other>` file kept), `test_files_mode_unicode_macos` (macOS only: a decomposed name below a composed `exclude` entry, and a composed name below a decomposed `exclude` entry, are excluded; other decomposed names are shown composed and opened by their native name) and `test_files_mode_unicode_linux` (Linux only: a composed and a decomposed name are two entries, and an `exclude` entry matches only its own form);
+   - `TestCopyGuard`: `test_files_mode_copy_guard` (a copy and a hard link of an operator `auth.json`, and a copy of the refreshed Codex home file: `null` facts, and no credential bytes or hex `sha256` in the output; an instrumented reader shows that the text and the facts come from the pass that the guard checked) and `test_files_mode_codex_copy_unreadable` (`guard_incomplete`, no entries);
+   - `TestCaptureSwap::test_files_mode_swap`, parametrized over the 5 cases of step 4, with the expected results of the design for each;
+   - `TestSwapUnderLoad::test_files_mode_under_load` (2 seconds, captures in a loop, no marker text or outside name in any result);
+   - `TestRootIdentity::test_files_mode_root_replaced` and `test_files_mode_root_removed` (`error`/`changed_during_capture`, and the instrumented reader sees no other read).
 
-    Add `TestLimits` and `TestCaptureTime` → `uv run pytest tests/test_workspace_capture.py -k "TestLimits or TestCaptureTime" -q` → expect these tests to pass:
-    - with `max_files = 3`, ten changes give three entries and `omitted_files: 7`;
-    - one text above `max_file_bytes` gets `too_large`;
-    - 200 patches of 10 KiB to 64 KiB give `status: "ok"`, `truncated: true`, `budget` on the later files and whole texts only;
-    - the length is at or below `max_bytes` in each case, also with non-ASCII text, in both modes;
-    - for each `status` and `reason`, the object without entries is not longer than the length that step 3 measures;
-    - a capture filled up to `max_bytes = 4096` and then stopped by a time limit patched to 0.5 seconds stays at or below 4,096 characters, with `partial`/`timeout` and `text_omitted: "timeout"` on the files without text;
-    - a slow listing gives `error`/`timeout`.
+   Proves: the **Files mode** criterion, and the files-mode parts of **Exclusions**, **Copy guard**, **POSIX parent swap**, **POSIX swap under load**, **Root identity** and **Unsafe platform**.
+9. Implement the private git directory and the git command runner:
+   - **Layout and snapshot.** The layout of the design, made through `prepare_private_storage` without `git init`, with the configuration snapshot (8 keys from the worktree plus the fixed keys) and the `pathspecs` file. Python writes these files through the descriptor of `capture-<random>`. Each private path in the git environment and in the private configuration (`core.hooksPath`, `core.excludesFile`, `core.attributesFile`) is built from the canonical path.
+   - **Preflight.** `git --version` (below 2.32 gives `git_unsafe`), the two `rev-parse` calls and the `config --get` calls, after the storage check, with the preflight environment (the inherited environment with every `GIT_*` variable removed, and no private variable).
+   - **Private environment.** For every later command: every inherited `GIT_*` variable removed, then the private variables of the design, with `GIT_ATTR_NOSYSTEM=1`.
+   - **Executable.** The absolute git path from `shutil.which("git")`, used for every command and check.
+   - **Checks before each private command.** First the object store check (`git_failed` when the recorded object directory is gone), then `config --list --show-scope -z` (a result that is not exactly the snapshot in the `local` scope gives `git_unsafe`). After a failed check, no further git command runs.
+   - **Command runner.** It streams the output, stops the process at the time limit, and never puts stderr into a result or a log.
+   - **Test hook.** A hook runs before each git command.
+   - **Real-git fixture.** The session fixture runs the check of step 1 with the same executable, and calls `pytest.fail` with the message `git does not apply GIT_CONFIG_GLOBAL and GIT_CONFIG_NOSYSTEM (a git wrapper, or git older than 2.32): put a real git binary first on PATH, for example $(dirname "$(xcrun --find git)") on macOS` when it fails.
+   - **Git version in the log.** `pytest_report_header` in `tests/conftest.py` also prints `git --version`, so the CI log shows the git that the tests used.
 
-    Proves: the **Limits** and **Capture time** criteria.
-11. Implement the private report and the metadata summary:
-    - `write_failed_run_report(capture)` writes `workspace-run-<time>-<id>.json` through `open_private_report`, only for a capture with at least one entry. Any `Exception` (an `OSError` on Windows) gives one fixed warning.
-    - `metadata_summary(...)` returns only `mode`, `status`, `reason`, `truncated`, `total_files`, `omitted_files`, `run_failed` and `report`.
+   Run `uv run pytest tests/test_workspace_capture.py -v -k "TestPrivateGitDirectory or TestConfigurationCheck"` → expect these tests to show `PASSED`. They call the preflight and the command runner directly, on a test worktree, with no capture:
+   - `TestPrivateGitDirectory::test_no_template_hooks`. An `init.templateDir` with a hook in the user configuration does not reach the private directory.
+   - `TestPrivateGitDirectory::test_snapshot_keys_only`. The private `git/config` holds the 8 snapshot keys with the values of the worktree and the fixed keys, and nothing else.
+   - `TestPrivateGitDirectory::test_environment_of_each_command`. A spy on the command runner sees, on each preflight command, the inherited environment with no `GIT_*` variable and no private variable; and, on a private command (`ls-files -z`), `GIT_ATTR_NOSYSTEM=1`, `GIT_CONFIG_NOSYSTEM=1`, the private `GIT_CONFIG_GLOBAL`, `GIT_DIR` and `GIT_INDEX_FILE`, and no inherited `GIT_*` variable. With a base given through a link, each private path in that environment and in the private configuration starts with the canonical path.
+   - `TestPrivateGitDirectory::test_missing_object_store_git_failed`. With the recorded object directory removed before a private command, the result is `git_failed`, and the spy sees no `config --list` call after the object store check.
+   - `TestConfigurationCheck`, skipped on Windows. The test home has a user configuration with a marker key, and each wrapper logs its subcommands:
+     - `test_wrapper_drops_global`;
+     - `test_wrapper_sets_system` (it drops `GIT_CONFIG_NOSYSTEM` and sets `GIT_CONFIG_SYSTEM` to a file with a marker key);
+     - `test_wrapper_adds_parameters`.
 
-    Add `TestPrivateReport` (mode check skipped on Windows; a Windows-only case expects no file and the fixed warning) → `uv run pytest tests/test_workspace_capture.py -k TestPrivateReport -q` → expect these results:
-    - a `0600` file under `$AIREDALE_OUTPUT_DIR` holds the capture JSON;
-    - for a capture with a credential copy, the file holds neither the credential bytes nor their hex `sha256`;
-    - an empty capture writes no file;
-    - the summary has only fixed codes, booleans and integers.
+     Each gives `git_unsafe`, with no command after the failed `config` call in the log.
+   - `TestConfigurationCheck::test_old_git_version`. A fake git that answers `git version 2.31.0` gives `git_unsafe` from the preflight, before any private command.
 
-    Then run `uv run pytest -q && uv run ruff check . && uv run pyright` → expect all green, and run `jj commit -m "feat(workdir): capture workspace changes before cleanup"`.
-    Proves: the report rules that step 13 uses.
+   Proves: the **Configuration check** criterion, the runner part of **Private git directory**, and the git part of **Capture failure** (the object store check). Step 10 proves the rest of **Private git directory** and **Clean environment** through captures.
+10. Implement git mode:
+    - **Baseline.** The order of "Baseline after setup" in the design: platform check, root identity, fingerprints, storage, preflight, snapshot, `read-tree` into `baseline.index`, a stream of `ls-files -s -z` for the git link paths and for the excluded tracked names whose bytes are not their name form, the `pathspecs` file (with `:(exclude,literal)` entries for both lists, in the bytes of the index), `add -A --pathspec-from-file`, then a second stream that counts the kept entries that are not git links. These inventory passes keep nothing else. No listing of the repository is kept. Python drops each `diff-files` record of an excluded path.
+    - **Capture.** `check_root()`. Then `capture.index` copied from `baseline.index`, `add --refresh --pathspec-from-file` only when the count is above 0, and the streams of `diff-files -z --no-renames --ignore-submodules=all -- . <exclusions>` and `ls-files -z --others --exclude-standard -- . <exclusions>`, with the exclusions in the name form of step 5.
+    - **Old blobs.** The protocol of the design: `cat-file --batch-check`, then `cat-file --batch` for the ids within the bounds, a header check (id, `blob`, size), an exact read, and the Python id check (`sha1`, or `sha256` for that object format). `missing` and a digest that is not equal give `null` facts and `changed_during_capture` for that entry. Any other answer gives `git_failed`.
+    - **Records.** Deleted entries come from the `diff-files` record (old mode and id from the private index), with no live-parent check. `change` is `modified` when the old and new kinds are the same, else `type_changed`. New sides go through the reader: a refused parent part drops the entry, and a refused last part gives `changed_during_capture`. A trailing `/` gives a nested-repository entry. Each record of a file and directory replacement is its own entry.
+    - **Copy guard and texts.** The guard of step 6 on both sides, with the remembered `write` targets, then the text builder and the fill of step 7.
+
+    Run `uv run pytest tests/test_workspace_capture.py -v -k "git_mode"` → expect these tests to show `PASSED`:
+    - `TestPrivateGitDirectory::test_git_mode_planted_commands_do_not_run`. Each planted command writes a marker file: filter drivers `evil` and `Ev.il` (`clean` and `process`) in the clone configuration with a matching `.gitattributes`, `core.fsmonitor`, `diff.external`, and a `post-index-change` hook in the clone hooks and through a planted `core.hooksPath`. First a positive control runs a normal git command in the worktree and sees each marker file, so the fixture works. Then, after a new fixture, a baseline and a capture make no marker file.
+    - `TestPrivateGitDirectory::test_git_mode_race_injection`. The hook adds a new driver to the clone configuration and `* filter=<new>` to `.gitattributes` right before each command of the baseline and of the capture. Expect no marker file. Its positive control shows that the new driver runs with a normal command.
+    - `TestPrivateGitDirectory::test_git_mode_user_ignore_and_attributes_ignored`. A default user ignore file, a user ignore file set with `core.excludesFile`, and a default user attributes file under the test home have no effect on the records.
+    - `TestPrivateGitDirectory::test_git_mode_tracked_submodule_not_checked`. A tracked submodule has a `core.fsmonitor` command in its own configuration. The positive control runs a normal `git add -A` in the worktree and sees the marker file. Then, after a new fixture, a baseline and a capture make no marker file, and a change inside the submodule gives no entry.
+    - `TestCleanEnvironment::test_git_mode_hostile_variables`. `GIT_DIR` and `GIT_INDEX_FILE` set to another repository, `GIT_CONFIG_PARAMETERS` with a filter and `GIT_EXTERNAL_DIFF` set only around the recorder calls give the same capture and no marker file. They are not set around the `WorkspaceManager` calls, which use the ambient environment (`src/airedale/workdir.py:233-260`).
+    - `TestGitBaseline::test_git_mode_setup_steps_not_reported` (`write`, `restore` and `remove` steps, then agent changes: only the agent changes, with patches);
+    - `TestAgentView::test_git_mode_real_index_head_exclude_unchanged` (the bytes of the real index, `HEAD` and `info/exclude` are the same before and after, and `git status --porcelain` after the baseline is the same as without capture);
+    - `TestStorageLocation::test_git_mode_unsafe_storage_no_git_command` (with the unsafe fixture: `unsafe_storage`, and the spy sees no git command);
+    - `TestChangesAndTexts`, each with the expected result of the design:
+      - `test_git_mode_one_line_change_in_large_file` (100 KiB);
+      - `test_git_mode_directory_deleted` (each file is `deleted` with a `-` patch);
+      - `test_git_mode_file_to_directory` and `test_git_mode_directory_to_file` (one entry for each record);
+      - `test_git_mode_link_to_file` (`type_changed`, no text) and `test_git_mode_link_to_link_modified` (`modified`, no text);
+      - `test_git_mode_mode_only` (`no_text_change`);
+      - `test_git_mode_crlf_unchanged_absent` and `test_git_mode_crlf_changed_real_lines` (with `core.autocrlf=true`);
+      - `test_git_mode_nested_repository` (`kind: "other"`);
+      - `test_git_mode_split_index_in_user_config` (`core.splitIndex=true` in the test home before the worktree is made: the capture still works, because the private index is built from the tree);
+      - `test_git_mode_empty_baseline_new_file` (an empty tree: the refresh is skipped, and the new file is `added`);
+      - `test_git_mode_tracked_submodule_not_reported` (a change inside a tracked submodule and a new commit of it give no entry);
+      - `test_git_mode_control_name` (a path with a line feed: `control_name`).
+    - `TestVerifiedBytes`:
+      - `test_git_mode_change_between_listing_and_read` (the hook changes the file after the listing: the reader's bytes in both the facts and the text);
+      - `test_git_mode_tampered_loose_object` (a loose object of the old side of a modified file replaced in the clone: `size`, `sha256` and `binary` all `null`, `changed_during_capture`, no text);
+      - `test_git_mode_missing_object` (one loose object of the old side of a modified file removed: `missing`, then `size`, `sha256` and `binary` all `null` and `changed_during_capture` for that entry);
+      - `test_git_mode_cat_file_protocol_errors`, parametrized over a fake `cat-file` that answers another id, another type, another size, a reply that ends early, or a nonzero exit code: each gives `git_failed`;
+      - `test_git_mode_file_changes_during_read` (the hook makes a file grow during the reader pass: `changed_during_capture`, `null` facts).
+    - `TestExclusions`:
+      - `test_git_mode_exclusions`: the cases of step 8, plus an `exclude` entry that holds tracked files, and a git wrapper log that shows the exclusion pathspecs on `add -A`, `add --refresh`, `diff-files` and `ls-files`, and no record of an excluded path in the output of `add`, `diff-files` or `ls-files --others` (the two `ls-files -s` inventory passes and the reads of control files are allowed);
+      - `test_git_mode_excluded_gitignore_rule_applies`: an excluded `.gitignore` whose rule hides another file; that file is absent, and no byte of the `.gitignore` is in the output;
+      - `test_git_mode_decomposed_tracked_name_excluded` (macOS only): the baseline tree holds `café/tracked` in decomposed bytes (committed with `core.precomposeunicode=false`), the repository then has `core.precomposeunicode=true`, and `exclude` has the composed `café`. A setup `write` step and then the agent change the file. Expect the decomposed bytes as an `:(exclude,literal)` entry in the `pathspecs` file, the blob of that name in the private index after the baseline equal to the blob of the tree (git did not hash it), and no entry for it in the capture;
+      - `test_git_mode_unicode_macos` (macOS only): a decomposed name below a composed `exclude` entry, and a composed name below a decomposed `exclude` entry, are excluded; the `pathspecs` file holds the composed entry; other names are shown composed;
+      - `test_git_mode_unicode_linux` (Linux only, with `core.precomposeunicode=true` in the repository configuration): a composed and a decomposed name are two entries.
+    - `TestCopyGuard::test_git_mode_copy_guard`: the cases of step 8, plus a `write` step with a non-canonical `source` path that places a CRLF copy of an operator `auth.json` with `core.autocrlf=true`, which the agent then deletes. Expect a credential copy with no text.
+    - `TestCaptureSwap::test_git_mode_swap`: the 5 cases of step 4, through a git-mode capture, with the git-mode results of the design. For a link before the `stat` of a directory that git listed a file below, the entry is dropped and counted in `omitted_files`, with `status: "partial"`.
+    - `TestSwapUnderLoad::test_git_mode_under_load`, `TestRootIdentity::test_git_mode_root_replaced` and `TestRootIdentity::test_git_mode_root_removed`, as in step 8.
+
+    Proves: the **Git baseline**, **Agent view**, **Changes and texts**, **Verified bytes**, **Private git directory** and **Clean environment** criteria, the git part of **Storage location**, and the git-mode parts of **Exclusions**, **Copy guard**, **POSIX parent swap**, **POSIX swap under load** and **Root identity**.
+11. Implement the time limit, and check the limits through both captures:
+    - **Time limit.** `CAPTURE_TIME_LIMIT_SECONDS = 60.0`, read through an injectable clock. A limit during the listing gives `error`/`timeout`. A limit during the texts gives `timeout` only to the entries without a final result, and `null` facts to the entries with no copy-guard decision.
+
+    Run `uv run pytest tests/test_workspace_capture.py -v -k "TestLimits or TestCaptureTime"` → expect these tests to show `PASSED`:
+    - `TestLimits`: `test_max_files_through_capture` and `test_length_bound` (at or below `max_bytes` with many changes, also with non-ASCII text), each parametrized over both modes;
+    - `TestCaptureTime` (with a controlled clock, in both modes):
+      - `test_timeout_in_text_step` (`partial`/`timeout`, `timeout` only on entries without a final result, `credential_copy` and `not_a_file` kept);
+      - `test_full_budget_then_timeout` (`max_bytes = 4096`, filled, then the time limit: the length stays at or below 4,096);
+      - `test_changed_during_capture_has_priority`;
+      - `test_timeout_before_guard_decision` (`null` facts and `timeout`);
+      - `test_timeout_in_listing` (`error`/`timeout`).
+
+    Proves: the **Limits** and **Capture time** criteria through the captures.
+12. Implement the private report and the summary:
+    - **Report.** `write_failed_run_report(capture)` writes `workspace-run-<time>-<id>.json` through `open_private_report`, only for a capture with entries. Any `Exception` gives one fixed warning and `not_written`.
+    - **Summary.** `metadata_summary(...)` returns only the 8 fields of the design.
+
+    Run `uv run pytest tests/test_workspace_capture.py::TestPrivateReport -v`, then `uv run pytest -q && uv run ruff check . && uv run pyright` → expect these tests to show `PASSED`:
+    - `test_report_written_0600` (POSIX);
+    - `test_report_has_no_credential`;
+    - `test_empty_capture_no_report`;
+    - `test_report_failure_not_written` (a capture with entries and `open_private_report` patched to raise: no file, the fixed warning and `not_written`);
+    - `test_empty_capture_report_none` (a failed run with a capture that has no entries: no call to `open_private_report`, and `report: "none"`);
+    - `test_summary_fields_only`.
+
+    Also expect all checks green, then run `jj commit -m "feat(workdir): capture workspace changes before cleanup"`.
+    Proves: the report and summary rules that step 14 uses.
 
 ### Run wiring (commit `feat(experiment): add workspace capture to run output and failed-run reports`)
 
-12. In `src/airedale/types.py`, add `HarnessResult.workspace: dict[str, Any] | None = None`. `to_output_data()` adds `workspace` only when it is set. Extend `tests/test_types.py` → `uv run pytest tests/test_types.py -k HarnessResult -q` → expect exactly four keys without capture, and five with it.
+13. In `src/airedale/types.py`, add `HarnessResult.workspace: dict[str, Any] | None = None`. `to_output_data()` adds `workspace` only when it is set. Extend `tests/test_types.py` → `uv run pytest tests/test_types.py -v -k HarnessResult` → expect `test_to_output_data_shape` (four keys without capture) and `test_to_output_data_with_workspace` (five keys) to show `PASSED`.
     Proves: the output shape stays the same without capture (part of the **Success path** criterion).
-13. In `src/airedale/experiment.py`, change `_task_body`:
-    - **Open.** When `scenario.workdir` has `capture`, open the recorder after `workspace()` and before `create_runner`. Use git mode when `workdir.repo` is set. Measure `elapsed` before the capture.
+14. In `src/airedale/experiment.py`, change `_task_body`:
+    - **Open.** When `scenario.workdir` has `capture`, open the recorder after `workspace()` and before `create_runner`, with git mode when `workdir.repo` is set. Measure `elapsed` before the capture.
     - **Capture.** Run it outside any `except` block on success, on a runner `Exception` and on `RunTimeoutError`. Run none on `CancelledError`, `KeyboardInterrupt` and `SystemExit`.
     - **Success.** Set `result.workspace`.
     - **Failure.** Write the report, log one fixed line, and raise the same error object.
-    - **Metadata.** When `LLMObs.enabled`, annotate `metadata.workspace_capture`.
-    - **Baseline failure.** It gives `baseline_failed`, and the run continues.
+    - **Metadata.** When `LLMObs.enabled`, call `LLMObs.annotate(metadata={"workspace_capture": ...})` while the task runs.
+    - **Contained failures.** Catch each failure of the baseline, the capture, the report, the annotation and the recorder cleanup, so that none of them can replace the run outcome.
 
-    Add an optional `scenario` argument to the `run_cell` fixture in `tests/conftest.py`. Create `tests/test_experiment_capture.py` with `TestCaptureSuccessPath`, `TestCaptureRunnerErrorPath`, `TestCaptureTimeoutPath`, `TestCaptureCancellation` and `TestCaptureFailure`. These tests set `experiment_module.LLMObs.enabled` to `True` and record the `annotate` calls → `uv run pytest tests/test_experiment_capture.py tests/test_experiment_timeout.py tests/test_experiment_errors.py -q` → expect these tests to pass:
-    - **Success.** A runner that writes a file gives a row with `output["workspace"]` that lists it. Without capture, the row output has exactly the four keys of today.
-    - **Runner error.** A runner that writes a file and raises `ValueError` gives row output `None`, the same error type and text as without capture, a `0600` report that lists the file, a summary with only fixed codes and numbers, and one fixed log line that names the report.
-    - **Timeout.** A runner that writes a file and then blocks, with `timeout_seconds=0.2`, gives the `RunTimeoutError` text pattern of `tests/test_experiment_timeout.py:48-58`, a capture after the runner was cancelled, and a report.
-    - **Cancellation.** An outside cancellation gives the same `CancelledError`, no capture call (a spy on `capture`) and no report.
-    - **Capture failure.** A runner that deletes the object directory of the clone (found with `git rev-parse --git-path objects`) on a successful run gives a successful row with `status: "error"` and `reason: "git_failed"`. The text `fatal` is in neither the serialized output nor the `caplog` text.
-    - **Existing tests.** The existing timeout and error tests stay green.
+    Add an optional `scenario` argument to `run_cell` in `tests/conftest.py`. Create `tests/test_experiment_capture.py`. The tests set `experiment_module.LLMObs.enabled` to `True` and record `annotate` calls with a flag that shows that the task had not returned yet → `uv run pytest tests/test_experiment_capture.py tests/test_experiment_timeout.py tests/test_experiment_errors.py -v` → expect these tests to show `PASSED`:
+    - `TestCaptureSuccessPath`: `test_success_output_has_workspace` (with the `annotate` call while the task runs; this proves the call site only, as the design states) and `test_no_capture_four_keys`;
+    - `TestCaptureRunnerErrorPath`:
+      - `test_runner_error_same_object` (a spy on `safe_error` gets the runner's exception object, and the row error is the same sanitized text as without capture);
+      - `test_runner_error_report` (POSIX: a `0600` report with the capture, a summary with only fixed codes and numbers, and one fixed log line);
+      - `test_runner_error_report_not_written` (a capture with entries and `open_private_report` patched to raise: no file, a fixed warning and `not_written`).
+    - `TestCaptureTimeoutPath::test_timeout_capture_after_cancel`: the `RunTimeoutError` text pattern of `tests/test_experiment_timeout.py:48-58`, the capture after the runner was cancelled, and a report on POSIX.
+    - `TestCaptureCancellation::test_outside_cancel_no_capture`: the same `CancelledError`, no capture call and no report.
+    - `TestCaptureFailure`:
+      - `test_clone_objects_deleted` (a modified tracked file and the clone object directory deleted by the runner: the object store check gives a successful row with `error`/`git_failed`, with no `config --list` call after the check, and no `fatal` in the output or in `caplog`);
+      - `test_baseline_failure_still_runs_runner`;
+      - `test_injected_failures_keep_outcome` (parametrized over the capture, the report, the annotation and the recorder cleanup, for a success and for a runner error).
+    - `TestWindowsRefusal`, in files mode so that it runs on Windows with no git, with `capture_supported` patched to `False` on POSIX and unpatched on Windows: `test_refused_success`, `test_refused_runner_error` and `test_refused_timeout`. Each gives a capture object with `error`/`unsafe_platform` and no entries, no call to the reader (a spy) and the run result unchanged. The two failed runs write no report file and have `report: "none"`.
+    - The existing timeout and error tests.
 
     Then run `uv run pytest -q && uv run ruff check . && uv run pyright` → expect all green, and run `jj commit -m "feat(experiment): add workspace capture to run output and failed-run reports"`.
-    Proves: the **Success path**, **Runner error path**, **Timeout path**, **Cancellation** and **Capture failure** criteria.
+    Proves: the **Success path**, **Runner error path**, **Timeout path**, **Cancellation** and **Capture failure** criteria, and the code part of **Windows**.
 
 ### Docs (commit `docs: document workspace capture`)
 
-14. Update the docs:
-    - `README.md`, "Working directories": the `capture` key and its table, the limits, the `exclude` rules, a note that `output.workspace` holds file content and goes to LLM Observability, the limit of the copy guard, the safe reader and its `unsafe_platform` refusal, the private git directory in the user cache directory, and the trust note.
-    - `README.md`, "Private report of a failed run": the file `workspace-run-<time>-<id>.json`.
-    - `AGENTS.md`: the `workdir` contract in section 2.1, the `HarnessResult` contract in section 4 (`workspace` key), and the `metadata.workspace_capture` summary in section 5.
+15. Update `README.md` ("Working directories" and "Private report of a failed run") and `AGENTS.md` (the `workdir` contract in section 2.1, the `HarnessResult` contract in section 4, and the summary in section 5). Change `.github/workflows/ci.yml` so that both test jobs run `uv run pytest -rs`, which keeps the session header and lists each skipped test with its reason in the log. Add one step to `test-windows (py3.13)` after the suite: `uv run pytest tests/test_experiment_capture.py::TestWindowsRefusal -v`, which prints the id and the result of each refusal test. Then check each item on its own:
+    - Run `for t in "capture = true" "max_file_bytes" "workspace-run-" "credential_copy" "workspace_capture" "unsafe_platform" "unsafe_storage" "git_unsafe" "changed_during_capture" "Linux and macOS" "user cache directory" "safe reader"; do grep -q -- "$t" README.md && echo "README ok: $t" || echo "README MISSING: $t"; done`.
+    - Run the same loop for `AGENTS.md` with `"capture"`, `"workspace"`, `"workspace_capture"`, `"unsafe_platform"` and `"private git directory"`.
+    - Run `jj commit -m "docs: document workspace capture"`.
 
-    Then run `grep -n "capture = true\|workspace-run-\|credential_copy\|workspace_capture\|git_unsafe\|unsafe_platform\|changed_during_capture" README.md AGENTS.md` → expect matches in both files, and run `jj commit -m "docs: document workspace capture"`.
-    Proves: the **Docs** criterion (the Reviewer reads the text at PR review).
+    → expect one `ok` line for each item and no `MISSING` line.
+    Proves: the **Docs** criterion. The Reviewer reads the text at PR review.
 
 ### Full checks and PR update
 
-15. Run the CI commands locally, with the real git of step 2 → `uv run ruff format --check . && uv run ruff check --no-fix . && uv run pyright && uv run pytest -q` → expect all green, and no test reports the real-git failure message.
+16. Run the CI commands locally, with the git of step 1 → `uv run ruff format --check . && uv run ruff check --no-fix . && uv run pyright && uv run pytest -rs` (no `-q`, so the session header is printed) → expect all green, the header line with `git version` 2.32 or later, and no test that reports the real-git failure message.
     Proves: the change passes the same checks as the required CI jobs, on POSIX.
-16. Push and update the PR:
-    - Move the branch to the last commit and push: `jj bookmark set romain.marcadier/capture-workspace-changes -r @- && jj git push --bookmark romain.marcadier/capture-workspace-changes`.
+17. Push and update the PR:
+    - Move the branch and push: `jj bookmark set romain.marcadier/capture-workspace-changes -r @- && jj git push --bookmark romain.marcadier/capture-workspace-changes`.
     - Update the PR description with the `jj-pr` rules of the workflow: WHY before WHAT, links only to GitHub or Jira issues, no CI test list, `Fixes: DataDog/airedale#40`.
     - Run the grep check of the PR description rules on the body file.
-    - Reply in each of the 12 Copilot review threads with the commit or the design section that handles it.
+    - After the push, read all review threads again with GraphQL (`reviewThreads`, with `isResolved`, the path, the line and the first comment). Do not use the counts of the starting conditions.
+    - Reply in each unresolved thread with the design section that handles it. For the threads of 2026-12-07, these are: "Platforms" for Windows; "Capture", deleted entry, for whole-directory deletions; "Private git directory", location, for the cache; "Constraints", one source for each output byte, for the guard and the patch bytes; "Capture", old blobs, for the object store; and "Private git directory", check of the configuration and trust contract, for the wrapper. A new thread gets its own answer, or a fix and a new commit.
+    - Resolve each thread with the GraphQL `resolveReviewThread` mutation, because `main` needs resolved conversations before a merge. Then read the threads again.
 
-    → expect no output from the grep, the new head on the PR, and a reply in each thread.
+    → expect no output from the grep, the new head on the PR, a reply in each thread that was unresolved, and zero threads with `isResolved: false` in the last read.
     Proves: the PR text matches the content, and each review thread has an answer.
-17. Wait for the CI result of the pushed head, in one foreground call, because the **Windows** and **Windows reparse points** criteria are CI checks → `gh pr checks 88 -R DataDog/airedale --watch` → expect `checks`, `test (py3.11)` to `test (py3.14)` and `test-windows (py3.13)` to pass. In the Windows job log, `TestWindowsReparsePoints` must show passed tests, with only the file-link case allowed to skip.
-    Proves: the **Windows**, **Windows reparse points** and Windows **Root identity** criteria, and the Linux matrix.
-18. Only if a git-mode test fails only in CI, check the git version that CI used → `gh run view <run id> --log | grep -i "git version"` → expect 2.32 or later. If it is older, stop and report to the Delivery Lead, because this changes an assumption of the design.
-    Proves: a CI-only failure is not caused by a git without `GIT_CONFIG_GLOBAL`.
+18. Request a readiness check on the pushed head from the Reviewer. The Reviewer reads the checks of that head with `gh pr checks 88 -R DataDog/airedale --json name,bucket --jq '[.[] | select(.name != "devflow/mergegate")]'`. Nobody waits on `devflow/mergegate`, which needs a human. In the `test-windows (py3.13)` log, the Reviewer checks the header line `git version` and the output of the `TestWindowsRefusal` step → expect `pass` for `checks (format, lint)`, `test (py3.11)`, `test (py3.12)`, `test (py3.13)`, `test (py3.14)`, `test-windows (py3.13)`, `verify LICENSE-3rdparty.csv`, `CodeQL` and the three `Analyze (...)` checks, and the lines `test_refused_success PASSED`, `test_refused_runner_error PASSED` and `test_refused_timeout PASSED` in the Windows log.
+    Proves: the **Windows** criterion and the Linux matrix.
 
 ### Live check of the harness files
 
-19. Run a throwaway script outside the repository, one run per engine (Claude, Codex, pi):
-    - Use an empty workspace from `WorkspaceManager`, with `capture = true`.
-    - Use `create_runner` with a scenario that has no skills and no MCP servers, and the prompt `Reply with the word OK. Do not use tools.`
-    - Print `json.dumps(capture["files"])`.
+19. Run a throwaway script outside the repository, one run per engine:
+    - **Engines and auth.** Claude with `anthropic/claude-sonnet-4-6` (`ANTHROPIC_API_KEY` or the gateway configuration). Codex with `openai/gpt-5.5` (`OPENAI_API_KEY`, the gateway configuration or `codex login`). Pi with `anthropic/claude-sonnet-4-6` and `harness = "pi"`.
+    - **Run.** An empty workspace from `WorkspaceManager` with `capture = true`, `create_runner` with a scenario that has no skills and no MCP servers, and the prompt `Reply with the word OK. Do not use tools.`
+    - **Output.** For each engine, print only `<engine>: status=<status> reason=<reason> total_files=<n> omitted_files=<n> truncated=<bool> entries=<n>` and, for each entry, the first part of its path when it is `.claude`, `.codex`, `.pi` or `.dd-ai-devx-codex-home`, else `<other>`. Never print a path, a text or a fact.
 
-    Command: `uv run python <scratch directory>/live_capture.py claude codex pi` → expect `[]` for each engine.
-    - **Credential path found.** If an engine writes a file that holds a credential, add its path to the exclusion rules with a test (as in step 6). Commit it as a new commit `fix(workdir): exclude <path> from the workspace capture`, and run steps 15 to 17 again.
+    Command: `uv run python <scratch directory>/live_capture.py claude codex pi` → expect, for each engine, `status=ok reason=None total_files=0 omitted_files=0 truncated=False entries=0`. Any other status (for example `unsafe_platform` or `baseline_failed`) means that the check did not run, not that it passed.
+    - **An engine writes a file.** If an engine writes a file that holds a credential, add its path to the exclusion rules with a test (as in step 5). Commit it as `fix(workdir): exclude <path> from the workspace capture`, and run steps 16 to 18 again.
     - **Other file found.** List it in the README as a known harness file.
-    - **No credentials on the machine.** Report `Live check: not run (<missing item>)` to the Delivery Lead.
+    - **No credentials.** Report `Live check: not run (<missing item>)`. The **Harness files** criterion then stays unproved until someone runs the script.
 
     Proves: the **Harness files** criterion.
 
 ### Remove the design and plan files
 
-20. After steps 1 to 19 are complete and the local tests pass, delete the review documents → `rm _docs/design.md _docs/plan.md && jj commit -m "chore: remove design and plan documents" && jj bookmark set romain.marcadier/capture-workspace-changes -r @- && jj git push --bookmark romain.marcadier/capture-workspace-changes` → expect `gh pr view 88 -R DataDog/airedale --json files,isDraft` to show no `_docs/` file and `isDraft: true`. The PR leaves draft only through the readiness steps of the workflow.
-    Proves: the review documents do not reach `main`.
+20. After steps 1 to 19, delete the review documents and ask for a readiness check of the new head → `rm _docs/design.md _docs/plan.md && jj commit -m "chore: remove design and plan documents" && jj bookmark set romain.marcadier/capture-workspace-changes -r @- && jj git push --bookmark romain.marcadier/capture-workspace-changes` → expect `gh pr view 88 -R DataDog/airedale --json files,isDraft,headRefOid` to show no `_docs/` file, `isDraft: true` and the new head, and a readiness request for that head. The PR leaves draft only through the readiness steps of the workflow.
+    Proves: the review documents do not reach `main`, and the readiness check covers the final head.
 
 ## Safe stop and recovery
 
-- **Safe stop points.** After the commits of steps 3, 5, 11, 13 and 14, the suite is green and the branch can stay as it is. Stop there when a run ends. Do not stop in the middle of a step with a failing suite.
-- **A step fails.** Fix it inside the same step. To start the step again, run `jj restore` on the files of that step. To drop a whole unpushed change, run `jj abandon @`. Do not change a test expectation to match the code unless the design says the new expectation.
-- **Real-git failure message.** Put the real binary first on `PATH` (step 2), and run the tests again. Do not weaken the check of the configuration, and do not skip the tests.
-- **The reader follows a link or a junction, or reads through a part replaced between its check and its open, in a test.** Stop the step and fix the reader. Do not mark the test as expected to fail. If no fix within the design rules exists for a platform, stop and report to the Delivery Lead. The issue goes back to `design`.
-- **A new way for git to run a command.** If a test of step 8 finds one that the private configuration does not block, stop and report to the Delivery Lead. The issue goes back to `design`.
-- **A design rule cannot be met** (for example, the CI git is older than 2.32, or ddtrace drops the metadata summary). Stop, keep the last green commit, and report the evidence to the Delivery Lead. The issue goes back to `design`. Do not change the design rule in the code.
-- **CI fails only on Windows.** A platform skip is allowed only where the design allows it: the report mode, the FIFO, the file symbolic link, the POSIX reader tests and the git wrappers. The junction tests must run. Any other Windows failure is a defect to fix in the code. A read through a junction follows the design fallback: the Windows reader is replaced by the `unsafe_platform` refusal.
+- **Safe stop points.** After the commits of steps 3, 4, 12, 14 and 15, the suite is green and the branch can stay as it is. Stop there when a run ends. Do not stop in the middle of a step with a failing suite.
+- **A step fails.** Fix it inside the same step. To start the step again, run `jj restore` on the files of that step. To drop a whole unpushed change, run `jj abandon @`. Do not change a test expectation to match the code unless the design states the new expectation.
+- **Real-git failure message.** Put the real binary first on `PATH` (step 1), and run the tests again. Do not weaken the check of the configuration, and do not skip the tests.
+- **The reader follows a link, or reads through a part replaced between its check and its open, in a test.** Stop the step and fix the reader. Do not mark the test as expected to fail. If no fix within the design rules exists, stop and report to the Delivery Lead. The issue goes back to `design`.
+- **A planted command runs, or a positive control does not.** A planted command that runs means a defect: stop and fix it, or report to the Delivery Lead if the private configuration cannot block it (back to `design`). A positive control that fails means a broken fixture: fix the fixture before any negative test counts.
+- **A design rule cannot be met** (for example, the CI git is older than 2.32). Stop, keep the last green commit, and report the evidence to the Delivery Lead. The issue goes back to `design`. Do not change the design rule in the code.
+- **CI fails only on Windows.** A platform skip is allowed only for the POSIX-only tests: the reader, the captures, the wrappers, the report mode and the FIFO. `test_capture_refused` must run on Windows. Any other Windows failure is a defect to fix in the code.
 - **After a push.** Do not rewrite pushed commits. Fix with a new commit on top. The config commit of step 3 is rewritten with `jj squash` only because it is not pushed yet.
