@@ -129,6 +129,12 @@ def create_runner(
             gateway_headers=resolved.headers,
             gateway_credentials_helper=credentials_helper,
             gateway_api_key=resolved.api_key,
+            gateway_api_key_envs=[
+                config.api_key_env
+                for config in (gateway.providers.values() if gateway is not None else ())
+                if config.api_key_env
+            ],
+            env_policy=scenario.env,
         )
 
     resolved = resolve_provider_config("openai", gateway)
