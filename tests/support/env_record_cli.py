@@ -1,0 +1,19 @@
+# Unless explicitly stated otherwise all files in this repository are licensed under the Apache-2.0 License.
+#
+# This product includes software developed at Datadog (https://www.datadoghq.com/) Copyright 2026-present Datadog, Inc.
+
+from __future__ import annotations
+
+import json
+import os
+import sys
+from pathlib import Path
+
+path, names, code = sys.argv[1:4]
+Path(path).write_text(
+    json.dumps(
+        {"names": sorted(os.environ), "values": {n: os.environ.get(n) for n in json.loads(names)}, "pid": os.getpid()}
+    )
+)
+sys.stdout.buffer.write(sys.stdin.buffer.read())
+sys.exit(int(code))
