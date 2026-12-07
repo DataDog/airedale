@@ -139,6 +139,6 @@ def test_bash_environment_reaches_fake_endpoint(tmp_path, monkeypatch, fake_mess
         )
 
     asyncio.run(run())
-    results = [block for request in handler.requests for block in _tool_results(request)]
     assert len(handler.requests) >= 2
+    results = _tool_results(handler.requests[1])
     assert any("PATH" in json.dumps(block.get("content")) for block in results)
