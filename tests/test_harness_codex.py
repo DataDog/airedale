@@ -29,7 +29,7 @@ from airedale.harness.codex import (
     CODEX_BUILTIN_TOOLS,
     CODEX_EFFORTS,
     CODEX_MCP_RESOURCE_TOOLS,
-    CODEX_NETWORK_ACCESS_OVERRIDE,
+    CODEX_NETWORK_ACCESS_OVERRIDES,
     CODEX_SANDBOX_PRESETS,
     CODEX_UNREMOVABLE_BUILTIN_TOOLS,
     ISOLATED_CODEX_HOME_DIRNAME,
@@ -370,7 +370,7 @@ class TestCodexSandbox:
         _run_fake(runner)
         assert fake_codex.start_kwargs["sandbox"] == Sandbox.read_only
         assert fake_codex.thread.turn_kwargs["sandbox"] == Sandbox.read_only
-        assert CODEX_NETWORK_ACCESS_OVERRIDE not in fake_codex.config.config_overrides
+        assert not set(CODEX_NETWORK_ACCESS_OVERRIDES) & set(fake_codex.config.config_overrides)
         assert runner._run_metadata()["codex_sandbox"] == "read-only"
         assert "codex_network_access" not in runner._run_metadata()
 
@@ -383,7 +383,7 @@ class TestCodexSandbox:
         _run_fake(CodexRunner(cwd=tmp_path, sandbox=sandbox, codex_factory=fake_codex.factory))
         assert fake_codex.start_kwargs["sandbox"] == preset
         assert fake_codex.thread.turn_kwargs["sandbox"] == preset
-        assert CODEX_NETWORK_ACCESS_OVERRIDE not in fake_codex.config.config_overrides
+        assert not set(CODEX_NETWORK_ACCESS_OVERRIDES) & set(fake_codex.config.config_overrides)
 
     def test_workspace_write_with_network(self, fake_codex, tmp_path):
         fake_codex.handle.events = [_completed()]
@@ -394,7 +394,12 @@ class TestCodexSandbox:
         assert fake_codex.start_kwargs["sandbox"] == Sandbox.workspace_write
         # A turn preset would send networkAccess=false and replace the thread policy.
         assert "sandbox" not in fake_codex.thread.turn_kwargs
-        assert CODEX_NETWORK_ACCESS_OVERRIDE in fake_codex.config.config_overrides
+        overrides = fake_codex.config.config_overrides
+        assert "sandbox_workspace_write.network_access=true" in overrides
+        # The thread policy also takes the workdir's .codex/config.toml: pin the values the turn preset sends.
+        assert "sandbox_workspace_write.writable_roots=[]" in overrides
+        assert "sandbox_workspace_write.exclude_slash_tmp=false" in overrides
+        assert "sandbox_workspace_write.exclude_tmpdir_env_var=false" in overrides
         metadata = runner._run_metadata()
         assert (metadata["codex_sandbox"], metadata["codex_network_access"]) == ("workspace-write", True)
 
@@ -434,7 +439,7 @@ class TestCodexSandbox:
         assert codex_sandbox_plan("read-only", network_access=False).config_overrides == ()
         plan = codex_sandbox_plan("workspace-write", network_access=True)
         assert (plan.thread_sandbox, plan.turn_sandbox) == (Sandbox.workspace_write, None)
-        assert plan.config_overrides == ("sandbox_workspace_write.network_access=true",)
+        assert plan.config_overrides == CODEX_NETWORK_ACCESS_OVERRIDES
 
 
 class TestCodexOutputSegments:

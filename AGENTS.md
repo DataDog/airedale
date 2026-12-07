@@ -255,7 +255,10 @@ Notes:
   "Codex sandbox"). `codex_sandbox_plan` (`harness/codex.py`) maps them: the
   thread always gets the SDK preset; without network the turn repeats it (the
   former behavior for `read-only`); with network the Codex config gets
-  `sandbox_workspace_write.network_access=true` and the turn gets **no**
+  `sandbox_workspace_write.network_access=true`, plus `writable_roots=[]`,
+  `exclude_slash_tmp=false` and `exclude_tmpdir_env_var=false` (the values of
+  the turn preset; without them a workdir's `.codex/config.toml` adds writable
+  roots, even for an untrusted project), and the turn gets **no**
   sandbox, because the SDK turn preset always sends `networkAccess: false` and a
   turn policy replaces the thread policy for that turn and the next ones
   (checked against the `openai-codex` 0.172.0 app-server). The span metadata

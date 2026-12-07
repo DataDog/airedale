@@ -143,7 +143,16 @@ CODEX_SANDBOX_PRESETS: dict[str, Sandbox] = {
     CODEX_SANDBOX_WORKSPACE_WRITE: Sandbox.workspace_write,
     CODEX_SANDBOX_DANGER_FULL_ACCESS: Sandbox.full_access,
 }
-CODEX_NETWORK_ACCESS_OVERRIDE = "sandbox_workspace_write.network_access=true"
+# With network access the turn keeps the thread policy, which Codex builds from
+# its config, and a workdir's `.codex/config.toml` is part of that config. The
+# other values are pinned to what the SDK turn preset sends, so a repository
+# cannot add writable roots.
+CODEX_NETWORK_ACCESS_OVERRIDES: tuple[str, ...] = (
+    "sandbox_workspace_write.network_access=true",
+    "sandbox_workspace_write.writable_roots=[]",
+    "sandbox_workspace_write.exclude_slash_tmp=false",
+    "sandbox_workspace_write.exclude_tmpdir_env_var=false",
+)
 
 
 @dataclass(frozen=True)
@@ -167,7 +176,7 @@ def codex_sandbox_plan(sandbox: str, *, network_access: bool) -> CodexSandboxPla
     # The thread takes the network switch from the config. The SDK turn preset
     # always sends `networkAccess: false`, and a turn policy replaces the thread
     # policy for this and later turns, so the turn must not repeat the preset.
-    return CodexSandboxPlan(thread_sandbox=preset, turn_sandbox=None, config_overrides=(CODEX_NETWORK_ACCESS_OVERRIDE,))
+    return CodexSandboxPlan(thread_sandbox=preset, turn_sandbox=None, config_overrides=CODEX_NETWORK_ACCESS_OVERRIDES)
 
 
 @dataclass(frozen=True)
