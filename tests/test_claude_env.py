@@ -14,6 +14,7 @@ from pathlib import Path
 import pytest
 from claude_agent_sdk import ClaudeSDKClient
 from claude_agent_sdk._internal.transport.subprocess_cli import SubprocessCLITransport
+from support.env_markers import GATEWAY_NAME, assert_hidden, seed
 
 from airedale.agent_env import LAUNCH_VARIABLE, WINDOWS_REQUIRED_NAMES
 from airedale.config.experiment import EnvConfig
@@ -47,9 +48,8 @@ def test_target_rejects_batch_on_windows(monkeypatch, system, raises):
 
 @pytest.mark.parametrize("policy", [EnvConfig(), EnvConfig(allow=()), EnvConfig(deny=("*",))])
 def test_sdk_transport_launches_filtered_environment(tmp_path, monkeypatch, policy):
+    markers = seed(monkeypatch, "anthropic")
     for name in (
-        "DD_API_KEY",
-        "OPENAI_API_KEY",
         "CLAUDE_CODE_ENTRYPOINT",
         "CLAUDE_AGENT_SDK_VERSION",
         "CLAUDE_CODE_SDK_READS_SESSION_STATE",
@@ -57,8 +57,7 @@ def test_sdk_transport_launches_filtered_environment(tmp_path, monkeypatch, poli
     ):
         monkeypatch.setenv(name, "outer-value")
     result = _run_transport(tmp_path, monkeypatch, policy)
-    assert "DD_API_KEY" not in result["names"]
-    assert "OPENAI_API_KEY" not in result["names"]
+    assert_hidden(result, markers)
     assert LAUNCH_VARIABLE not in result["names"]
     assert result["values"] == {
         "CLAUDE_CODE_ENTRYPOINT": "sdk-py",
@@ -109,7 +108,7 @@ def _run_transport(tmp_path, monkeypatch, policy):
 
     monkeypatch.setattr(claude, "launch_spec", fake_spec)
     monkeypatch.setattr(claude, "_claude_cli_target", lambda: sys.executable)
-    runner = claude.ClaudeRunner(cwd=tmp_path, env_policy=policy)
+    runner = claude.ClaudeRunner(cwd=tmp_path, env_policy=policy, gateway_api_key_envs=[GATEWAY_NAME])
     options = runner._build_options(model=MODEL, system_prompt="", trace_headers={})
     spec = json.loads(options.env[LAUNCH_VARIABLE])
 

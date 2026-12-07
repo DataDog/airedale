@@ -9,10 +9,19 @@ import os
 import sys
 from pathlib import Path
 
+from env_markers import MARKER_PREFIX
 from mcp.server.fastmcp import FastMCP
 
 with Path(sys.argv[1]).open("a") as record:
-    record.write(json.dumps(sorted(os.environ)) + "\n")
+    record.write(
+        json.dumps(
+            {
+                "names": sorted(os.environ),
+                "marker_values": [v for v in os.environ.values() if v.startswith(MARKER_PREFIX)],
+            }
+        )
+        + "\n"
+    )
 server = FastMCP("env-record")
 
 

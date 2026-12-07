@@ -408,11 +408,12 @@ class CodexRunner(DecoratorSpanAgentRunner):
             if operator_auth.is_file():
                 shutil.copyfile(operator_auth, codex_home / "auth.json")
         path_dir = bundled_path_dir()
-        path = resolved.env.get("PATH", "")
         if path_dir is not None:
+            path = resolved.env.get("PATH", "")
             bundled = str(path_dir)
-            path = os.pathsep.join([bundled, *(part for part in path.split(os.pathsep) if part and part != bundled)])
-        runner_values["PATH"] = path
+            runner_values["PATH"] = os.pathsep.join(
+                [bundled, *(part for part in path.split(os.pathsep) if part and part != bundled)]
+            )
         resolved = resolve(
             os.environ,
             provider="openai",

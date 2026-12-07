@@ -9,11 +9,21 @@ import os
 import sys
 from pathlib import Path
 
+from env_markers import MARKER_PREFIX
+
 path, names, code = sys.argv[1:4]
-Path(path).write_text(
+record = Path(path)
+temporary = record.with_name(record.name + ".tmp")
+temporary.write_text(
     json.dumps(
-        {"names": sorted(os.environ), "values": {n: os.environ.get(n) for n in json.loads(names)}, "pid": os.getpid()}
+        {
+            "names": sorted(os.environ),
+            "values": {n: os.environ.get(n) for n in json.loads(names)},
+            "marker_values": [v for v in os.environ.values() if v.startswith(MARKER_PREFIX)],
+            "pid": os.getpid(),
+        }
     )
 )
+temporary.replace(record)
 sys.stdout.buffer.write(sys.stdin.buffer.read())
 sys.exit(int(code))

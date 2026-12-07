@@ -22,6 +22,7 @@ import sys
 from pathlib import Path
 
 import pytest
+from support.env_markers import GATEWAY_NAME, assert_hidden, seed
 
 from airedale.harness.pi import PiRunner, _make_private_agent_dir
 from airedale.mcp import McpServerSpec
@@ -148,9 +149,7 @@ def test_the_check_can_see_a_leak(world):
 
 @needs_pi
 def test_shell_and_mcp_receive_filtered_environment(tmp_path, monkeypatch):
-    markers = ("DD_API_KEY", "DATADOG_MARKER", "_DD_MARKER", "ANTHROPIC_API_KEY")
-    for name in markers:
-        monkeypatch.setenv(name, "marker-value")
+    markers = seed(monkeypatch, "openai")
     monkeypatch.setenv("PI_CODING_AGENT_DIR", str(tmp_path / "operator"))
     record = tmp_path / "mcp-env.json"
     server = McpServerSpec(
@@ -159,14 +158,23 @@ def test_shell_and_mcp_receive_filtered_environment(tmp_path, monkeypatch):
         command=sys.executable,
         args=(str(Path(__file__).parent / "support" / "env_record_mcp.py"), str(record)),
     )
-    runner = PiRunner(cwd=tmp_path, pi_command=[_pi()], mcp_servers=[server])
+    runner = PiRunner(cwd=tmp_path, pi_command=[_pi()], mcp_servers=[server], gateway_api_key_env=GATEWAY_NAME)
     agent_dir = _make_private_agent_dir(tmp_path)
     try:
         prompt = runner._write_agent_dir(agent_dir, model=MODEL, system_prompt="S", trace_headers={})
         command = runner._command(model=MODEL, system_prompt_path=prompt, skill_dirs=[])
         command[command.index("--mode") + 1] = "rpc"
         env = runner._env(agent_dir, model=MODEL)
-        request = json.dumps({"id": "env", "type": "bash", "command": "env | cut -d= -f1"}) + "\n"
+        request = (
+            json.dumps(
+                {
+                    "id": "env",
+                    "type": "bash",
+                    "command": "env | cut -d= -f1; env | grep 'airedale-test-credential-' || true",
+                }
+            )
+            + "\n"
+        )
         result = subprocess.run(
             command, input=request, cwd=tmp_path, env=env, text=True, capture_output=True, timeout=60
         )
@@ -177,9 +185,9 @@ def test_shell_and_mcp_receive_filtered_environment(tmp_path, monkeypatch):
         assert response["success"], result.stderr[-500:]
         output = json.dumps(response.get("data"))
         assert "PATH" in output
-        assert all(name not in output for name in markers)
-        mcp_names = json.loads(record.read_text().splitlines()[-1])
-        assert all(name not in mcp_names for name in markers)
+        assert_hidden(output, markers)
+        mcp_record = json.loads(record.read_text().splitlines()[-1])
+        assert_hidden(mcp_record, markers)
     finally:
         shutil.rmtree(agent_dir, ignore_errors=True)
 

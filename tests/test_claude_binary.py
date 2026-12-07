@@ -15,6 +15,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
+from support.env_markers import GATEWAY_NAME, assert_hidden, seed
 
 from airedale.harness.claude import ClaudeRunner
 from airedale.mcp import McpServerSpec
@@ -75,7 +76,12 @@ def fake_messages(monkeypatch):
                     else {"type": "text", "text": ""}
                 )
                 delta = (
-                    {"type": "input_json_delta", "partial_json": json.dumps({"command": "env | cut -d= -f1"})}
+                    {
+                        "type": "input_json_delta",
+                        "partial_json": json.dumps(
+                            {"command": "env | cut -d= -f1; env | grep 'airedale-test-credential-' || true"}
+                        ),
+                    }
                     if use_tool
                     else {"type": "text_delta", "text": "done"}
                 )
@@ -151,15 +157,16 @@ def test_bash_environment_reaches_fake_endpoint(tmp_path, monkeypatch, fake_mess
 
 @pytest.mark.parametrize("use_helper", [False, True])
 def test_bash_mcp_and_gateway_helper_receive_filtered_environment(tmp_path, monkeypatch, fake_messages, use_helper):
-    markers = ("DD_API_KEY", "DATADOG_MARKER", "_DD_MARKER", "OPENAI_API_KEY")
-    for name in markers:
-        monkeypatch.setenv(name, "marker-value")
+    markers = seed(monkeypatch, "anthropic")
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1")
     record = tmp_path / "mcp-env.json"
     helper_record = tmp_path / "helper-env.txt"
     helper = tmp_path / "helper.sh"
-    helper.write_text(f"#!/bin/sh\nenv | cut -d= -f1 > {shlex.quote(str(helper_record))}\necho fake\n")
+    helper.write_text(
+        f"#!/bin/sh\n(env | cut -d= -f1; env | grep 'airedale-test-credential-' || true) "
+        f"> {shlex.quote(str(helper_record))}\necho fake\n"
+    )
     helper.chmod(0o700)
     server = McpServerSpec(
         name="echo",
@@ -171,6 +178,7 @@ def test_bash_mcp_and_gateway_helper_receive_filtered_environment(tmp_path, monk
     runner = ClaudeRunner(
         cwd=tmp_path,
         gateway_base_url=url,
+        gateway_api_key_envs=[GATEWAY_NAME],
         gateway_api_key=None if use_helper else "fake",
         gateway_credentials_helper=shlex.quote(str(helper)) if use_helper else None,
         allowed_builtin_tools=["Bash"],
@@ -192,8 +200,8 @@ def test_bash_mcp_and_gateway_helper_receive_filtered_environment(tmp_path, monk
     asyncio.run(run())
     shell = json.dumps(_tool_results(handler.requests[1]))
     assert "PATH" in shell
-    assert all(name not in shell for name in markers)
-    mcp_names = json.loads(record.read_text().splitlines()[-1])
-    assert all(name not in mcp_names for name in markers)
+    assert_hidden(shell, markers)
+    mcp_record = json.loads(record.read_text().splitlines()[-1])
+    assert_hidden(mcp_record, markers)
     if use_helper:
-        assert all(name not in helper_record.read_text().splitlines() for name in markers)
+        assert_hidden(helper_record.read_text(), markers)

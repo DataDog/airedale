@@ -1681,19 +1681,17 @@ class TestRunnerConfig:
         assert "OPENAI_API_KEY" not in env
         assert "OTHER_GATEWAY_TOKEN" not in env
 
-    def test_native_key_exception_ignores_case_on_windows(self, tmp_path, monkeypatch):
+    @pytest.mark.parametrize("windows", [False, True])
+    def test_native_key_exception_uses_platform_identity(self, tmp_path, monkeypatch, windows):
         import airedale.harness.pi as pi_module
 
+        resolver = pi_module.resolve
+        parent = {"anthropic_api_key": "lower", "ANTHROPIC_API_KEY": "native"}
+        monkeypatch.setattr(pi_module, "resolve", lambda _parent, **kwargs: resolver(parent, windows=windows, **kwargs))
         runner = PiRunner(cwd=tmp_path, gateway_api_key="k", gateway_api_key_env="anthropic_api_key")
-        with monkeypatch.context() as patch:
-            patch.setattr(pi_module.os, "name", "nt")
-            dropped_on_windows = runner._dropped_gateway_envs("anthropic")
-        with monkeypatch.context() as patch:
-            patch.setattr(pi_module.os, "name", "posix")
-            dropped_on_posix = runner._dropped_gateway_envs("anthropic")
-        assert dropped_on_windows == []
-        # On POSIX, names are case-sensitive: "anthropic_api_key" is another variable.
-        assert dropped_on_posix == ["anthropic_api_key"]
+        env = runner._env(tmp_path / "agent", model=MODEL)
+        assert env["ANTHROPIC_API_KEY"] == "native"
+        assert ("anthropic_api_key" in env) is (not windows)
 
     def test_env_keeps_native_key_env_that_pi_needs(self, tmp_path, monkeypatch):
         # No base URL: models.json has no key, and pi reads ANTHROPIC_API_KEY itself.

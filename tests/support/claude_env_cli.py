@@ -9,8 +9,18 @@ import os
 import sys
 from pathlib import Path
 
+from env_markers import MARKER_PREFIX
+
 names = ("CLAUDE_CODE_ENTRYPOINT", "CLAUDE_AGENT_SDK_VERSION", "CLAUDE_CODE_SDK_READS_SESSION_STATE", "PWD")
-Path(sys.argv[1]).write_text(json.dumps({"names": sorted(os.environ), "values": {n: os.environ.get(n) for n in names}}))
+Path(sys.argv[1]).write_text(
+    json.dumps(
+        {
+            "names": sorted(os.environ),
+            "values": {n: os.environ.get(n) for n in names},
+            "marker_values": [v for v in os.environ.values() if v.startswith(MARKER_PREFIX)],
+        }
+    )
+)
 for line in sys.stdin:
     message = json.loads(line)
     if message.get("type") == "control_request" and message["request"]["subtype"] == "initialize":

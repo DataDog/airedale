@@ -129,7 +129,7 @@ def main() -> int:
         if windows:
             return _run_windows(command, env)
         os.execve(target[0], command, env)
-    except (OSError, ValueError, TypeError, json.JSONDecodeError):
+    except (OSError, ValueError, TypeError, json.JSONDecodeError, importlib.metadata.PackageNotFoundError):
         sys.stderr.buffer.write(b"agent environment launcher: invalid spec or target\n")
         return 2
     return 2

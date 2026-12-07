@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -13,6 +14,7 @@ from pathlib import Path
 import pytest
 from codex_cli_bin import bundled_path_dir
 from openai_codex.client import CodexClient, CodexConfig
+from support.env_markers import GATEWAY_NAME, assert_hidden, seed
 
 from airedale.agent_env import find_launcher
 from airedale.config.experiment import EnvConfig
@@ -21,10 +23,20 @@ from airedale.harness import codex
 FAKE_CLI = Path(__file__).parent / "support" / "env_record_cli.py"
 
 
+def test_marker_recorder_detects_unfiltered_environment(tmp_path, monkeypatch):
+    markers = seed(monkeypatch, "openai")
+    record = tmp_path / "unfiltered.json"
+    subprocess.run([sys.executable, str(FAKE_CLI), str(record), "[]", "0"], input=b"", check=True)
+    observed = json.loads(record.read_text())
+    assert {name.upper() for name in markers} <= {name.upper() for name in observed["names"]}
+    assert set(markers.values()) <= set(observed["marker_values"])
+    with pytest.raises(AssertionError):
+        assert_hidden(observed, markers)
+
+
 @pytest.mark.parametrize("path_value", [None, "custom-path", "inherited"])
 def test_codex_client_receives_filtered_environment(tmp_path, monkeypatch, path_value):
-    monkeypatch.setenv("DD_API_KEY", "secret")
-    monkeypatch.setenv("ANTHROPIC_API_KEY", "secret")
+    markers = seed(monkeypatch, "openai")
     monkeypatch.setenv("PATH", "parent-path")
     monkeypatch.setenv("CODEX_HOME", str(tmp_path / "operator"))
     path = tmp_path / "env.json"
@@ -40,7 +52,7 @@ def test_codex_client_receives_filtered_environment(tmp_path, monkeypatch, path_
         if path_value == "inherited"
         else EnvConfig(allow=(), set={"PATH": path_value} if path_value else {})
     )
-    runner = codex.CodexRunner(cwd=tmp_path, env_policy=policy)
+    runner = codex.CodexRunner(cwd=tmp_path, env_policy=policy, gateway_api_key_envs=[GATEWAY_NAME])
     launcher = find_launcher()
     assert launcher is not None
     client = CodexClient(CodexConfig(codex_bin=str(launcher[0]), cwd=str(tmp_path), env=runner._codex_env()))
@@ -52,11 +64,44 @@ def test_codex_client_receives_filtered_environment(tmp_path, monkeypatch, path_
         result = json.loads(path.read_text())
     finally:
         client.close()
-    assert "DD_API_KEY" not in result["names"]
-    assert "ANTHROPIC_API_KEY" not in result["names"]
+    assert_hidden(result, markers)
     prefix = str(bundled_path_dir()) if bundled_path_dir() is not None else ""
     expected_path = "parent-path" if path_value == "inherited" else path_value
     assert result["values"]["PATH"] == os.pathsep.join(part for part in (prefix, expected_path) if part)
+
+
+@pytest.mark.parametrize("path_value", [None, "set-path"])
+def test_no_bundled_directory_preserves_path_policy(tmp_path, monkeypatch, path_value):
+    monkeypatch.setattr(codex, "bundled_path_dir", lambda: None)
+    monkeypatch.setenv("PATH", "parent-path")
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "operator"))
+    policy = EnvConfig(deny=("PATH",), set={"PATH": path_value} if path_value else {})
+    runner = codex.CodexRunner(cwd=tmp_path, env_policy=policy)
+    env = runner._codex_env()
+    spec = json.loads(env["AIREDALE_ENV_LAUNCH"])
+    if path_value is None:
+        assert "PATH" not in env
+        assert "PATH" not in spec["keep"]
+    else:
+        assert env["PATH"] == path_value
+        assert "PATH" in spec["keep"]
+
+    record = tmp_path / "path.json"
+    spec["target"] = [sys.executable, str(FAKE_CLI), str(record), json.dumps(["PATH"]), "0"]
+    env["AIREDALE_ENV_LAUNCH"] = json.dumps(spec)
+    launcher = find_launcher()
+    assert launcher is not None
+    client = CodexClient(CodexConfig(codex_bin=str(launcher[0]), cwd=str(tmp_path), env=env))
+    try:
+        client.start()
+        deadline = time.monotonic() + 5
+        while not record.exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        observed = json.loads(record.read_text())
+    finally:
+        client.close()
+    assert observed["values"]["PATH"] == path_value
+    assert ("PATH" in observed["names"]) is (path_value is not None)
 
 
 def test_native_gateway_key_without_base_url_remains_inherited(tmp_path, monkeypatch):

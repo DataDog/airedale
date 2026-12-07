@@ -136,6 +136,19 @@ def test_windows_attach_failure_stops_process(monkeypatch, capsys):
     assert "Windows process error" in capsys.readouterr().err
 
 
+def test_missing_distribution_fails_closed(monkeypatch, capsysbinary):
+    from airedale.env_launcher import main
+
+    monkeypatch.setenv(LAUNCH_VARIABLE, json.dumps({"version": "1", "target": [], "keep": [], "rules": {}}))
+
+    def missing(_name):
+        raise importlib.metadata.PackageNotFoundError
+
+    monkeypatch.setattr(importlib.metadata, "version", missing)
+    assert main() == 2
+    assert capsysbinary.readouterr().err == b"agent environment launcher: invalid spec or target\n"
+
+
 def test_real_launcher_lookup():
     from airedale.agent_env import find_launcher
 

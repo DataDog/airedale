@@ -15,6 +15,7 @@ from pathlib import Path
 
 import pytest
 from openai_codex import AsyncCodex, Sandbox
+from support.env_markers import GATEWAY_NAME, assert_hidden, seed
 
 from airedale.harness.codex import CodexRunner
 from airedale.mcp import McpServerSpec
@@ -52,7 +53,9 @@ def fake_responses():
                     "id": f"item_{index}",
                     "call_id": f"call_{index}",
                     "name": "exec_command",
-                    "arguments": json.dumps({"cmd": "env | cut -d= -f1"}),
+                    "arguments": json.dumps(
+                        {"cmd": "env | cut -d= -f1; env | grep 'airedale-test-credential-' || true"}
+                    ),
                     "status": "completed",
                 }
             elif action == "patch":
@@ -148,6 +151,7 @@ def run_binary(
         effort=effort,
         mcp_servers=servers,
         gateway_base_url=url,
+        gateway_api_key_envs=[GATEWAY_NAME],
         gateway_token="fake",
         codex_factory=codex_factory,
     )
@@ -280,19 +284,17 @@ def test_shell_and_mcp_receive_filtered_environment(tmp_path, fake_responses, mo
     from ddtrace.llmobs import LLMObs
 
     monkeypatch.setattr(LLMObs, "enabled", False)
-    markers = ("DD_API_KEY", "DATADOG_MARKER", "_DD_MARKER", "ANTHROPIC_API_KEY")
-    for name in markers:
-        monkeypatch.setenv(name, "marker-value")
+    markers = seed(monkeypatch, "openai")
     record = tmp_path / "mcp-env.json"
     fake_responses[0].actions = ["exec", "answer"]
     run_binary(tmp_path, fake_responses, env_record=record, codex_factory=_FullAccessCodex)
     outputs = fake_responses[0].requests[1]["input"]
     shell = next(item["output"] for item in outputs if item.get("type") == "function_call_output")
     assert "PATH" in shell
-    assert all(name not in shell for name in markers)
+    assert_hidden(shell, markers)
     records = [json.loads(line) for line in record.read_text().splitlines()]
     assert len(records) >= 1
-    assert all(name not in records[-1] for name in markers)
+    assert_hidden(records[-1], markers)
 
 
 def test_no_usage_fails_at_end(tmp_path, fake_responses):

@@ -240,8 +240,7 @@ class PiRunner(DecoratorSpanAgentRunner):
         self.gateway_headers = dict(gateway_headers or {})
         self.gateway_bearer_token = gateway_bearer_token
         self.gateway_api_key = gateway_api_key
-        #: Name of the variable that holds ``gateway_api_key`` (``api_key_env``
-        #: in ``gateway.toml``). It does not reach pi: see ``_dropped_gateway_envs``.
+        #: A provider credential can pass when there is no gateway token.
         self.gateway_api_key_env = gateway_api_key_env
         #: ``api_key_env`` names of the other gateway providers. Pi does not use
         #: them, so they do not reach pi either.
@@ -705,24 +704,6 @@ class PiRunner(DecoratorSpanAgentRunner):
         # An empty value (for example an empty ``api_key_env`` variable) is no token.
         return self.gateway_bearer_token or self.gateway_api_key or None
 
-    def _dropped_gateway_envs(self, provider: str) -> list[str]:
-        """Return the ``api_key_env`` variable names that must not reach pi.
-
-        The gateway key goes to pi in the private ``models.json``. The variable
-        that holds it would give the same key to pi, its ``bash`` tool, stdio
-        MCP servers and repo extensions, so it is removed. The ``api_key_env``
-        variables of the other gateway providers are removed too: pi does not
-        use them. One exception: when ``models.json`` holds no token (no
-        gateway ``base_url``), the key variable that pi reads itself for
-        ``provider`` (the provider of the evaluated model, for example
-        ``ANTHROPIC_API_KEY``) stays, because pi can need it to authenticate.
-        """
-        names = [name for name in (self.gateway_api_key_env, *self.other_gateway_api_key_envs) if name]
-        native = NATIVE_API_KEY_ENVS.get(provider)
-        if native and self._models_json_token() is None:
-            names = [name for name in names if not _same_env_name(name, native)]
-        return names
-
     def _has_env_auth(self, model: ModelSpec, env: Mapping[str, str]) -> bool:
         if self._models_json_token():
             return True
@@ -1062,16 +1043,6 @@ def _collector_extension_failed(collector: _PiEventCollector, returncode: int | 
         and "Failed to load extension" in stderr_tail
         and str(PI_LLMOBS_EXTENSION_PATH) in stderr_tail
     )
-
-
-def _same_env_name(name: str, other: str) -> bool:
-    """Return True when ``name`` and ``other`` are the same variable name.
-
-    On Windows, variable names are not case-sensitive.
-    """
-    if os.name == "nt":
-        return name.upper() == other.upper()
-    return name == other
 
 
 def _agent_dir_parent_candidates() -> list[Path]:
