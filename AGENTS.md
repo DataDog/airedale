@@ -252,7 +252,11 @@ Notes:
   fields, checked at load (`ConfigError`); `codex_network_access = true`
   requires `"workspace-write"`. Only Codex uses them; Claude and pi ignore
   them (airedale turns on no sandbox for those engines; see the README section
-  "Codex sandbox"). `codex_sandbox_plan` (`harness/codex.py`) maps them: the
+  "Codex sandbox"). The sandbox binds the commands that stay in it: with
+  `ApprovalMode.auto_review` (`allowed_builtin_tools` omitted, or allowing the
+  edit tools) an approved request for more access runs outside it, also in
+  `read-only`; with `deny_all` such requests are denied.
+  `codex_sandbox_plan` (`harness/codex.py`) maps them: the
   thread always gets the SDK preset; without network the turn repeats it (the
   former behavior for `read-only`); with network the Codex config gets
   `sandbox_workspace_write.network_access=true`, plus `writable_roots=[]`,

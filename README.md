@@ -309,13 +309,15 @@ Codex uses controls for shell, web search, plan, image, goals, sub-agents, and u
 
 #### Codex sandbox
 
-Codex runs its shell commands and file patches in its own sandbox. `codex_sandbox` selects it, with the names of the Codex CLI `--sandbox` modes:
+Codex runs its shell commands and file patches in its own sandbox. `codex_sandbox` selects it, with the names of the Codex CLI `--sandbox` modes. The rules for the commands that stay in the sandbox:
 
 | `codex_sandbox` | Files | Network |
 |---|---|---|
 | `"read-only"` (default) | Reads only. | Off. |
 | `"workspace-write"` | Writes in the workdir and in the temporary directories (`/tmp`, `$TMPDIR`). | Off, unless `codex_network_access = true`. |
 | `"danger-full-access"` | No restriction: the agent can change every file that the OS user can change. | Not restricted. |
+
+A command does not always stay in the sandbox. When `allowed_builtin_tools` is omitted, or allows the edit tools, the run uses Codex's automatic approvals (`auto_review`): the agent can ask to run a command with more access, an automatic reviewer can approve the request, and the approved command then runs outside the sandbox. So even `read-only` is not a strict guarantee of no writes and no network. When `allowed_builtin_tools` is a list without the edit tools, Codex denies every such request, and the rules above hold for every command.
 
 For example, so that Codex agents can run a CLI that talks to a local server and writes files in the workdir:
 
@@ -329,7 +331,7 @@ codex_network_access = true
 
 **macOS.** The open Codex issue [openai/codex#10390](https://github.com/openai/codex/issues/10390) reports that the macOS sandbox ignores `network_access = true` in `workspace-write` and blocks DNS. For that reason, [Multica](https://github.com/multica-ai/multica) runs Codex with `danger-full-access` on macOS. With the Codex release that airedale pins (`openai-codex` 0.172.0) on macOS, the command of an agent turn in `workspace-write` with network access did resolve external host names and reach a local HTTP server; without network access, both were blocked. This was checked with a local fake model in place of a real one. If the commands of an agent still cannot reach the network, use `codex_sandbox = "danger-full-access"`.
 
-**Security.** Only `read-only` keeps the agent from changing files. With `workspace-write`, the agent can change or delete any file of the workdir, including the run's isolated `CODEX_HOME` (it is inside the workdir) and its copy of `auth.json`. With `codex_network_access = true`, it can also reach every host that the machine can reach: the local servers of the evaluation, but also the internet, so it can send the files and credentials that it can read (in any sandbox) to another host. With `danger-full-access`, it has the files and the network of the OS user. In a writable sandbox, leaving the edit tools out of `allowed_builtin_tools` does not prevent writes: `apply_patch` (which Codex cannot remove) and the shell, when allowed, can write in the workdir without approval. Use a writable sandbox or network access only for tasks that need them, with repositories and prompts that you trust, on a machine that holds no credential the run must not reach.
+**Security.** `read-only` keeps the commands that stay in the sandbox from changing files; with automatic approvals, an approved command can change files and reach the network in any sandbox (see above). With `workspace-write`, the agent can change or delete any file of the workdir, including the run's isolated `CODEX_HOME` (it is inside the workdir) and its copy of `auth.json`. With `codex_network_access = true`, it can also reach every host that the machine can reach: the local servers of the evaluation, but also the internet, so it can send the files and credentials that it can read (in any sandbox) to another host. With `danger-full-access`, it has the files and the network of the OS user. In a writable sandbox, leaving the edit tools out of `allowed_builtin_tools` does not prevent writes: `apply_patch` (which Codex cannot remove) and the shell, when allowed, can write in the workdir without approval. Use a writable sandbox or network access only for tasks that need them, with repositories and prompts that you trust, on a machine that holds no credential the run must not reach.
 
 The setting applies to Codex only. The Claude and pi engines ignore it. Airedale turns on no sandbox for them: Claude's built-in tools are pre-approved under `dontAsk` (`allowed_builtin_tools` is the only gate), so `Bash` can write in the workdir and reach the network; pi tools also run as the OS user (see [Pi isolation](#pi-isolation)).
 
