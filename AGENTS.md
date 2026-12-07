@@ -271,8 +271,10 @@ Notes:
   reproduce with 0.172.0 in `workspace-write` with network, in `command/exec`
   and in a `CodexRunner` agent turn driven by a local fake model through the
   gateway path (DNS and a localhost server reachable; a turn that repeats the
-  sandbox preset loses the network); the README tells users to fall back
-  to `danger-full-access` if agent commands still cannot reach the network.
+  sandbox preset loses the network); the README gives `danger-full-access`
+  as a last resort on an isolated runner if agent commands still cannot reach
+  the network, always with `codex_network_access = false` (a `[defaults]`
+  value of `true` would otherwise fail validation).
   Re-check on a Codex upgrade.
 - A scenario need not reference any MCP server — scenarios with no MCP servers
   are valid (model answers from skills/builtins only).
