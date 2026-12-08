@@ -313,7 +313,9 @@ Notes:
     with no workspace read. The private git directory is created in the user
     cache, outside the workspace, clone cache and temporary directories. Unsafe
     storage or Git configuration fails closed. Git must be version 2.32 or later.
-    The 60-second capture limit is separate from the runner timeout; a blocking
+    The private git directory unsets `text`, `eol`, `crlf`, `working-tree-encoding`,
+    `ident` and `filter`, so the old side of each entry is the raw workspace bytes
+    after setup. The 60-second capture limit is separate from the runner timeout; a blocking
     file-system call can exceed it. Each patch worker request has a 2-second limit.
   - The Codex home, staged scenario skills and configured exclusions are not
     captured. The copy guard hides exact copies and LF or CRLF variants of

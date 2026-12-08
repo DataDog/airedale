@@ -972,7 +972,7 @@ async def run_git_process(
             writer = asyncio.create_task(feed(protocol, transport))
             output = await (consume or collect)(protocol)
             await writer
-            await protocol.exited
+            await asyncio.shield(protocol.exited)
             code = transport.get_returncode()
             if code is None:
                 raise CaptureError("git_failed")
@@ -995,6 +995,9 @@ async def run_git_process(
         if transport is not None:
             transport.close()
 
+
+_CONVERSION_ATTRIBUTES = ("text", "eol", "crlf", "working-tree-encoding", "ident", "filter")
+_ATTRIBUTE_PROBE = "airedale-attribute-probe"
 
 _SNAPSHOT_KEYS = (
     "core.autocrlf",
@@ -1060,6 +1063,7 @@ class PrivateGitDirectory:
             private = cls(workspace, storage, os.path.abspath(git), hook)
             await private._preflight()
             private._make_layout()
+            await private._check_attributes()
             return private
         except BaseException:
             storage.close()
@@ -1126,6 +1130,12 @@ class PrivateGitDirectory:
         try:
             os.mkdir("objects", 0o700, dir_fd=git_fd)
             os.mkdir("refs", 0o700, dir_fd=git_fd)
+            os.mkdir("info", 0o700, dir_fd=git_fd)
+            info_fd = os.open("info", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=git_fd)
+            try:
+                _private_write(info_fd, "attributes", b"* -text -eol -crlf -working-tree-encoding -ident -filter\n")
+            finally:
+                os.close(info_fd)
             _private_write(git_fd, "HEAD", b"ref: refs/heads/capture\n")
             base = self.storage.path
             self.snapshot.update(
@@ -1145,6 +1155,18 @@ class PrivateGitDirectory:
             os.close(git_fd)
         for name in ("global.gitconfig", "excludes", "attributes"):
             _private_write(fd, name, b"")
+
+    async def _check_attributes(self) -> None:
+        try:
+            result = await self.command(("check-attr", "-z", *_CONVERSION_ATTRIBUTES, "--", _ATTRIBUTE_PROBE))
+            expected = b"".join(
+                _ATTRIBUTE_PROBE.encode() + b"\0" + name.encode() + b"\0unset\0" for name in _CONVERSION_ATTRIBUTES
+            )
+            if result != expected:
+                raise CaptureError("git_unsafe")
+        except CaptureError as exc:
+            self.failure = "git_unsafe"
+            raise CaptureError("git_unsafe") from exc
 
     def private_environment(self, index: str) -> dict[str, str]:
         base = self.storage.path

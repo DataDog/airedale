@@ -545,7 +545,9 @@ be owned by the user and have mode
 `0700`; the cache must not be inside a workspace, the clone cache, or a
 temporary directory. An unsafe
 location gives `unsafe_storage`; an unsafe Git version or configuration gives
-`git_unsafe`. A changed root gives `changed_during_capture`. Other fixed reasons
+`git_unsafe`. The private git directory unsets `text`, `eol`, `crlf`,
+`working-tree-encoding`, `ident` and `filter`, so the old side of each entry is
+the raw workspace bytes after setup. A changed root gives `changed_during_capture`. Other fixed reasons
 include `baseline_failed`, `guard_incomplete`, `git_failed`, `unreadable_paths`,
 `timeout`, and `internal_error`; raw Git errors are not included.
 

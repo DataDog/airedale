@@ -7,11 +7,13 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import os
 import shlex
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -608,14 +610,53 @@ class TestPrivateGitDirectory:
         private = await capture.PrivateGitDirectory.create(workspace, clone)
         try:
             await private.command(("ls-files", "-z"))
-            for _, env in seen[:-2]:
+            for _, env in seen[:-4]:
                 assert not any(key.startswith("GIT_") for key in env)
-            for _, env in seen[-2:]:
+            for _, env in seen[-4:]:
                 assert env["GIT_ATTR_NOSYSTEM"] == "1" and env["GIT_CONFIG_NOSYSTEM"] == "1"
                 assert env["GIT_DIR"].startswith(private.storage.path)
                 assert "GIT_CONFIG_PARAMETERS" not in env
         finally:
             private.close()
+
+    async def test_private_attributes_neutralize_conversions(self, locations, git_repository):
+        _, workspace, clone, _, _ = locations
+        _, git = git_repository
+        git("config", "core.autocrlf", "true")
+        (workspace / "sub").mkdir()
+        (workspace / ".gitattributes").write_text(
+            "[attr]enc text working-tree-encoding=UTF-16LE\n"
+            "encoded enc\nident ident\nlines text eol=crlf\nfiltered filter=example\n"
+        )
+        (workspace / "sub" / ".gitattributes").write_text("nested enc ident filter=example\n")
+        files = {
+            "encoded": b"ABCDabcd",
+            "ident": b"$Id: expanded $\r\n",
+            "lines": b"line\r\n",
+            "filtered": b"filtered\r\n",
+            "sub/nested": b"EFGHefgh",
+        }
+        for name, data in files.items():
+            (workspace / name).write_bytes(data)
+        recorder = capture.GitCapture(workspace, clone, WorkdirCaptureConfig(), capture.CopyGuard(set(), set()), ())
+        try:
+            await recorder.baseline()
+            assert recorder.error is None and recorder.private is not None
+            private = recorder.private
+            info = capture.Path(private.storage.path) / "git" / "info"
+            assert stat.S_IMODE(info.stat().st_mode) == 0o700
+            assert (info / "attributes").read_bytes() == b"* -text -eol -crlf -working-tree-encoding -ident -filter\n"
+            for name, data in files.items():
+                attrs = await private.command(("check-attr", "-z", *capture._CONVERSION_ATTRIBUTES, "--", name))
+                assert attrs == b"".join(
+                    name.encode() + b"\0" + attr.encode() + b"\0unset\0" for attr in capture._CONVERSION_ATTRIBUTES
+                )
+                raw_oid = git("hash-object", "--no-filters", name).stdout.strip()
+                index_record = await private.command(("ls-files", "-s", "--", name))
+                assert index_record.split()[1] == raw_oid
+                assert await private.command(("cat-file", "blob", raw_oid.decode())) == data
+        finally:
+            recorder.close()
 
     async def test_objects_are_written_only_to_private_storage(self, locations, git_repository, real_git):
         _, workspace, clone, _, _ = locations
@@ -1116,6 +1157,60 @@ class TestGitCapture:
         finally:
             recorder.close()
 
+    @pytest.mark.parametrize("scenario", ["deleted", "modified", "nested_macro", "attributes_after_baseline"])
+    async def test_git_mode_working_tree_encoding_copy(self, locations, git_repository, monkeypatch, scenario):
+        root, workspace, clone, _, _ = locations
+        _, git = git_repository
+        operator = root / "operator"
+        operator.mkdir()
+        secret = b"ABCDabcd"
+        converted = secret.decode("utf-16le").encode("utf-8")
+        (operator / "auth.json").write_bytes(secret)
+        relative = "sub/copy" if scenario == "nested_macro" else "copy"
+        copy = workspace / relative
+        copy.parent.mkdir(parents=True, exist_ok=True)
+        copy.write_bytes(secret)
+        git("add", relative)
+        git("commit", "-qm", "credential copy")
+        if scenario == "nested_macro":
+            (workspace / ".gitattributes").write_text("[attr]enc text working-tree-encoding=UTF-16LE\n")
+            (copy.parent / ".gitattributes").write_text("copy enc\n")
+        elif scenario != "attributes_after_baseline":
+            (workspace / ".gitattributes").write_text("copy text working-tree-encoding=UTF-16LE\n")
+        reports = root / "reports"
+        monkeypatch.setenv("AIREDALE_OUTPUT_DIR", str(reports))
+        commands = []
+        guard = capture.CopyGuard.baseline(operator, root / "no-pi")
+        recorder = capture.GitCapture(workspace, clone, WorkdirCaptureConfig(), guard, (), command_hook=commands.append)
+        try:
+            await recorder.baseline()
+            assert recorder.error is None
+            if scenario == "attributes_after_baseline":
+                (workspace / ".gitattributes").write_text("copy text working-tree-encoding=UTF-16LE\n")
+            if scenario == "modified":
+                copy.write_bytes(b"ordinary text\n")
+            else:
+                copy.unlink()
+            result = await recorder.capture()
+            assert result["status"] == "ok", result
+            entry = next(item for item in result["files"] if item["path"] == relative)
+            assert entry["text_omitted"] == "credential_copy"
+            assert entry["size"] is entry["sha256"] is entry["binary"] is None
+            assert "patch" not in entry
+            assert any(command[:3] == ("--no-pager", "add", "--refresh") for command in commands)
+            assert capture.write_failed_run_report(result) == "written"
+            (report,) = reports.iterdir()
+            for output in (json.dumps(result, ensure_ascii=False).encode(), report.read_bytes()):
+                for value in (
+                    secret,
+                    converted,
+                    hashlib.sha256(secret).hexdigest().encode(),
+                    hashlib.sha256(converted).hexdigest().encode(),
+                ):
+                    assert value not in output
+        finally:
+            recorder.close()
+
     async def test_git_mode_large_crlf_credential_variant(self, locations, git_repository):
         _, workspace, clone, _, _ = locations
         _, git = git_repository
@@ -1347,7 +1442,7 @@ class TestChangesAndTexts:
             tracked = next(record for record in records if record.path == "tracked.txt")
             assert tracked.oid is not None
             blobs = await recorder._old_blobs(records, recorder.clock() + 60)
-            assert blobs[tracked.oid].data == b"before\n"
+            assert blobs[tracked.oid].data == b"before\r\n"
             result = await recorder.capture()
             assert result["status"] == "ok", result
             assert {e["path"] for e in result["files"]} == {"default-ignore.txt", "custom-ignore.txt", "tracked.txt"}
@@ -2116,17 +2211,44 @@ class TestConfigurationCheck:
             f'{changes[kind]}\nexec {shlex.quote(real_git)} "$@"\n'
         )
         wrapper.chmod(0o700)
-        private = await capture.PrivateGitDirectory.create(workspace, clone, executable=str(wrapper))
+        with pytest.raises(capture.CaptureError, match="git_unsafe"):
+            await capture.PrivateGitDirectory.create(workspace, clone, executable=str(wrapper))
+        lines = log.read_text().splitlines()
+        assert lines[-1] == "--no-pager config --list --show-scope -z"
+
+    @pytest.mark.parametrize("reply", ["set", "malformed", "nonzero"])
+    async def test_attribute_check_fail_closed(self, locations, git_repository, monkeypatch, reply):
+        root, workspace, clone, _, _ = locations
+        real_git = shutil.which("git")
+        assert real_git is not None
+        wrapper = root / "git-wrapper"
+        log = root / "commands.log"
+        response = {
+            "set": "printf 'airedale-attribute-probe\\0text\\0set\\0'"
+            + "".join(
+                f"; printf 'airedale-attribute-probe\\0{attr}\\0unset\\0'"
+                for attr in capture._CONVERSION_ATTRIBUTES[1:]
+            ),
+            "malformed": "printf 'malformed'",
+            "nonzero": "exit 1",
+        }[reply]
+        wrapper.write_text(
+            f"#!/bin/sh\nprintf '%s\\n' \"$*\" >> {shlex.quote(str(log))}\n"
+            f'case " $* " in *" check-attr "*) {response}; exit $?;; esac\n'
+            f'exec {shlex.quote(real_git)} "$@"\n'
+        )
+        wrapper.chmod(0o700)
+        monkeypatch.setattr(capture.shutil, "which", lambda name: str(wrapper) if name == "git" else None)
+        recorder = capture.GitCapture(workspace, clone, WorkdirCaptureConfig(), capture.CopyGuard(set(), set()), ())
         try:
-            with pytest.raises(capture.CaptureError, match="git_unsafe"):
-                await private.command(("ls-files", "-z"))
+            await recorder.baseline()
+            result = await recorder.capture()
+            assert result["status"] == "error" and result["reason"] == "git_unsafe"
             lines = log.read_text().splitlines()
-            assert lines[-1] == "--no-pager config --list --show-scope -z"
-            with pytest.raises(capture.CaptureError, match="git_unsafe"):
-                await private.command(("ls-files", "-z"))
-            assert log.read_text().splitlines() == lines
+            assert " check-attr " in f" {lines[-1]} "
+            assert not any(" read-tree " in f" {line} " for line in lines)
         finally:
-            private.close()
+            recorder.close()
 
     async def test_old_git_version(self, locations, git_repository):
         _, workspace, clone, _, _ = locations
@@ -2139,6 +2261,30 @@ class TestConfigurationCheck:
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX process groups required")
 class TestGitRunnerStop:
+    async def test_runner_timeout_after_stdout_closed(self, tmp_path, monkeypatch, caplog):
+        script = tmp_path / "fake-git"
+        script.write_text(f"#!{sys.executable}\nimport os,time\nos.close(1)\ntime.sleep(60)\n")
+        script.chmod(0o700)
+        loop = asyncio.get_running_loop()
+        original = loop.subprocess_exec
+        children = []
+
+        async def spy(*args, **kwargs):
+            pair = await original(*args, **kwargs)
+            children.append(pair)
+            return pair
+
+        monkeypatch.setattr(loop, "subprocess_exec", spy)
+        start = time.monotonic()
+        with pytest.raises(capture.CaptureError, match="timeout"):
+            await capture.run_git_process(str(script), (), cwd=str(tmp_path), env={}, deadline=loop.time() + 0.5)
+        assert time.monotonic() - start < 2.5
+        transport, protocol = children[0]
+        assert protocol.exited.done() and not protocol.exited.cancelled()
+        assert transport.get_returncode() is not None and "did not stop" not in caplog.text
+        with pytest.raises(ChildProcessError):
+            os.waitpid(transport.get_pid(), os.WNOHANG)
+
     async def test_runner_stop_with_paused_stdout(self, tmp_path, monkeypatch, caplog):
         script = tmp_path / "fake-git"
         script.write_text(f"#!{sys.executable}\nimport os,time\nos.write(1,b'x'*1048576)\ntime.sleep(60)\n")
