@@ -293,6 +293,32 @@ def test_hash_and_diff_limits(tree, monkeypatch):
     assert result.size == 6 and result.sha256 is None and result.reason == "too_large"
 
 
+@pytest.mark.parametrize("at_limit", [False, True])
+def test_same_size_change_during_read_is_refused(tree, monkeypatch, at_limit):
+    root, _ = tree
+    path = root / "d" / "f"
+    path.write_bytes(b"a" * 65536 + b"b" * 65536)
+    before = path.stat()
+    original = os.read
+    changed = False
+
+    def change(fd, count):
+        nonlocal changed
+        data = original(fd, count)
+        if not changed and (os.fstat(fd).st_dev, os.fstat(fd).st_ino) == (before.st_dev, before.st_ino):
+            changed = True
+            path.write_bytes(b"c" * 65536 + b"d" * 65536)
+            os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+        return data
+
+    if at_limit:
+        monkeypatch.setattr(module, "HASH_LIMIT", before.st_size)
+    monkeypatch.setattr(module.os, "read", change)
+    result = read(tree)
+    assert changed and result.reason == "changed_during_capture"
+    assert result.size is result.sha256 is result.binary is result.content is None
+
+
 @pytest.mark.parametrize("new", [b"changed and longer", b"x"])
 def test_file_grows_and_shrinks_during_read(tree, monkeypatch, new):
     root, _ = tree

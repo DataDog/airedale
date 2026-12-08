@@ -1086,6 +1086,59 @@ class TestGitCapture:
         finally:
             recorder.close()
 
+    @pytest.mark.parametrize("change", ["deleted", "modified"])
+    async def test_git_mode_normalized_baseline_credential(self, locations, git_repository, change):
+        _, workspace, clone, _, _ = locations
+        _, git = git_repository
+        git("config", "core.autocrlf", "true")
+        operator = workspace.parent / "operator"
+        operator.mkdir()
+        secret = b"synthetic credential\r\nsecond line\r\n"
+        (operator / "auth.json").write_bytes(secret)
+        (workspace / "copy").write_bytes(secret)
+        git("add", "copy")
+        git("commit", "-qm", "credential copy")
+        guard = capture.CopyGuard.baseline(operator, workspace.parent / "no-pi")
+        recorder = capture.GitCapture(workspace, clone, WorkdirCaptureConfig(), guard, ())
+        try:
+            await recorder.baseline()
+            assert recorder.error is None
+            if change == "deleted":
+                (workspace / "copy").unlink()
+            else:
+                (workspace / "copy").write_bytes(b"ordinary text\n")
+            result = await recorder.capture()
+            (entry,) = result["files"]
+            assert result["status"] == "ok" and entry["change"] == change
+            assert entry["text_omitted"] == "credential_copy"
+            assert entry["size"] is entry["sha256"] is entry["binary"] is None
+            assert "patch" not in entry and "synthetic credential" not in json.dumps(result)
+        finally:
+            recorder.close()
+
+    async def test_git_mode_large_crlf_credential_variant(self, locations, git_repository):
+        _, workspace, clone, _, _ = locations
+        _, git = git_repository
+        git("config", "core.autocrlf", "false")
+        operator = workspace.parent / "operator"
+        operator.mkdir()
+        (operator / "auth.json").write_bytes(b"\n" * capture.FINGERPRINT_LIMIT)
+        (workspace / "copy").write_bytes(b"\r\n" * capture.FINGERPRINT_LIMIT)
+        git("add", "copy")
+        git("commit", "-qm", "credential variant")
+        guard = capture.CopyGuard.baseline(operator, workspace.parent / "no-pi")
+        recorder = capture.GitCapture(workspace, clone, WorkdirCaptureConfig(), guard, ())
+        try:
+            await recorder.baseline()
+            assert recorder.error is None
+            (workspace / "copy").unlink()
+            result = await recorder.capture()
+            (entry,) = result["files"]
+            assert result["status"] == "ok" and entry["text_omitted"] == "credential_copy"
+            assert entry["size"] is entry["sha256"] is entry["binary"] is None and "patch" not in entry
+        finally:
+            recorder.close()
+
     async def test_git_mode_deleted_write_target_copy_guard(self, locations, git_repository):
         from airedale.config.experiment import WriteStep
         from airedale.workdir import WorkspaceManager
@@ -2877,6 +2930,31 @@ class TestCopyGuardRules:
                 capture.codex_fingerprint(reader)
         finally:
             reader.close()
+
+    @pytest.mark.parametrize("source", ["operator", "codex"])
+    def test_guard_matches_line_ending_variants(self, tmp_path, source):
+        import hashlib
+
+        data = b"first\r\nsecond\nthird\r\n"
+        if source == "operator":
+            operator = tmp_path / "operator"
+            operator.mkdir()
+            (operator / "auth.json").write_bytes(data)
+            guard = capture.CopyGuard.baseline(operator, tmp_path / "no-pi")
+        else:
+            home = tmp_path / ".dd-ai-devx-codex-home"
+            home.mkdir()
+            (home / "auth.json").write_bytes(data)
+            guard = capture.CopyGuard(set(), set())
+            reader = WorkspaceReader(tmp_path)
+            try:
+                guard.refresh_codex(reader)
+            finally:
+                reader.close()
+        lf = data.replace(b"\r\n", b"\n")
+        for value in (data, lf, lf.replace(b"\n", b"\r\n")):
+            assert guard.matches("copy", len(value), hashlib.sha256(value).hexdigest())
+        assert not guard.matches("copy", 5, hashlib.sha256(b"other").hexdigest())
 
     def test_codex_home_refreshed_copy(self, tmp_path):
         home = tmp_path / ".dd-ai-devx-codex-home"

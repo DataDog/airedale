@@ -316,10 +316,11 @@ Notes:
     The 60-second capture limit is separate from the runner timeout; a blocking
     file-system call can exceed it. Each patch worker request has a 2-second limit.
   - The Codex home, staged scenario skills and configured exclusions are not
-    captured. The copy guard hides exact copies of operator Codex and pi
-    `auth.json` files seen at baseline and of isolated Codex `auth.json` at
-    capture. It is not a secret scanner: a refreshed version copied during a run
-    and replaced in the isolated home before capture is not covered. Git can
+    captured. The copy guard hides exact copies and LF or CRLF variants of
+    operator Codex and pi `auth.json` files seen at baseline and of isolated
+    Codex `auth.json` at capture. It is not a secret scanner: a refreshed
+    version copied during a run and replaced in the isolated home before capture
+    is not covered. Git can
     read excluded ignore and attributes files for its rules, but their bytes do
     not supply the output. The safe reader does not follow links or cross mounts.
   - Each run/repetition gets a **fresh** workspace: a repo source is cloned once

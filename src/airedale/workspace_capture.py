@@ -180,7 +180,13 @@ def text_input(data: bytes | None, *, path: str) -> tuple[str | None, str | None
     return text, None
 
 
-def operator_fingerprint(path: Path) -> Fingerprint | None:
+def _normalized_fingerprints(data: bytes) -> set[Fingerprint]:
+    lf = data.replace(b"\r\n", b"\n")
+    crlf = lf.replace(b"\n", b"\r\n")
+    return {(len(value), hashlib.sha256(value).hexdigest()) for value in (lf, crlf)}
+
+
+def operator_fingerprint(path: Path, *, normalized: set[Fingerprint] | None = None) -> Fingerprint | None:
     try:
         fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0))
         with os.fdopen(fd, "rb") as file:
@@ -205,10 +211,12 @@ def operator_fingerprint(path: Path) -> Fingerprint | None:
         raise CaptureError("guard_incomplete") from exc
     except OSError as exc:
         raise CaptureError("guard_incomplete") from exc
+    if normalized is not None:
+        normalized.update(_normalized_fingerprints(data))
     return len(data), hashlib.sha256(data).hexdigest()
 
 
-def codex_fingerprint(reader: WorkspaceReader) -> Fingerprint | None:
+def codex_fingerprint(reader: WorkspaceReader, *, normalized: set[Fingerprint] | None = None) -> Fingerprint | None:
     home = ".dd-ai-devx-codex-home"
     try:
         os.stat(home, dir_fd=reader.fd, follow_symlinks=False)
@@ -230,6 +238,10 @@ def codex_fingerprint(reader: WorkspaceReader) -> Fingerprint | None:
         raise CaptureError("guard_incomplete") from exc
     if entry.kind != "file" or entry.reason is not None or entry.size is None or entry.sha256 is None:
         raise CaptureError("guard_incomplete")
+    if normalized is not None:
+        if entry.content is None:
+            raise CaptureError("guard_incomplete")
+        normalized.update(_normalized_fingerprints(entry.content))
     return entry.size, entry.sha256
 
 
@@ -240,15 +252,15 @@ class CopyGuard:
 
     @classmethod
     def baseline(cls, codex_home: Path, agent_dir: Path) -> CopyGuard:
-        fingerprints = {
-            fp
-            for path in (codex_home / "auth.json", agent_dir / "auth.json")
-            if (fp := operator_fingerprint(path)) is not None
-        }
+        fingerprints: set[Fingerprint] = set()
+        for path in (codex_home / "auth.json", agent_dir / "auth.json"):
+            fingerprint = operator_fingerprint(path, normalized=fingerprints)
+            if fingerprint is not None:
+                fingerprints.add(fingerprint)
         return cls(fingerprints, set())
 
     def refresh_codex(self, reader: WorkspaceReader) -> None:
-        fingerprint = codex_fingerprint(reader)
+        fingerprint = codex_fingerprint(reader, normalized=self.fingerprints)
         if fingerprint is not None:
             self.fingerprints.add(fingerprint)
 

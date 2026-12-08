@@ -558,11 +558,12 @@ trusted repositories.
 
 The Codex home `.dd-ai-devx-codex-home`, the scenario skills staged for Claude
 or Codex, and configured exclusions are not captured. Other repository skills
-remain eligible. The copy guard hides exact copies of the operator's Codex and
-pi `auth.json` files seen at baseline, and of the isolated Codex `auth.json`
-seen at capture. It is not a secret scanner. A refreshed credential that exists
-only during the run, is copied elsewhere, and is then replaced in the isolated
-Codex home before capture is **not covered**. Exclude sensitive paths explicitly;
+remain eligible. The copy guard hides exact copies and LF or CRLF variants of
+the operator's Codex and pi `auth.json` files seen at baseline, and of the
+isolated Codex `auth.json` seen at capture. It is not a secret scanner. A
+refreshed credential that exists only during the run, is copied elsewhere, and
+is then replaced in the isolated Codex home before capture is **not covered**.
+Exclude sensitive paths explicitly;
 review capture output and reports before sharing them.
 
 Notes:

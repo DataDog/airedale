@@ -197,24 +197,21 @@ class WorkspaceReader:
             while count < hash_limit:
                 chunk = os.read(fd, min(_READ_SIZE, hash_limit - count))
                 if not chunk:
-                    if count != info.st_size:
-                        return Entry(kind="file", reason="changed_during_capture")
-                    return Entry(
-                        kind="file",
-                        size=count,
-                        sha256=digest.hexdigest(),
-                        binary=b"\0" in binary_prefix,
-                        content=bytes(retained) if count <= DIFF_INPUT_LIMIT else None,
-                        mtime_ns=info.st_mtime_ns,
-                        inode=info.st_ino,
-                    )
+                    break
                 count += len(chunk)
                 if len(binary_prefix) < 8000:
                     binary_prefix.extend(chunk[: 8000 - len(binary_prefix)])
                 digest.update(chunk)
                 if len(retained) < DIFF_INPUT_LIMIT:
                     retained.extend(chunk[: DIFF_INPUT_LIMIT - len(retained)])
-            if os.fstat(fd).st_size != info.st_size:
+            after = os.fstat(fd)
+            if (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns) != (
+                info.st_dev,
+                info.st_ino,
+                info.st_size,
+                info.st_mtime_ns,
+                info.st_ctime_ns,
+            ):
                 return Entry(kind="file", reason="changed_during_capture")
             if info.st_size > hash_limit:
                 return Entry(
