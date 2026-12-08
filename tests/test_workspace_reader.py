@@ -1,0 +1,300 @@
+# Unless explicitly stated otherwise all files in this repository are licensed under the Apache-2.0 License.
+#
+# This product includes software developed at Datadog (https://www.datadoghq.com/) Copyright 2026-present Datadog, Inc.
+
+"""Tests for descriptor-bound workspace reads."""
+
+from __future__ import annotations
+
+import os
+import threading
+import time
+
+import pytest
+
+from airedale import workspace_reader as module
+from airedale.workspace_reader import ReaderError, WorkspaceReader
+
+pytestmark = pytest.mark.skipif(os.name == "nt", reason="POSIX descriptor operations required")
+
+
+@pytest.fixture
+def tree(tmp_path):
+    root = tmp_path / "root"
+    outside = tmp_path / "outside"
+    root.mkdir()
+    outside.mkdir()
+    (root / "d").mkdir()
+    (root / "d" / "f").write_bytes(b"inside")
+    (outside / "f").write_bytes(b"outside marker")
+    return root, outside
+
+
+def read(tree, hook=None):
+    root, _ = tree
+    reader = WorkspaceReader(root, hook=hook)
+    try:
+        return reader.read(("d", "f"))
+    finally:
+        reader.close()
+
+
+def swap_to_link(root, outside):
+    (root / "d").rename(root / "moved")
+    (root / "d").symlink_to(outside, target_is_directory=True)
+
+
+def test_link_before_stat(tree):
+    root, outside = tree
+    swap_to_link(root, outside)
+    reader = WorkspaceReader(root)
+    try:
+        entry = reader.read(("d",))
+        assert entry.kind == "symlink" and entry.content is None
+        with pytest.raises(ReaderError, match="changed_during_capture"):
+            reader.read(("d", "f"))
+    finally:
+        reader.close()
+
+
+def test_link_between_stat_and_open(tree):
+    root, outside = tree
+
+    def hook(phase, name):
+        if phase == "before_open" and name == "d":
+            swap_to_link(root, outside)
+
+    with pytest.raises(ReaderError, match="changed_during_capture"):
+        read(tree, hook)
+
+
+def test_directory_between_stat_and_open(tree):
+    root, outside = tree
+
+    def hook(phase, name):
+        if phase == "before_open" and name == "d":
+            (root / "d").rename(root / "moved")
+            outside.rename(root / "d")
+
+    with pytest.raises(ReaderError, match="changed_during_capture"):
+        read(tree, hook)
+
+
+@pytest.mark.parametrize("replacement", ["link", "directory"])
+def test_swap_after_open(tree, replacement):
+    root, outside = tree
+
+    def hook(phase, name):
+        if phase == "after_open" and name == "d":
+            (root / "d").rename(root / "moved")
+            if replacement == "link":
+                (root / "d").symlink_to(outside, target_is_directory=True)
+            else:
+                outside.rename(root / "d")
+
+    assert read(tree, hook).content == b"inside"
+
+
+def test_moved_in_directory_is_content(tree):
+    root, outside = tree
+    (root / "d").rename(root / "moved")
+    outside.rename(root / "d")
+    assert read(tree).content == b"outside marker"
+
+
+def test_swap_under_load(tree):
+    root, outside = tree
+    stop = threading.Event()
+    errors = []
+
+    def swap():
+        while not stop.is_set():
+            try:
+                (root / "d").rename(root / "real")
+                (root / "d").symlink_to(outside, target_is_directory=True)
+                (root / "d").unlink()
+                (root / "real").rename(root / "d")
+            except OSError as exc:
+                errors.append(exc)
+                break
+
+    thread = threading.Thread(target=swap)
+    thread.start()
+    try:
+        until = time.monotonic() + 2
+        while time.monotonic() < until:
+            try:
+                assert read(tree).content == b"inside"
+            except ReaderError as exc:
+                assert exc.reason == "changed_during_capture"
+    finally:
+        stop.set()
+        thread.join()
+    assert not errors
+
+
+def _check_root_replacement(tree, removed):
+    root, _ = tree
+    reader = WorkspaceReader(root)
+    try:
+        root.rename(root.parent / "old")
+        if not removed:
+            root.mkdir()
+        with pytest.raises(ReaderError, match="changed_during_capture"):
+            reader.check_root()
+    finally:
+        reader.close()
+
+
+def test_root_replaced(tree):
+    _check_root_replacement(tree, False)
+
+
+def test_root_removed(tree):
+    _check_root_replacement(tree, True)
+
+
+def test_part_with_slash_refused(tree, monkeypatch):
+    root, outside = tree
+    (root / "link").symlink_to(outside, target_is_directory=True)
+    reader = WorkspaceReader(root)
+    calls = []
+    original_stat, original_open = os.stat, os.open
+
+    def stat_spy(path, *args, **kwargs):
+        calls.append(path)
+        return original_stat(path, *args, **kwargs)
+
+    def open_spy(path, *args, **kwargs):
+        calls.append(path)
+        return original_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(module.os, "stat", stat_spy)
+    monkeypatch.setattr(module.os, "open", open_spy)
+    try:
+        for part in ("", "link/", "a/b"):
+            with pytest.raises(ReaderError, match="changed_during_capture"):
+                reader.read((part,))
+        assert not calls
+    finally:
+        reader.close()
+
+
+def test_final_link_refused(tree):
+    root, outside = tree
+    (root / "link").symlink_to(outside / "f")
+    reader = WorkspaceReader(root)
+    try:
+        entry = reader.read(("link",))
+        assert entry.kind == "symlink" and entry.content is None
+    finally:
+        reader.close()
+
+
+def test_fifo_not_read(tree):
+    root, _ = tree
+    os.mkfifo(root / "fifo")
+    reader = WorkspaceReader(root)
+    try:
+        assert reader.read(("fifo",)).kind == "other"
+    finally:
+        reader.close()
+
+
+def test_other_device_not_entered(tree, monkeypatch):
+    root, _ = tree
+    reader = WorkspaceReader(root)
+    real_stat, real_fstat = os.stat, os.fstat
+
+    def change_device(info):
+        values = list(info)
+        values[2] = reader.identity[0] + 1
+        return os.stat_result(values)
+
+    def stat_spy(path, *args, **kwargs):
+        info = real_stat(path, *args, **kwargs)
+        return change_device(info) if path == "d" else info
+
+    def fstat_spy(fd):
+        return change_device(real_fstat(fd))
+
+    monkeypatch.setattr(module.os, "stat", stat_spy)
+    monkeypatch.setattr(module.os, "fstat", fstat_spy)
+    try:
+        with pytest.raises(ReaderError, match="changed_during_capture"):
+            reader.read(("d", "f"))
+    finally:
+        reader.close()
+
+
+def test_unreadable_file(tree):
+    if os.geteuid() == 0:
+        pytest.skip("root can read mode 000 files")
+    root, _ = tree
+    (root / "d" / "f").chmod(0)
+    reader = WorkspaceReader(root)
+    try:
+        with pytest.raises(ReaderError, match="unreadable"):
+            reader.read(("d", "f"))
+    finally:
+        reader.close()
+
+
+@pytest.mark.parametrize("flag", ["O_DIRECTORY", "O_NOFOLLOW", "O_CLOEXEC", "O_NONBLOCK"])
+def test_missing_flag(tree, monkeypatch, flag):
+    monkeypatch.delattr(module.os, flag)
+    with pytest.raises(ReaderError, match="unsafe_platform"):
+        WorkspaceReader(tree[0])
+
+
+@pytest.mark.parametrize(
+    "attr,func",
+    [
+        ("supports_dir_fd", "open"),
+        ("supports_dir_fd", "stat"),
+        ("supports_follow_symlinks", "stat"),
+        ("supports_fd", "scandir"),
+    ],
+)
+def test_missing_function(tree, monkeypatch, attr, func):
+    monkeypatch.setattr(module.os, attr, getattr(module.os, attr) - {getattr(module.os, func)})
+    with pytest.raises(ReaderError, match="unsafe_platform"):
+        WorkspaceReader(tree[0])
+
+
+def test_one_read_per_file(tree, monkeypatch):
+    calls = []
+    original = os.read
+
+    def spy(fd, count):
+        calls.append(count)
+        return original(fd, count)
+
+    monkeypatch.setattr(module.os, "read", spy)
+    entry = read(tree)
+    assert entry.content == b"inside"
+    assert len(calls) == 2
+
+
+def test_hash_and_diff_limits(tree, monkeypatch):
+    monkeypatch.setattr(module, "DIFF_INPUT_LIMIT", 3)
+    result = read(tree)
+    assert result.size == 6 and result.sha256 is not None and result.content is None
+    monkeypatch.setattr(module, "HASH_LIMIT", 4)
+    result = read(tree)
+    assert result.size == 6 and result.sha256 is None and result.reason == "too_large"
+
+
+@pytest.mark.parametrize("new", [b"changed and longer", b"x"])
+def test_file_grows_and_shrinks_during_read(tree, monkeypatch, new):
+    root, _ = tree
+    original = os.read
+
+    def change(fd, count):
+        (root / "d" / "f").write_bytes(new)
+        return original(fd, count)
+
+    monkeypatch.setattr(module.os, "read", change)
+    result = read(tree)
+    assert result.reason == "changed_during_capture"
+    assert result.size is None and result.sha256 is None and result.content is None
