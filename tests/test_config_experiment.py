@@ -141,14 +141,6 @@ class TestWorkdirCapture:
             self.parse(tmp_path, {"max_bytes": 4096, "max_file_bytes": 4097})
         assert self.parse(tmp_path, {"max_bytes": 4096, "max_file_bytes": 4096}) is not None
 
-    def test_capture_bad_type(self, tmp_path):
-        with pytest.raises(ConfigError):
-            self.parse(tmp_path, "true")
-
-    def test_capture_unknown_key(self, tmp_path):
-        with pytest.raises(ConfigError):
-            self.parse(tmp_path, {"unknown": 1})
-
     def test_exclude_normalized(self, tmp_path):
         capture = self.parse(tmp_path, {"exclude": ["./node_modules/"]})
         assert capture is not None

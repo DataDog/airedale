@@ -2777,6 +2777,48 @@ class TestPatchWorker:
         finally:
             await capture.stop_child(transport, protocol)
 
+    async def test_cancel_close_stops_and_reaps_child(self, tmp_path):
+        script = tmp_path / "sleep.py"
+        script.write_text("import time; time.sleep(60)")
+        worker = capture.PatchWorker(str(tmp_path), script=str(script))
+        await worker._start()
+        transport, protocol = worker.transport, worker.protocol
+        assert transport is not None and protocol is not None
+        pid = transport.get_pid()
+        task = asyncio.create_task(worker.close())
+        try:
+            await asyncio.sleep(0)
+            assert not task.done()
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            assert worker.transport is None and worker.protocol is None and transport.is_closing()
+            assert protocol.exited.done() and not protocol.exited.cancelled()
+            with pytest.raises(ChildProcessError):
+                os.waitpid(pid, os.WNOHANG)
+        finally:
+            if not task.done():
+                task.cancel()
+                with capture.contextlib.suppress(asyncio.CancelledError):
+                    await task
+            await worker.stop()
+
+    async def test_close_timeout_stops_and_reaps_child(self, tmp_path):
+        script = tmp_path / "sleep.py"
+        script.write_text("import time; time.sleep(60)")
+        worker = capture.PatchWorker(str(tmp_path), script=str(script))
+        await worker._start()
+        protocol = worker.protocol
+        pid = worker.last_pid
+        assert protocol is not None and pid is not None
+        try:
+            await worker.close()
+            assert worker.transport is None and protocol.exited.done() and not protocol.exited.cancelled()
+            with pytest.raises(ChildProcessError):
+                os.waitpid(pid, os.WNOHANG)
+        finally:
+            await worker.stop()
+
     async def test_end_closes_and_reaps(self, tmp_path):
         worker = capture.PatchWorker(str(tmp_path))
         await worker.request(b"a", b"b", "f", 1000, asyncio.get_running_loop().time() + 5)
@@ -3012,6 +3054,42 @@ class TestCopyGuardRules:
         try:
             with pytest.raises(capture.CaptureError, match="guard_incomplete"):
                 capture.CopyGuard(set(), set()).remember_write_target(reader, tmp_path, "target")
+        finally:
+            reader.close()
+
+    @pytest.mark.parametrize("kind", ["directory-link", "file-link-parent", "fifo", "fifo-parent"])
+    def test_unsafe_replaced_write_target_guard_incomplete(self, tmp_path, kind):
+        if kind == "directory-link":
+            (tmp_path / "dir").mkdir()
+            (tmp_path / "target").symlink_to("dir", target_is_directory=True)
+            path = "target"
+        elif kind == "file-link-parent":
+            (tmp_path / "file").write_text("x")
+            (tmp_path / "target").symlink_to("file")
+            path = "target/child"
+        else:
+            os.mkfifo(tmp_path / "target")
+            path = "target/child" if kind == "fifo-parent" else "target"
+        reader = WorkspaceReader(tmp_path)
+        try:
+            with pytest.raises(capture.CaptureError, match="guard_incomplete"):
+                capture.CopyGuard(set(), set()).remember_write_target(reader, tmp_path, path)
+        finally:
+            reader.close()
+
+    @pytest.mark.parametrize("path", ["directory", "file/child"])
+    def test_replacement_reader_error_guard_incomplete(self, tmp_path, monkeypatch, path):
+        (tmp_path / "directory").mkdir()
+        (tmp_path / "file").write_text("x")
+        reader = WorkspaceReader(tmp_path)
+        try:
+
+            def fail(*args, **kwargs):
+                raise capture.ReaderError("changed_during_capture")
+
+            monkeypatch.setattr(reader, "_open", fail)
+            with pytest.raises(capture.CaptureError, match="guard_incomplete"):
+                capture.CopyGuard(set(), set()).remember_write_target(reader, tmp_path, path)
         finally:
             reader.close()
 

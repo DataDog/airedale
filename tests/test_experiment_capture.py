@@ -168,6 +168,47 @@ class TestCaptureSuccessPath:
         assert workspace["status"] == "ok"
         assert workspace["files"][0]["path"] == "result.txt"
 
+    @pytest.mark.parametrize("mode", ["files", "git"])
+    @pytest.mark.parametrize("replacement", ["file-to-directory", "directory-to-file"])
+    async def test_replaced_setup_write_target_still_captures(self, run_cell, tmp_path, monkeypatch, mode, replacement):
+        if replacement == "file-to-directory":
+            steps = (
+                WriteStep(path="item", content="old"),
+                RemoveStep(paths=("item",)),
+                WriteStep(path="item/child", content="new"),
+            )
+        else:
+            steps = (
+                WriteStep(path="item/child", content="old"),
+                RemoveStep(paths=("item",)),
+                WriteStep(path="item", content="new"),
+            )
+        repo = None
+        if mode == "git":
+            source = tmp_path / "source"
+            source.mkdir()
+            subprocess.run(["git", "init", "-q"], cwd=source, check=True)
+            subprocess.run(["git", "config", "user.name", "Test"], cwd=source, check=True)
+            subprocess.run(["git", "config", "user.email", "test@example.invalid"], cwd=source, check=True)
+            (source / "tracked").write_text("baseline")
+            subprocess.run(["git", "add", "tracked"], cwd=source, check=True)
+            subprocess.run(["git", "commit", "-qm", "baseline"], cwd=source, check=True)
+            monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "safe-cache"))
+            monkeypatch.setattr(capture, "refused_storage_roots", lambda workspace, cache: (str(workspace), str(cache)))
+            repo = str(source)
+        scenario = ScenarioConfig(
+            name="s1", workdir=WorkdirConfig(repo=repo, steps=steps, capture=WorkdirCaptureConfig())
+        )
+        result = await run_cell(lambda cwd: WritingRunner(cwd), scenario=scenario)
+        workspace = result.rows[0]["output"]["workspace"]
+        assert workspace["status"] == "ok" and workspace["mode"] == mode
+        (entry,) = workspace["files"]
+        assert entry["path"] == "result.txt" and entry["change"] == "added"
+        if mode == "git":
+            assert "+workspace content" in entry["patch"]
+        else:
+            assert entry["content"] == "workspace content\n"
+
     async def test_incomplete_operator_guard_still_runs(self, run_cell, capture_scenario, tmp_path):
         operator = tmp_path / "operator-codex"
         operator.mkdir()

@@ -285,17 +285,22 @@ class CopyGuard:
     def remember_write_target(self, reader: WorkspaceReader, workspace: Path, path: str) -> None:
         try:
             original = workspace
-            for part in Path(path).parts:
+            parts = Path(path).parts
+            leaf_is_link = False
+            for index, part in enumerate(parts):
                 original = original / part
                 try:
                     info = os.lstat(original)
                 except FileNotFoundError:
                     break
                 if stat.S_ISLNK(info.st_mode):
+                    leaf_is_link = index == len(parts) - 1
                     try:
                         os.stat(original)
                     except FileNotFoundError as exc:
                         raise CaptureError("guard_incomplete") from exc
+                elif stat.S_ISREG(info.st_mode) and index < len(parts) - 1:
+                    break
             target = (workspace / path).resolve().relative_to(workspace.resolve())
             parent = os.dup(reader.fd)
             try:
@@ -304,12 +309,22 @@ class CopyGuard:
                         info = os.stat(part, dir_fd=parent, follow_symlinks=False)
                     except FileNotFoundError:
                         return
+                    if stat.S_ISREG(info.st_mode):
+                        child, _ = reader._open(parent, part, info, directory=False)
+                        os.close(child)
+                        return
                     child, _ = reader._open(parent, part, info, directory=True)
                     os.close(parent)
                     parent = child
                 try:
-                    os.stat(target.parts[-1], dir_fd=parent, follow_symlinks=False)
+                    info = os.stat(target.parts[-1], dir_fd=parent, follow_symlinks=False)
                 except FileNotFoundError:
+                    return
+                if stat.S_ISDIR(info.st_mode):
+                    if leaf_is_link:
+                        raise CaptureError("guard_incomplete")
+                    child, _ = reader._open(parent, target.parts[-1], info, directory=True)
+                    os.close(child)
                     return
             finally:
                 os.close(parent)
@@ -587,9 +602,12 @@ class PatchWorker:
             stdin.close()
         try:
             async with asyncio.timeout(1.0):
-                await self.protocol.exited
+                await asyncio.shield(self.protocol.exited)
         except TimeoutError:
             await self.stop()
+        except asyncio.CancelledError:
+            await self.stop()
+            raise
         else:
             self.transport.close()
             self.transport = self.protocol = None
