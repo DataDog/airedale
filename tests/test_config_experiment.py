@@ -15,7 +15,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
 from airedale.config import ConfigError
-from airedale.config.experiment import load_experiment
+from airedale.config.experiment import EnvConfig, ScenarioConfig, load_experiment
 
 # ---------------------------------------------------------------------------
 # helpers
@@ -42,6 +42,13 @@ criteria = ["Defines X correctly"]
 
 
 class TestAgentEnv:
+    def test_scenario_accepts_positional_env(self):
+        env = EnvConfig(deny=("AWS_*",))
+        scenario = ScenarioConfig("s", None, None, (), None, None, None, (), None, "native", None, env)
+        assert scenario.env is env
+        assert scenario.codex_sandbox == "read-only"
+        assert scenario.codex_network_access is False
+
     def test_defaults_and_per_key_fallback(self, tmp_path):
         default = load_experiment(write_toml(tmp_path, MINIMAL)).scenarios[0].env
         assert default.allow == ("*",) and default.deny == () and default.set == {}
@@ -1088,3 +1095,93 @@ class TestHarness:
         content = MINIMAL.replace('description = "Default scenario"', 'harness = "opencode"')
         with pytest.raises(ConfigError, match="unknown harness 'opencode'"):
             load_experiment(write_toml(tmp_path, content))
+
+
+# ---------------------------------------------------------------------------
+# Codex sandbox
+# ---------------------------------------------------------------------------
+
+
+def _with_defaults(defaults: str, scenario: str = "") -> str:
+    return MINIMAL.replace("[scenarios.default]", f"[defaults]\n{defaults}\n\n[scenarios.default]\n{scenario}")
+
+
+def _with_scenario(scenario: str) -> str:
+    return MINIMAL.replace("[scenarios.default]", f"[scenarios.default]\n{scenario}")
+
+
+class TestCodexSandbox:
+    def test_default_is_read_only_without_network(self, tmp_path):
+        scenario = load_experiment(write_toml(tmp_path, MINIMAL)).scenarios[0]
+        assert scenario.codex_sandbox == "read-only"
+        assert scenario.codex_network_access is False
+
+    @pytest.mark.parametrize("sandbox", ["read-only", "workspace-write", "danger-full-access"])
+    def test_scenario_value_accepted(self, tmp_path, sandbox):
+        scenario = load_experiment(write_toml(tmp_path, _with_scenario(f'codex_sandbox = "{sandbox}"'))).scenarios[0]
+        assert scenario.codex_sandbox == sandbox
+
+    def test_workspace_write_with_network(self, tmp_path):
+        content = _with_scenario('codex_sandbox = "workspace-write"\ncodex_network_access = true')
+        scenario = load_experiment(write_toml(tmp_path, content)).scenarios[0]
+        assert (scenario.codex_sandbox, scenario.codex_network_access) == ("workspace-write", True)
+
+    def test_defaults_apply(self, tmp_path):
+        content = _with_defaults('codex_sandbox = "workspace-write"\ncodex_network_access = true')
+        scenario = load_experiment(write_toml(tmp_path, content)).scenarios[0]
+        assert (scenario.codex_sandbox, scenario.codex_network_access) == ("workspace-write", True)
+
+    def test_scenario_overrides_each_default(self, tmp_path):
+        content = _with_defaults(
+            'codex_sandbox = "workspace-write"\ncodex_network_access = true', "codex_network_access = false"
+        )
+        scenario = load_experiment(write_toml(tmp_path, content)).scenarios[0]
+        assert (scenario.codex_sandbox, scenario.codex_network_access) == ("workspace-write", False)
+
+    def test_sandbox_and_environment_defaults_apply_together(self, tmp_path):
+        content = _with_defaults(
+            'codex_sandbox = "workspace-write"\ncodex_network_access = true\n'
+            'env = { deny = ["AWS_*"], set = { TZ = "UTC" } }'
+        )
+        scenario = load_experiment(write_toml(tmp_path, content)).scenarios[0]
+        assert (scenario.codex_sandbox, scenario.codex_network_access) == ("workspace-write", True)
+        assert scenario.env.deny == ("AWS_*",)
+        assert scenario.env.set == {"TZ": "UTC"}
+
+    @pytest.mark.parametrize("value", ['"full-access"', '"workspace_write"', '"READ-ONLY"', '""', "1", "true"])
+    def test_invalid_sandbox_in_scenario_rejected(self, tmp_path, value):
+        with pytest.raises(ConfigError, match="Scenario 'default' codex_sandbox must be one of"):
+            load_experiment(write_toml(tmp_path, _with_scenario(f"codex_sandbox = {value}")))
+
+    @pytest.mark.parametrize("value", ['"full-access"', "1"])
+    def test_invalid_sandbox_in_defaults_rejected(self, tmp_path, value):
+        with pytest.raises(ConfigError, match=r"\[defaults\] codex_sandbox must be one of"):
+            load_experiment(write_toml(tmp_path, _with_defaults(f"codex_sandbox = {value}")))
+
+    @pytest.mark.parametrize("value", ['"true"', "1", "0"])
+    def test_invalid_network_access_in_scenario_rejected(self, tmp_path, value):
+        content = _with_scenario(f'codex_sandbox = "workspace-write"\ncodex_network_access = {value}')
+        with pytest.raises(ConfigError, match="Scenario 'default' codex_network_access must be true or false"):
+            load_experiment(write_toml(tmp_path, content))
+
+    def test_invalid_network_access_in_defaults_rejected(self, tmp_path):
+        with pytest.raises(ConfigError, match=r"\[defaults\] codex_network_access must be true or false"):
+            load_experiment(write_toml(tmp_path, _with_defaults('codex_network_access = "yes"')))
+
+    @pytest.mark.parametrize("sandbox", [None, "read-only", "danger-full-access"])
+    def test_network_access_needs_workspace_write(self, tmp_path, sandbox):
+        lines = "codex_network_access = true" + ("" if sandbox is None else f'\ncodex_sandbox = "{sandbox}"')
+        with pytest.raises(ConfigError, match='requires codex_sandbox = "workspace-write"'):
+            load_experiment(write_toml(tmp_path, _with_scenario(lines)))
+
+    def test_network_default_with_scenario_sandbox_override_rejected(self, tmp_path):
+        content = _with_defaults(
+            'codex_sandbox = "workspace-write"\ncodex_network_access = true', 'codex_sandbox = "read-only"'
+        )
+        with pytest.raises(ConfigError, match="Scenario 'default' sets codex_network_access = true"):
+            load_experiment(write_toml(tmp_path, content))
+
+    @pytest.mark.parametrize("sandbox", ["read-only", "workspace-write", "danger-full-access"])
+    def test_network_access_false_accepted_with_any_sandbox(self, tmp_path, sandbox):
+        content = _with_scenario(f'codex_sandbox = "{sandbox}"\ncodex_network_access = false')
+        assert load_experiment(write_toml(tmp_path, content)).scenarios[0].codex_network_access is False

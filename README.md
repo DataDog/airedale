@@ -260,6 +260,8 @@ list). The `env` table is an exception: each of its keys falls back separately.
 | `skills` | list of strings | Default skill names (from the `skills` registry) |
 | `allowed_builtin_tools` | list of strings | Default built-in tool allow-list; see [Engine support for scenario limits](#engine-support-for-scenario-limits) |
 | `mcp_servers` | list of strings | Default MCP server names (from the `mcp_servers` registry) |
+| `codex_sandbox` | string | Default Codex sandbox: `"read-only"` (default), `"workspace-write"` or `"danger-full-access"`. Codex only; see [Codex sandbox](#codex-sandbox) |
+| `codex_network_access` | bool | Default network access of the `workspace-write` Codex sandbox (default `false`); see [Codex sandbox](#codex-sandbox) |
 | `env` | table | Default agent environment rules; see [Agent environment](#agent-environment) |
 
 #### Scenario fields (`[scenarios.<name>]`)
@@ -276,6 +278,8 @@ list). The `env` table is an exception: each of its keys falls back separately.
 | `effort` | string | Per-scenario override for `defaults.effort`; see [engine limits](#engine-support-for-scenario-limits) |
 | `mcp_servers` | list of strings | MCP server names referencing the `mcp_servers` registry |
 | `workdir` | table | Optional working-directory config (see [Working directories](#working-directories)) |
+| `codex_sandbox` | string | Per-scenario override for `defaults.codex_sandbox`; see [Codex sandbox](#codex-sandbox) |
+| `codex_network_access` | bool | Per-scenario override for `defaults.codex_network_access`; `true` requires `codex_sandbox = "workspace-write"` |
 | `env` | table | Agent environment rules; see [Agent environment](#agent-environment) |
 
 #### Agent environment
@@ -338,7 +342,8 @@ Experiment config records the `allow` and `deny` entries and `set` names. Each r
 
 | Field | Claude (`anthropic/` models, native) | Codex (`openai/` models, native) | Pi (`harness = "pi"`) |
 |---|---|---|---|
-| `allowed_builtin_tools` | Tools are pre-approved under `dontAsk`; other built-in tools cannot run. Omitted means the full Claude built-in set. | Unlisted tool groups are turned off (see [Codex built-in tools](#codex-built-in-tools)). `apply_patch` cannot be removed; when file edits are not allowed, the read-only sandbox and denied approvals prevent writes. `request_user_input` is always off. | The list becomes `--tools`; Claude names are mapped to pi names. |
+| `allowed_builtin_tools` | Tools are pre-approved under `dontAsk`; other built-in tools cannot run. Omitted means the full Claude built-in set. | Unlisted tool groups are turned off (see [Codex built-in tools](#codex-built-in-tools)). `apply_patch` cannot be removed; when file edits are not allowed, the read-only sandbox (the default `codex_sandbox`) and denied approvals prevent writes. `request_user_input` is always off. | The list becomes `--tools`; Claude names are mapped to pi names. |
+| `codex_sandbox`, `codex_network_access` | Ignored. Airedale turns on no sandbox for Claude (see [Codex sandbox](#codex-sandbox)). | Sandbox of the Codex thread and turn; network access only with `workspace-write`. | Ignored. |
 | `max_turns` | Counts SDK turns (`max_turns`). | Counts model requests from usage updates and interrupts above the cap; the run fails. The count needs usage in each response, so it is not an exact request limit. | Counts `turn_start` events and stops pi above the cap. |
 | `effort` | `low`, `medium`, `high`, `xhigh`, `max`. Other values fail the run. | `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, `ultra`. Other non-empty values stop the experiment before it starts, including with `--dry-run` (exit `2`). Codex can adjust a listed value the model does not support. | Sent as `--thinking`: `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`. Other values log a warning and pi uses its default. |
 
@@ -358,7 +363,41 @@ For an explicit `allowed_builtin_tools` list, Codex turns off each supported too
 | goal tools | `get_goal`, `create_goal`, `update_goal` (any one allows all three) |
 | sub-agents | `multi_agent`, `Task` |
 
-Codex uses controls for shell, web search, plan, image, goals, sub-agents, and user input. It always turns off `request_user_input`. It cannot remove `apply_patch`; when file edits are not allowed, the read-only sandbox and denied approvals prevent writes. With MCP servers, Codex can also declare `tool_search` and three MCP resource tools. A model outside the Codex catalog can declare other tools, so the reported inventory can differ. Unknown names produce a warning and are recorded in span metadata.
+Codex uses controls for shell, web search, plan, image, goals, sub-agents, and user input. It always turns off `request_user_input`. It cannot remove `apply_patch`; when file edits are not allowed, the read-only sandbox (the default `codex_sandbox`) and denied approvals prevent writes. With MCP servers, Codex can also declare `tool_search` and three MCP resource tools. A model outside the Codex catalog can declare other tools, so the reported inventory can differ. Unknown names produce a warning and are recorded in span metadata.
+
+#### Codex sandbox
+
+Codex runs its shell commands and file patches in its own sandbox. `codex_sandbox` selects it, with the names of the Codex CLI `--sandbox` modes. The rules for the commands that stay in the sandbox:
+
+| `codex_sandbox` | Files | Network |
+|---|---|---|
+| `"read-only"` (default) | Reads only. | Off. |
+| `"workspace-write"` | Writes in the workdir and in the temporary directories (`/tmp`, `$TMPDIR`). | Off, unless `codex_network_access = true`. |
+| `"danger-full-access"` | No restriction: the agent can change every file that the OS user can change. | Not restricted. |
+
+A command does not always stay in the sandbox. When `allowed_builtin_tools` is omitted, or allows the edit tools, the run uses Codex's automatic approvals (`auto_review`): the agent can ask to run a command with more access, an automatic reviewer can approve the request, and the approved command then runs outside the sandbox. So even `read-only` is not a strict guarantee of no writes and no network. When `allowed_builtin_tools` is a list without the edit tools, Codex denies every such request, and the rules above hold for every command.
+
+For example, so that Codex agents can run a CLI that talks to a local server and writes files in the workdir:
+
+```toml
+[scenarios.cli]
+codex_sandbox = "workspace-write"
+codex_network_access = true
+```
+
+`codex_network_access = true` is valid only with `codex_sandbox = "workspace-write"`: Codex has a network switch only for that sandbox (`sandbox_workspace_write.network_access`), and `danger-full-access` does not restrict the network. Another value or combination is a configuration error at load (exit `2`, also with `--dry-run`). Both settings can be set in `[defaults]`; a scenario that sets one replaces the default of that setting. The span metadata of a Codex run records `codex_sandbox` (and `codex_network_access` when it is on).
+
+**macOS.** The open Codex issue [openai/codex#10390](https://github.com/openai/codex/issues/10390) reports that the macOS sandbox ignores `network_access = true` in `workspace-write` and blocks DNS. For that reason, [Multica](https://github.com/multica-ai/multica) runs Codex with `danger-full-access` on macOS. With the Codex release that airedale pins (`openai-codex` 0.172.0) on macOS, the command of an agent turn in `workspace-write` with network access did resolve external host names and reach a local HTTP server; without network access, both were blocked. This was checked with a local fake model in place of a real one. If the commands of an agent still cannot reach the network, `danger-full-access` is a last resort: it turns the sandbox off, so use it only on an isolated runner (a machine that holds no file or credential the run must not reach). Set `codex_network_access = false` with it, so that a `[defaults]` value of `true` does not fail validation:
+
+```toml
+[scenarios.cli]
+codex_sandbox = "danger-full-access"
+codex_network_access = false
+```
+
+**Security.** `read-only` keeps the commands that stay in the sandbox from changing files; with automatic approvals, an approved command can change files and reach the network in any sandbox (see above). With `workspace-write`, the agent can change or delete any file of the workdir, including the run's isolated `CODEX_HOME` (it is inside the workdir) and its copy of `auth.json`. With `codex_network_access = true`, it can also reach every host that the machine can reach: the local servers of the evaluation, but also the internet, so it can send the files and credentials that it can read (in any sandbox) to another host. With `danger-full-access`, it has the files and the network of the OS user. In a writable sandbox, leaving the edit tools out of `allowed_builtin_tools` does not prevent writes: `apply_patch` (which Codex cannot remove) and the shell, when allowed, can write in the workdir without approval. Use a writable sandbox or network access only for tasks that need them, with repositories and prompts that you trust, on a machine that holds no credential the run must not reach.
+
+The setting applies to Codex only. The Claude and pi engines ignore it. Airedale turns on no sandbox for them: Claude's built-in tools are pre-approved under `dontAsk` (`allowed_builtin_tools` is the only gate), so `Bash` can write in the workdir and reach the network; pi tools also run as the OS user (see [Pi isolation](#pi-isolation)).
 
 #### MCP server fields (`[mcp_servers.<name>]`)
 

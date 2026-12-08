@@ -28,7 +28,7 @@ from airedale.harness.base import (
     ProgressCallback,
 )
 from airedale.harness.claude import ClaudeRunner
-from airedale.harness.codex import CodexRunner, codex_effort
+from airedale.harness.codex import CodexRunner, codex_effort, codex_sandbox_plan
 from airedale.harness.pi import PiRunner
 from airedale.mcp import McpServerSpec, discover_claude_project_mcp_servers
 
@@ -144,6 +144,8 @@ def create_runner(
         skills=skills,
         max_turns=scenario.max_turns,
         effort=scenario.effort,
+        sandbox=scenario.codex_sandbox,
+        network_access=scenario.codex_network_access,
         cwd=cwd,
         gateway_base_url=resolved.base_url,
         gateway_token=resolved.bearer_token or resolved.api_key,
@@ -186,6 +188,7 @@ def check_cell_for_codex(model: ModelSpec, scenario: ScenarioConfig) -> None:
         return
     try:
         codex_effort(scenario.effort)
+        codex_sandbox_plan(scenario.codex_sandbox, network_access=scenario.codex_network_access)
     except ValueError as error:
         raise ConfigError(
             f"Scenario '{scenario.name}' cannot run with Codex for model '{model.label}': {error}"

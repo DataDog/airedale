@@ -38,6 +38,13 @@ HARNESS_NATIVE = "native"
 HARNESS_PI = "pi"
 HARNESSES = (HARNESS_NATIVE, HARNESS_PI)
 
+#: Scenario ``codex_sandbox`` values: the sandbox modes of the Codex CLI
+#: (``--sandbox`` / ``sandbox_mode``). Only the Codex engine uses them.
+CODEX_SANDBOX_READ_ONLY = "read-only"
+CODEX_SANDBOX_WORKSPACE_WRITE = "workspace-write"
+CODEX_SANDBOX_DANGER_FULL_ACCESS = "danger-full-access"
+CODEX_SANDBOXES = (CODEX_SANDBOX_READ_ONLY, CODEX_SANDBOX_WORKSPACE_WRITE, CODEX_SANDBOX_DANGER_FULL_ACCESS)
+
 
 @dataclass(frozen=True)
 class McpServerConfig:
@@ -171,6 +178,9 @@ class ScenarioConfig:
     by name). ``allowed_builtin_tools`` is ``None`` when the field is omitted,
     which means *all* built-in tools are allowed; an explicit empty tuple means
     no built-in tools are exposed.
+
+    ``codex_sandbox`` and ``codex_network_access`` apply to the Codex engine
+    only; the Claude and pi engines ignore them.
     """
 
     name: str
@@ -185,6 +195,8 @@ class ScenarioConfig:
     harness: str = HARNESS_NATIVE
     timeout_seconds: float | None = None
     env: EnvConfig = field(default_factory=EnvConfig)
+    codex_sandbox: str = CODEX_SANDBOX_READ_ONLY
+    codex_network_access: bool = False
 
 
 @dataclass(frozen=True)
@@ -274,6 +286,8 @@ _SCENARIO_KEYS = {
     "effort",
     "mcp_servers",
     "workdir",
+    "codex_sandbox",
+    "codex_network_access",
 }
 _DEFAULTS_KEYS = {
     "env",
@@ -286,6 +300,8 @@ _DEFAULTS_KEYS = {
     "allowed_builtin_tools",
     "mcp_servers",
     "workdir",
+    "codex_sandbox",
+    "codex_network_access",
 }
 _WORKDIR_KEYS = {"repo", "ref", "steps"}
 _RESTORE_STEP_KEYS = {"op", "from", "paths"}
@@ -508,6 +524,19 @@ def _parse_timeout_seconds(value: object, where: str) -> float:
     return seconds
 
 
+def _parse_codex_sandbox(value: object, where: str) -> str:
+    if not isinstance(value, str) or value not in CODEX_SANDBOXES:
+        expected = ", ".join(f'"{name}"' for name in CODEX_SANDBOXES)
+        raise ConfigError(f"{where} codex_sandbox must be one of: {expected}")
+    return value
+
+
+def _parse_codex_network_access(value: object, where: str) -> bool:
+    if not isinstance(value, bool):
+        raise ConfigError(f"{where} codex_network_access must be true or false")
+    return value
+
+
 def _parse_env_table(raw: Any, where: str) -> dict[str, Any]:
     if not isinstance(raw, dict):
         raise ConfigError(f"{where} env must be a table")
@@ -598,6 +627,26 @@ def _parse_scenario(
     workdir_raw = config["workdir"] if "workdir" in config else defaults.get("workdir")
     workdir = _parse_workdir(name, workdir_raw, config_dir=config_dir) if workdir_raw is not None else None
 
+    codex_sandbox = _parse_codex_sandbox(
+        config["codex_sandbox"]
+        if "codex_sandbox" in config
+        else defaults.get("codex_sandbox", CODEX_SANDBOX_READ_ONLY),
+        where,
+    )
+    codex_network_access = _parse_codex_network_access(
+        config["codex_network_access"]
+        if "codex_network_access" in config
+        else defaults.get("codex_network_access", False),
+        where,
+    )
+    # Codex has a network switch only for the workspace-write sandbox
+    # (`sandbox_workspace_write.network_access`); danger-full-access does not restrict the network.
+    if codex_network_access and codex_sandbox != CODEX_SANDBOX_WORKSPACE_WRITE:
+        raise ConfigError(
+            f'{where} sets codex_network_access = true, which requires codex_sandbox = "{CODEX_SANDBOX_WORKSPACE_WRITE}" '
+            f'(got "{codex_sandbox}")'
+        )
+
     return ScenarioConfig(
         name=name,
         description=config.get("description"),
@@ -610,6 +659,8 @@ def _parse_scenario(
         workdir=workdir,
         harness=harness,
         timeout_seconds=timeout_seconds,
+        codex_sandbox=codex_sandbox,
+        codex_network_access=codex_network_access,
         env=env,
     )
 
@@ -682,6 +733,10 @@ def load_experiment(path: str | Path) -> ExperimentConfig:
     defaults.setdefault("effort", "medium")
     if "timeout_seconds" in defaults:
         defaults["timeout_seconds"] = _parse_timeout_seconds(defaults["timeout_seconds"], "[defaults]")
+    if "codex_sandbox" in defaults:
+        _parse_codex_sandbox(defaults["codex_sandbox"], "[defaults]")
+    if "codex_network_access" in defaults:
+        _parse_codex_network_access(defaults["codex_network_access"], "[defaults]")
 
     # Parse the top-level shared registries referenced by name from scenarios.
     # Filesystem paths in the config (skill dirs) resolve relative to the config
