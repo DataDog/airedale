@@ -262,6 +262,26 @@ Notes:
     - `write` — `path` (workspace-relative, no `..`/absolute) + exactly one of
       `content` (inline) or `source` (file copied in, resolved against the config
       dir).
+  - `capture`: opt in with `true` or a table. Defaults: `max_bytes=262144`,
+    `max_files=200`, `max_file_bytes=65536`, `exclude=[]`. `false` or omission
+    leaves capture off. The limits and literal relative exclusions are validated
+    at load; see the README for their ranges. The baseline is after setup and
+    before runner creation. Git worktrees use a private index; empty workspaces
+    use a file listing. The real index and `HEAD` are not changed.
+  - Capture uses the safe reader on Linux and macOS. Windows and platforms
+    without the required POSIX operations return `error` / `unsafe_platform`
+    with no workspace read. The private git directory is created in the user
+    cache, outside the workspace, clone cache and temporary directories. Unsafe
+    storage or Git configuration fails closed. Git must be version 2.32 or later.
+    The 60-second capture limit is separate from the runner timeout; a blocking
+    file-system call can exceed it. Each patch worker request has a 2-second limit.
+  - The Codex home, staged scenario skills and configured exclusions are not
+    captured. The copy guard hides exact copies of operator Codex and pi
+    `auth.json` files seen at baseline and of isolated Codex `auth.json` at
+    capture. It is not a secret scanner: a refreshed version copied during a run
+    and replaced in the isolated home before capture is not covered. Git can
+    read excluded ignore and attributes files for its rules, but their bytes do
+    not supply the output. The safe reader does not follow links or cross mounts.
   - Each run/repetition gets a **fresh** workspace: a repo source is cloned once
     (lazily, `--no-hardlinks` for local sources so `repo="self"` never touches
     your checkout) into a cache, and every workspace is a `git worktree` of it.
@@ -585,8 +605,9 @@ class HarnessResult:
     usage: UsageMetrics
     tool_calls: list[dict]
     harness: str  # scenario name
+    workspace: dict | None = None  # optional bounded capture
 
-    def to_output_data(self) -> dict: ...  # {"answer", "usage", "tool_calls", "harness"}
+    def to_output_data(self) -> dict: ...  # {"answer", "usage", "tool_calls", "harness"}, plus "workspace" if set
 
 
 def slugify(value: str) -> str: ...
@@ -623,6 +644,15 @@ def slugify(value: str) -> str: ...
 - Always `LLMObs.annotate(metrics=usage.to_llmobs_metrics(), ...)` on the active
   experiment span so token totals are complete even when the harness sees usage
   the integration didn't.
+- With workspace capture enabled, the successful output has a `workspace`
+  object with its schema version, mode, status, reason, limits, counts and file
+  entries. A failed run with entries writes `workspace-run-<time>-<id>.json`
+  through the private report helper; it still raises the same runner error.
+  Cancellation starts no capture. A capture failure never replaces the run
+  outcome. While the task runs, `workspace_capture` span metadata holds only
+  mode, status, reason, truncation, counts, `run_failed` and, on failure, the
+  report status. It contains no paths or content. Annotation and cleanup errors
+  are contained.
 - Headers from `tracing.current_trace_headers()` are merged into MCP HTTP headers
   by `McpServerSpec.merged_headers(...)`. Never log bearer tokens; redact headers
   in any LLMObs metadata via `to_safe_dict()`.
