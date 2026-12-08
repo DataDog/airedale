@@ -262,6 +262,14 @@ def test_missing_function(tree, monkeypatch, attr, func):
         WorkspaceReader(tree[0])
 
 
+def test_binary_prefix_when_text_is_not_retained(tree, monkeypatch):
+    root, _ = tree
+    (root / "d" / "f").write_bytes(b"x" * 5000 + b"\0" + b"y" * 5000)
+    monkeypatch.setattr(module, "DIFF_INPUT_LIMIT", 4096)
+    entry = read(tree)
+    assert entry.content is None and entry.binary is True
+
+
 def test_one_read_per_file(tree, monkeypatch):
     calls = []
     original = os.read

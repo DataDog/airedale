@@ -42,6 +42,7 @@ class Entry:
     kind: str
     size: int | None = None
     sha256: str | None = None
+    binary: bool | None = None
     content: bytes | None = None
     mtime_ns: int | None = None
     inode: int | None = None
@@ -165,30 +166,36 @@ class WorkspaceReader:
         finally:
             os.close(fd)
 
-    def read(self, parts: tuple[str, ...]) -> Entry:
+    def read_at(self, parent: int, name: str, *, hash_limit: int | None = None) -> Entry:
+        return self.read_stat(parent, name, self._stat(parent, name), hash_limit=hash_limit)
+
+    def read_stat(self, parent: int, name: str, before: os.stat_result, *, hash_limit: int | None = None) -> Entry:
+        kind = _kind(before)
+        if kind != "file":
+            return Entry(kind=kind, mtime_ns=before.st_mtime_ns, inode=before.st_ino)
+        fd, opened = self._open(parent, name, before, directory=False)
+        try:
+            return self._read_file(fd, opened, HASH_LIMIT if hash_limit is None else hash_limit)
+        finally:
+            os.close(fd)
+
+    def read(self, parts: tuple[str, ...], *, hash_limit: int | None = None) -> Entry:
         if not parts:
             raise ReaderError("changed_during_capture")
         parent = self.open_directory(parts[:-1])
         try:
-            before = self._stat(parent, parts[-1])
-            kind = _kind(before)
-            if kind != "file":
-                return Entry(kind=kind, mtime_ns=before.st_mtime_ns, inode=before.st_ino)
-            fd, opened = self._open(parent, parts[-1], before, directory=False)
-            try:
-                return self._read_file(fd, opened)
-            finally:
-                os.close(fd)
+            return self.read_at(parent, parts[-1], hash_limit=hash_limit)
         finally:
             os.close(parent)
 
-    def _read_file(self, fd: int, info: os.stat_result) -> Entry:
+    def _read_file(self, fd: int, info: os.stat_result, hash_limit: int) -> Entry:
         digest = hashlib.sha256()
         retained = bytearray()
+        binary_prefix = bytearray()
         count = 0
         try:
-            while count <= HASH_LIMIT:
-                chunk = os.read(fd, min(_READ_SIZE, HASH_LIMIT + 1 - count))
+            while count < hash_limit:
+                chunk = os.read(fd, min(_READ_SIZE, hash_limit - count))
                 if not chunk:
                     if count != info.st_size:
                         return Entry(kind="file", reason="changed_during_capture")
@@ -196,20 +203,40 @@ class WorkspaceReader:
                         kind="file",
                         size=count,
                         sha256=digest.hexdigest(),
+                        binary=b"\0" in binary_prefix,
                         content=bytes(retained) if count <= DIFF_INPUT_LIMIT else None,
                         mtime_ns=info.st_mtime_ns,
                         inode=info.st_ino,
                     )
                 count += len(chunk)
-                if count > HASH_LIMIT:
-                    return Entry(
-                        kind="file", size=info.st_size, mtime_ns=info.st_mtime_ns, inode=info.st_ino, reason="too_large"
-                    )
+                if len(binary_prefix) < 8000:
+                    binary_prefix.extend(chunk[: 8000 - len(binary_prefix)])
                 digest.update(chunk)
                 if len(retained) < DIFF_INPUT_LIMIT:
                     retained.extend(chunk[: DIFF_INPUT_LIMIT - len(retained)])
+            if os.fstat(fd).st_size != info.st_size:
+                return Entry(kind="file", reason="changed_during_capture")
+            if info.st_size > hash_limit:
+                return Entry(
+                    kind="file",
+                    size=info.st_size,
+                    binary=b"\0" in binary_prefix,
+                    mtime_ns=info.st_mtime_ns,
+                    inode=info.st_ino,
+                    reason="too_large",
+                )
+            if info.st_size == count:
+                return Entry(
+                    kind="file",
+                    size=count,
+                    sha256=digest.hexdigest(),
+                    binary=b"\0" in binary_prefix,
+                    content=bytes(retained) if count <= DIFF_INPUT_LIMIT else None,
+                    mtime_ns=info.st_mtime_ns,
+                    inode=info.st_ino,
+                )
+            return Entry(kind="file", reason="changed_during_capture")
         except PermissionError:
             return Entry(kind="file", reason="unreadable")
         except OSError:
             return Entry(kind="file", reason="changed_during_capture")
-        raise AssertionError("unreachable")

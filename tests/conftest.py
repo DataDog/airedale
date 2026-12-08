@@ -22,7 +22,12 @@ import pytest
 
 def pytest_report_header(config: pytest.Config) -> str:
     """Show the text encoding: in UTF-8 mode the helper tests cannot tell strict UTF-8 from a locale fallback."""
-    return f"encoding: locale.getpreferredencoding(False)={locale.getpreferredencoding(False)}, sys.flags.utf8_mode={sys.flags.utf8_mode}"
+    encoding = f"encoding: locale.getpreferredencoding(False)={locale.getpreferredencoding(False)}, sys.flags.utf8_mode={sys.flags.utf8_mode}"
+    try:
+        version = subprocess.run(["git", "--version"], capture_output=True, text=True, check=True).stdout.strip()
+    except (OSError, subprocess.CalledProcessError):
+        version = "git version unavailable"
+    return f"{encoding}\n{version}"
 
 
 @pytest.fixture(autouse=True)
