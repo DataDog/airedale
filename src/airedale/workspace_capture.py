@@ -87,6 +87,14 @@ def capture_supported(os_name: str = os.name) -> bool:
     return os_name != "nt" and reader_supported()
 
 
+def error_capture(config: WorkdirCaptureConfig, mode: str, reason: str) -> dict:
+    result = capture_envelope(
+        config, mode=mode, status="error", reason=reason, truncated=False, total_files=0, omitted_files=0
+    )
+    result["files"] = []
+    return result
+
+
 def match_form(name: str, *, platform: str, precompose: bool) -> str:
     if platform == "darwin" and precompose:
         return unicodedata.normalize("NFC", name)
@@ -532,6 +540,7 @@ class FilesCapture:
         platform: str = sys.platform,
         hook: Callable[[str, str], None] | None = None,
         clock: Callable[[], float] | None = None,
+        prepare_guard: Callable[[WorkspaceReader], CopyGuard] | None = None,
     ):
         self.root = root
         self.config = config
@@ -540,6 +549,7 @@ class FilesCapture:
         self.exclusions = tuple(match_form(p, platform=platform, precompose=True) for p in exclusions)
         self.hook = hook
         self.clock = clock or time.monotonic
+        self.prepare_guard = prepare_guard
         self.reader: WorkspaceReader | None = None
         self.baseline_entries: dict[str, Entry] = {}
         self.error: str | None = None
@@ -634,6 +644,8 @@ class FilesCapture:
         try:
             self.reader = WorkspaceReader(self.root, hook=self.hook)
             self.reader.check_root()
+            if self.prepare_guard is not None:
+                self.guard = self.prepare_guard(self.reader)
             self.guard.write_targets = {self._name(path) for path in self.guard.write_targets}
             entries, refused = await self._walk(retain_content=False)
             if refused:
@@ -1172,6 +1184,7 @@ class GitCapture:
         hook: Callable[[str, str], None] | None = None,
         command_hook: Callable[[tuple[str, ...]], None] | None = None,
         clock: Callable[[], float] | None = None,
+        prepare_guard: Callable[[WorkspaceReader], CopyGuard] | None = None,
     ):
         self.root = root
         self.cache_root = cache_root
@@ -1182,6 +1195,7 @@ class GitCapture:
         self.hook = hook
         self.command_hook = command_hook
         self.clock = clock or time.monotonic
+        self.prepare_guard = prepare_guard
         self.reader: WorkspaceReader | None = None
         self.private: PrivateGitDirectory | None = None
         self.precompose = False
@@ -1223,6 +1237,8 @@ class GitCapture:
         try:
             self.reader = WorkspaceReader(self.root, hook=self.hook)
             self.reader.check_root()
+            if self.prepare_guard is not None:
+                self.guard = self.prepare_guard(self.reader)
             self.private = await PrivateGitDirectory.create(self.root, self.cache_root, hook=self.command_hook)
             private = self.private
             self.precompose = private.snapshot.get("core.precomposeunicode", "false").lower() in (

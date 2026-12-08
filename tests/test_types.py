@@ -362,10 +362,17 @@ class TestHarnessResult:
         usage = UsageMetrics(input_tokens=10, output_tokens=5, total_tokens=15)
         result = HarnessResult(answer="The answer", usage=usage, tool_calls=[{"tool": "search"}], harness="fat-mcp")
         out = result.to_output_data()
+        assert set(out) == {"answer", "usage", "tool_calls", "harness"}
         assert out["answer"] == "The answer"
         assert out["harness"] == "fat-mcp"
         assert out["tool_calls"] == [{"tool": "search"}]
         assert "input_tokens" in out["usage"]
+
+    def test_to_output_data_with_workspace(self):
+        workspace = {"status": "ok", "files": []}
+        out = HarnessResult(answer="hi", workspace=workspace).to_output_data()
+        assert set(out) == {"answer", "usage", "tool_calls", "harness", "workspace"}
+        assert out["workspace"] is workspace
 
     def test_defaults(self):
         result = HarnessResult(answer="hi")
