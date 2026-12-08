@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import importlib.metadata
 import json
 import logging
 import os
@@ -40,8 +41,19 @@ from typing import TYPE_CHECKING, Any
 
 from claude_agent_sdk import ClaudeAgentOptions, ClaudeSDKClient
 from claude_agent_sdk import query as claude_query
+from claude_agent_sdk._internal.transport.subprocess_cli import SubprocessCLITransport
 from ddtrace.llmobs import LLMObs
 
+from airedale.agent_env import (
+    CLAUDE_RUNTIME_NAMES,
+    LAUNCH_VARIABLE,
+    WINDOWS_REQUIRED_NAMES,
+    find_launcher,
+    launch_spec,
+    resolve,
+    sdk_environment,
+)
+from airedale.config.experiment import EnvConfig
 from airedale.harness.base import (
     AgentRunner,
     AgentRunResult,
@@ -123,6 +135,8 @@ class ClaudeRunner(AgentRunner):
         gateway_headers: Mapping[str, str] | None = None,
         gateway_credentials_helper: str | None = None,
         gateway_api_key: str | None = None,
+        gateway_api_key_envs: Iterable[str] = (),
+        env_policy: EnvConfig | None = None,
         claude_query_func: Callable[..., Any] | None = None,
         claude_client_factory: Callable[[ClaudeAgentOptions], Any] | None = None,
     ) -> None:
@@ -138,6 +152,9 @@ class ClaudeRunner(AgentRunner):
         self.gateway_headers = dict(gateway_headers or {})
         self.gateway_credentials_helper = gateway_credentials_helper
         self.gateway_api_key = gateway_api_key
+        self.gateway_api_key_envs = tuple(gateway_api_key_envs)
+        self.env_policy = env_policy or EnvConfig()
+        self.agent_env_report = None
         self._claude_query = claude_query_func or claude_query
         self._uses_custom_claude_query = claude_query_func is not None
         self._claude_client_factory = claude_client_factory or ClaudeSDKClient
@@ -272,6 +289,32 @@ class ClaudeRunner(AgentRunner):
         # dir, which is not a git repo).
         exclude_staged_skills_from_git(self.cwd, staged_names, subdir=".claude/skills")
         skill_names = discover_claude_skill_names(self.cwd)
+        launcher = find_launcher()
+        if launcher is None:
+            raise RuntimeError("agent environment launcher not found")
+        target = _claude_cli_target()
+        runner_values = {**self._gateway_env(), "CLAUDE_CODE_SDK_READS_SESSION_STATE": "1"}
+        runtime_names = set(CLAUDE_RUNTIME_NAMES)
+        if os.name == "nt":
+            runtime_names.update(WINDOWS_REQUIRED_NAMES - {name.upper() for name in self.gateway_api_key_envs})
+        resolved = resolve(
+            os.environ,
+            provider="anthropic",
+            gateway_credential=bool(
+                self.gateway_base_url and (self.gateway_api_key or self.gateway_credentials_helper)
+            ),
+            gateway_names=self.gateway_api_key_envs,
+            allow=self.env_policy.allow,
+            deny=self.env_policy.deny,
+            set_values=self.env_policy.set,
+            runner_values=runner_values,
+            runtime_names=tuple(runtime_names),
+        )
+        self.agent_env_report = resolved.report
+        launch_env = sdk_environment(self.env_policy.set, runner_values, windows=os.name == "nt")
+        launch_env[LAUNCH_VARIABLE] = launch_spec(
+            version=importlib.metadata.version("airedale"), target=[target], keep=resolved.keep, rules=resolved.rules
+        )
         return ClaudeAgentOptions(
             # Do not set ``tools`` here: Claude's CLI documents it as a filter for
             # built-in tools, which can hide MCP tools from the active surface.
@@ -288,7 +331,8 @@ class ClaudeRunner(AgentRunner):
             setting_sources=["project"],
             skills=skill_names or None,
             settings=self._gateway_settings(),
-            env=self._gateway_env(),
+            env=launch_env,
+            cli_path=str(launcher[0]),
             max_turns=self.max_turns,
             model=model.name,
             effort=_claude_effort(self.effort),
@@ -329,6 +373,13 @@ class ClaudeRunner(AgentRunner):
         if not self.gateway_base_url or not self.gateway_credentials_helper:
             return None
         return json.dumps({"apiKeyHelper": self.gateway_credentials_helper}, separators=(",", ":"))
+
+
+def _claude_cli_target() -> str:
+    transport = SubprocessCLITransport(prompt="", options=ClaudeAgentOptions())
+    target = transport._find_cli()
+    transport._reject_windows_batch_cli(target)
+    return target
 
 
 def _raise_if_missing_usage(usage: UsageMetrics, *, model: ModelSpec) -> None:

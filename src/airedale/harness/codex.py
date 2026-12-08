@@ -56,6 +56,7 @@ auth headers on the model API itself may not be fully supported.
 from __future__ import annotations
 
 import asyncio
+import importlib.metadata
 import logging
 import os
 import shutil
@@ -63,14 +64,17 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from codex_cli_bin import bundled_codex_path, bundled_path_dir
 from openai_codex import ApprovalMode, AsyncCodex, CodexConfig, Sandbox
 from openai_codex.errors import CodexError, InvalidRequestError
 from openai_codex.types import ReasoningEffort
 
+from airedale.agent_env import LAUNCH_VARIABLE, find_launcher, launch_spec, resolve, sdk_environment
 from airedale.config.experiment import (
     CODEX_SANDBOX_DANGER_FULL_ACCESS,
     CODEX_SANDBOX_READ_ONLY,
     CODEX_SANDBOX_WORKSPACE_WRITE,
+    EnvConfig,
 )
 from airedale.harness.base import (
     AgentOutputSegment,
@@ -320,6 +324,8 @@ class CodexRunner(DecoratorSpanAgentRunner):
         gateway_base_url: str | None = None,
         gateway_token: str | None = None,
         gateway_headers: Mapping[str, str] | None = None,
+        gateway_api_key_envs: Iterable[str] = (),
+        env_policy: EnvConfig | None = None,
         codex_factory: Callable[[CodexConfig], Any] | None = None,
     ) -> None:
         super().__init__(
@@ -335,6 +341,9 @@ class CodexRunner(DecoratorSpanAgentRunner):
         self.gateway_base_url = gateway_base_url
         self.gateway_token = gateway_token
         self.gateway_headers = dict(gateway_headers or {})
+        self.gateway_api_key_envs = tuple(gateway_api_key_envs)
+        self.env_policy = env_policy or EnvConfig()
+        self.agent_env_report = None
         self._codex_factory = codex_factory or AsyncCodex
 
     def _check_before_probe(self, trace_headers: Mapping[str, str]) -> None:
@@ -375,7 +384,12 @@ class CodexRunner(DecoratorSpanAgentRunner):
         overrides.extend(self._gateway_config_overrides())
         overrides.extend(plan.config_overrides)
         overrides.extend(sandbox.config_overrides)
-        config = CodexConfig(config_overrides=tuple(overrides), cwd=self.cwd, env=self._codex_env())
+        launcher = find_launcher()
+        if launcher is None:
+            raise RuntimeError("agent environment launcher not found")
+        config = CodexConfig(
+            config_overrides=tuple(overrides), cwd=self.cwd, codex_bin=str(launcher[0]), env=self._codex_env()
+        )
         thread_config: JsonObject | None = {"skill_approval": True} if skill_names else None
         async with self._codex_factory(config) as codex:
             thread = await codex.thread_start(
@@ -437,20 +451,53 @@ class CodexRunner(DecoratorSpanAgentRunner):
         Repo-scoped ``<cwd>/.codex/config.toml`` is **not** read by Codex for MCP
         servers (verified), so there is nothing to discover there.
         """
-        env = dict(os.environ)
-        if self.gateway_base_url:
-            env["OPENAI_BASE_URL"] = self.gateway_base_url
-            if self.gateway_token:
-                env["OPENAI_API_KEY"] = self.gateway_token
-
-        has_env_auth = bool(self.gateway_token) or bool(os.environ.get("OPENAI_API_KEY"))
         codex_home = Path(self.cwd) / ISOLATED_CODEX_HOME_DIRNAME
         codex_home.mkdir(parents=True, exist_ok=True)
+        runner_values = {"CODEX_HOME": str(codex_home)}
+        if self.gateway_base_url:
+            runner_values["OPENAI_BASE_URL"] = self.gateway_base_url
+            if self.gateway_token:
+                runner_values["OPENAI_API_KEY"] = self.gateway_token
+        resolved = resolve(
+            os.environ,
+            provider="openai",
+            gateway_credential=bool(self.gateway_base_url and self.gateway_token),
+            gateway_names=self.gateway_api_key_envs,
+            allow=self.env_policy.allow,
+            deny=self.env_policy.deny,
+            set_values=self.env_policy.set,
+            runner_values=runner_values,
+        )
+        has_env_auth = bool(resolved.env.get("OPENAI_API_KEY"))
         if not has_env_auth:
             operator_auth = self._operator_codex_home() / "auth.json"
             if operator_auth.is_file():
                 shutil.copyfile(operator_auth, codex_home / "auth.json")
-        env["CODEX_HOME"] = str(codex_home)
+        path_dir = bundled_path_dir()
+        if path_dir is not None:
+            path = resolved.env.get("PATH", "")
+            bundled = str(path_dir)
+            runner_values["PATH"] = os.pathsep.join(
+                [bundled, *(part for part in path.split(os.pathsep) if part and part != bundled)]
+            )
+        resolved = resolve(
+            os.environ,
+            provider="openai",
+            gateway_credential=bool(self.gateway_base_url and self.gateway_token),
+            gateway_names=self.gateway_api_key_envs,
+            allow=self.env_policy.allow,
+            deny=self.env_policy.deny,
+            set_values=self.env_policy.set,
+            runner_values=runner_values,
+        )
+        self.agent_env_report = resolved.report
+        env = sdk_environment(self.env_policy.set, runner_values, windows=os.name == "nt")
+        env[LAUNCH_VARIABLE] = launch_spec(
+            version=importlib.metadata.version("airedale"),
+            target=[str(bundled_codex_path())],
+            keep=resolved.keep,
+            rules=resolved.rules,
+        )
         # Keep the throwaway home out of the agent's untracked-changes view when
         # the workspace is a git worktree (no-op in a bare temp dir).
         exclude_paths_from_git(self.cwd, [ISOLATED_CODEX_HOME_DIRNAME])

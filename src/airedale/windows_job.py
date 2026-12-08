@@ -123,7 +123,9 @@ class WindowsJob:
             return None
         job = api.CreateJobObjectW(None, None)
         if not job:
-            logger.warning("Unable to create a Windows Job Object for pi; its children are stopped with taskkill")
+            logger.warning(
+                "Unable to create a Windows Job Object for the agent process; its children are stopped with taskkill"
+            )
             return None
         information = _ExtendedLimitInformation()
         information.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
@@ -131,12 +133,14 @@ class WindowsJob:
             job, JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS, ctypes.byref(information), ctypes.sizeof(information)
         ):
             api.CloseHandle(job)
-            logger.warning("Unable to set the limits of the Windows Job Object; pi is stopped with taskkill")
+            logger.warning(
+                "Unable to set the limits of the Windows Job Object; the agent process is stopped with taskkill"
+            )
             return None
         process = api.OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, False, pid)
         if not process:
             api.CloseHandle(job)
-            logger.warning("Unable to open pi to assign it to a Job Object; its children are stopped with taskkill")
+            logger.warning("Unable to open the agent process for a Job Object; its children are stopped with taskkill")
             return None
         try:
             assigned = api.AssignProcessToJobObject(job, process)
@@ -144,7 +148,7 @@ class WindowsJob:
             api.CloseHandle(process)
         if not assigned:
             api.CloseHandle(job)
-            logger.warning("Unable to assign pi to a Job Object; its children are stopped with taskkill")
+            logger.warning("Unable to assign the agent process to a Job Object; its children are stopped with taskkill")
             return None
         return cls(api, job)
 

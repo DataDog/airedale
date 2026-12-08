@@ -136,7 +136,7 @@ env = { FOO = "bar" }
 tool_names = ["do_thing"]
 
 # Optional defaults applied to every scenario unless the scenario sets the same
-# field. A scenario that sets a field overrides the default ENTIRELY (no merge).
+# field. A scenario replaces each field entirely. The env keys fall back separately.
 [defaults]
 max_turns = 64          # outer agent loop cap (each engine counts it in its own way)
 effort = "medium"       # reasoning effort checked and sent by each engine
@@ -211,8 +211,12 @@ Notes:
 - `harness` (scenario or `[defaults]`): `"native"` (default; engine selected
   from the model provider) or `"pi"`. Any other value is a `ConfigError`.
 - `[defaults]` may set `harness`, `max_turns`, `timeout_seconds`, `effort`, `system_prompt`, `skills`,
-  `allowed_builtin_tools`, `mcp_servers`, `codex_sandbox`, and `codex_network_access`. When a scenario sets one of these,
-  its value replaces the default **entirely** — lists/tables are never merged.
+  `allowed_builtin_tools`, `mcp_servers`, `codex_sandbox`, `codex_network_access`,
+  and `env`. A scenario value replaces the matching default entirely. For `env`,
+  `allow`, `deny`, and `set` each fall back separately; their lists or tables are
+  not merged. Agent CLI and child shell environments use these rules, but managed
+  HTTP MCP servers and Airedale's own helpers do not. The filter is not an OS
+  sandbox: trust the evaluated repo and model commands.
 - `system_prompt` is optional on both scenarios and `[defaults]`; when present it
   is appended to the base system prompt.
 - Tasks are a table keyed by id (`[tasks.<id>]`), not an array of tables. The id
@@ -423,7 +427,7 @@ Notes:
     child keeps stdout open; exit is detected from `returncode`, not
     `process.wait()`, which can wait for the pipes). On Windows (no process
     groups, no `os.killpg`) the runner puts pi in a
-    Windows Job Object (`harness/windows_job.py`, `ctypes`, `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) that holds the whole tree: pi is assigned to it right after the spawn, `TerminateJobObject` stops every process on cleanup (also when pi already exited), and the job handle is closed in a `finally` (so a dead Airedale also kills the tree). Children that pi starts between the spawn and the assignment are not in the job (a few microseconds; pi needs far longer to start its first child). When the job cannot be made or assigned (a warning is logged), the old path runs: `taskkill /PID <pid> /T /F`, then `TerminateProcess` if pi still runs; its limit is that when pi already exited its children are not found. The job calls are tested with a fake Windows API. The required CI jobs run on Linux only; a separate job `test-windows (py3.13)` (not a required check, not run in the merge queue; a failed run is a regression) runs the whole suite on `windows-latest`.
+    Windows Job Object (`src/airedale/windows_job.py`, `ctypes`, `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) that holds the whole tree: pi is assigned to it right after the spawn, `TerminateJobObject` stops every process on cleanup (also when pi already exited), and the job handle is closed in a `finally` (so a dead Airedale also kills the tree). Children that pi starts between the spawn and the assignment are not in the job (a few microseconds; pi needs far longer to start its first child). When the job cannot be made or assigned (a warning is logged), the old path runs: `taskkill /PID <pid> /T /F`, then `TerminateProcess` if pi still runs; its limit is that when pi already exited its children are not found. The job calls are tested with a fake Windows API. The required CI jobs run on Linux only; a separate job `test-windows (py3.13)` (not a required check, not run in the merge queue; a failed run is a regression) runs the whole suite on `windows-latest`.
     The private agent dir is outside `cwd`, but pi's tools (`bash`, `read`
     with an absolute path) run as the same OS user, and the pi env has
     `PI_CODING_AGENT_DIR`, so a model command can read `models.json` /

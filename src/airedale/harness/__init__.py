@@ -109,6 +109,7 @@ def create_runner(
                 if name != model.provider and config.api_key_env
             ],
             pi_models=provider_config.pi_models if provider_config is not None else (),
+            env_policy=scenario.env,
         )
 
     mcp_servers = _merge_project_mcp_servers(engine, scenario_specs, cwd=cwd)
@@ -128,6 +129,12 @@ def create_runner(
             gateway_headers=resolved.headers,
             gateway_credentials_helper=credentials_helper,
             gateway_api_key=resolved.api_key,
+            gateway_api_key_envs=[
+                config.api_key_env
+                for config in (gateway.providers.values() if gateway is not None else ())
+                if config.api_key_env
+            ],
+            env_policy=scenario.env,
         )
 
     resolved = resolve_provider_config("openai", gateway)
@@ -143,6 +150,12 @@ def create_runner(
         gateway_base_url=resolved.base_url,
         gateway_token=resolved.bearer_token or resolved.api_key,
         gateway_headers=resolved.headers,
+        gateway_api_key_envs=[
+            config.api_key_env
+            for config in (gateway.providers.values() if gateway is not None else ())
+            if config.api_key_env
+        ],
+        env_policy=scenario.env,
     )
 
 

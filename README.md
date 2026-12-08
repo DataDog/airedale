@@ -248,7 +248,7 @@ entry absent from the registry is a configuration error.
 Defaults are applied to every scenario that does not set the same field. When a
 scenario sets a field it overrides the default **entirely** — values are never
 merged (e.g. a scenario `skills` list replaces, rather than extends, the default
-list).
+list). The `env` table is an exception: each of its keys falls back separately.
 
 | Key | Type | Description |
 |-----|------|-------------|
@@ -262,6 +262,7 @@ list).
 | `mcp_servers` | list of strings | Default MCP server names (from the `mcp_servers` registry) |
 | `codex_sandbox` | string | Default Codex sandbox: `"read-only"` (default), `"workspace-write"` or `"danger-full-access"`. Codex only; see [Codex sandbox](#codex-sandbox) |
 | `codex_network_access` | bool | Default network access of the `workspace-write` Codex sandbox (default `false`); see [Codex sandbox](#codex-sandbox) |
+| `env` | table | Default agent environment rules; see [Agent environment](#agent-environment) |
 
 #### Scenario fields (`[scenarios.<name>]`)
 
@@ -279,6 +280,63 @@ list).
 | `workdir` | table | Optional working-directory config (see [Working directories](#working-directories)) |
 | `codex_sandbox` | string | Per-scenario override for `defaults.codex_sandbox`; see [Codex sandbox](#codex-sandbox) |
 | `codex_network_access` | bool | Per-scenario override for `defaults.codex_network_access`; `true` requires `codex_sandbox = "workspace-write"` |
+| `env` | table | Agent environment rules; see [Agent environment](#agent-environment) |
+
+#### Agent environment
+
+`[defaults.env]` and `[scenarios.<name>.env]` control the environment of the agent CLI. Each key falls back separately: the scenario value wins, then the default value, then the built-in value. Lists and tables replace the matching key; they are not merged.
+
+| Key | Default | Effect |
+|---|---|---|
+| `allow` | `["*"]` | Parent names to inherit. `[]` inherits none. |
+| `deny` | `[]` | Parent names to remove. `deny` wins over `allow`; `["*"]` removes all ordinary names. |
+| `set` | `{}` | Literal string values added after filtering. Values are not expanded. |
+
+Entries in `allow` and `deny` are exact names or prefixes with one trailing `*`. Matching ignores case on all platforms. On POSIX, variable identity remains case-sensitive; on Windows it is case-insensitive. After filtering, `set` replaces inherited values, then runner values replace both.
+
+```toml
+[defaults.env]
+deny = ["AWS_*"]
+
+# A scenario that only sets TZ keeps the default allow and deny.
+[scenarios.utc.env]
+set = { TZ = "UTC" }
+
+# Example for POSIX. Add names needed by your tools and gateway helper.
+[scenarios.posix.env]
+allow = ["PATH", "HOME", "USER", "LANG", "TMPDIR", "ANTHROPIC_API_KEY", "OPENAI_API_KEY"]
+set = { TZ = "UTC" }
+
+# Example for Windows. Add names needed by your tools and gateway helper.
+[scenarios.windows.env]
+allow = ["PATH", "USERPROFILE", "TEMP", "TMP", "ANTHROPIC_API_KEY", "OPENAI_API_KEY"]
+set = { TZ = "UTC" }
+```
+
+The following fixed rules apply before `allow` and `deny`:
+
+- Names beginning with `DD_`, `DATADOG_`, or `_DD_` pass only when `allow` names them exactly. Patterns, including `*`, do not pass them. Pi uses this prefix denylist with exact-name exceptions too.
+- Unused provider credentials never pass, even when allowed. Anthropic names are `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_OAUTH_TOKEN`, and `CLAUDE_CODE_OAUTH_TOKEN`. OpenAI names are `OPENAI_API_KEY` and `CODEX_API_KEY`. The evaluated provider's names can pass under `allow` and `deny` only when no gateway credential is in use.
+- Gateway `api_key_env` names are removed for all providers. The exception is an evaluated provider's credential name when there is no gateway credential. A runner can add a gateway credential under its own name after filtering.
+- Pi removes parent session names: `PI_CODING_AGENT_DIR`, `PI_CODING_AGENT_SESSION_DIR`, `PI_SESSION_ID`, `PI_SESSION_FILE`, `PI_PROVIDER`, `PI_MODEL`, `PI_REASONING_LEVEL`, `PI_CODING_AGENT`, `PI_OFFLINE`, `PI_TELEMETRY`, and `PI_SKIP_VERSION_CHECK`. It then sets its own agent directory, offline, telemetry and version-check values.
+- On Windows, `SYSTEMROOT`, `WINDIR`, `SYSTEMDRIVE`, `COMSPEC`, and `PATHEXT` pass even when denied, unless a fixed credential or gateway rule removes the name.
+
+Claude's SDK sets `CLAUDE_CODE_ENTRYPOINT`, `CLAUDE_AGENT_SDK_VERSION`, and `PWD`; the runner sets `CLAUDE_CODE_SDK_READS_SESSION_STATE=1`. With a gateway, it also sets `ANTHROPIC_BASE_URL`, `ANTHROPIC_CUSTOM_HEADERS`, and either `ANTHROPIC_API_KEY` or `CLAUDE_CODE_API_KEY_HELPER_TTL_MS`. Codex sets `CODEX_HOME` and prepends its bundled tools directory to the filtered `PATH`; with a gateway it also sets `OPENAI_BASE_URL` and `OPENAI_API_KEY`. Claude and Codex use an internal launcher to filter variables added by their SDKs. If it is not found, the run fails rather than starting without filtering.
+
+Configuration validation rejects unknown keys, non-string values, empty names, `=` or NUL in names, and patterns with more than one `*` or `*` except at the end. `allow` cannot use a prefix starting with a Datadog prefix, because it can never match. `set` names cannot contain `*`, differ only in case, match a gateway `api_key_env` name, or match these reserved names: provider credentials and Pi session names above; `AIREDALE_ENV_LAUNCH`, `CODEX_HOME`, `PWD`, `ANTHROPIC_BASE_URL`, `ANTHROPIC_CUSTOM_HEADERS`, `OPENAI_BASE_URL`, `CLAUDE_CODE_API_KEY_HELPER_TTL_MS`, `CLAUDE_CODE_ENTRYPOINT`, `CLAUDE_AGENT_SDK_VERSION`, and `CLAUDE_CODE_SDK_READS_SESSION_STATE`. NUL is not allowed in a `set` value. The `inherit` key is not supported. Invalid configuration exits with code `2`, including on a dry run.
+
+| Boundary | Environment |
+|---|---|
+| Pi, Claude and Codex CLI | Filtered by these rules. |
+| Agent shell tools | Inherit the filtered CLI environment. |
+| Stdio MCP servers started by an agent | Inherit the CLI environment or a subset, plus the server's `env`. |
+| MCP tool-list probe | MCP SDK defaults plus the server's `env`; these rules do not apply. |
+| Managed HTTP MCP server | Operator environment; shared across scenarios, not filtered. |
+| Claude gateway `apiKeyHelper` | Runs inside Claude with the filtered environment. A narrow `allow` must include what the helper needs, such as `PATH` and `HOME`. |
+| Pi and Codex gateway credential helpers | Run in Airedale with the operator environment; not filtered. |
+| Airedale's git and other internal subprocesses | Operator environment; not filtered. |
+
+Experiment config records the `allow` and `deny` entries and `set` names. Each resolved run records passed and removed names, including on an error or timeout. Values are not recorded. By default, Claude and Codex no longer pass Datadog names or unused credentials; code that needs a Datadog setting must allow its exact name. Pi now also removes lower-case credential and session names on POSIX and the additional credential names listed above. Other secrets can still pass under the default `allow = ["*"]`; use a narrow list or `deny`. This is not an OS sandbox: agent tools and trusted project code run as the same user and can access files available to that user.
 
 #### Engine support for scenario limits
 
@@ -487,31 +545,16 @@ Notes:
   **Trust:** with `--approve`, a cloned repo's
   `.pi/extensions` and project packages run inside the pi process with its
   environment (as `.claude/settings.json` hooks do for Claude). Only
-  evaluate repositories you trust. The pi process gets **no** Datadog variable
-  from the operator: every `DD_*`, `DATADOG_*` and `_DD_*` variable is removed
-  (an allowlist, `PI_DATADOG_ENV_ALLOWLIST` in `harness/pi.py`, is empty).
-  These variables are for the airedale process (LLMObs). They hold credentials,
-  some inside the value (`DD_ADDITIONAL_ENDPOINTS`, `DD_PROXY_HTTPS`), and
-  settings that would make Datadog-instrumented repo code report to your
-  account. So pi, its tools and stdio MCP servers do not inherit them. Other
-  variables are not filtered: a Datadog key stored under another name (for
-  example in `OTEL_EXPORTER_OTLP_HEADERS`) still reaches pi. This is not a
-  sandbox (repo code runs as the same OS user). A gateway `api_key_env`
-  credential goes to pi only in its private `models.json`: the `api_key_env`
-  variables of all gateway providers are removed from the pi environment (except the native key variable of the
-  evaluated provider, `ANTHROPIC_API_KEY` or `OPENAI_API_KEY`, without a gateway
-  `base_url`: pi reads it to authenticate). The provider key variables
-  (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`) are also removed, except the one of
-  the evaluated provider when pi needs it (no gateway token in `models.json`).
-  With LLMObs, airedale first starts each scenario stdio MCP server once to
-  read its tool list; the MCP SDK gives that probe only `HOME`, `LOGNAME`,
-  `PATH`, `SHELL`, `TERM`, `USER` and the server's own `env`.
-  **Compatibility:** a pi stdio MCP server or repo code that used
-  `OPENAI_API_KEY` in an Anthropic run (or the reverse) does not get it any
-  more. Also, a pi stdio MCP server that used an inherited Datadog
-  variable (for example `DD_API_KEY`) does not get it any more. There is no
-  safe way to give it one at this time: `$NAME` in an MCP `env` value is not
-  expanded, and a literal key in `env` goes to the LLMObs experiment metadata.
+  evaluate repositories you trust. The shared [agent environment rules](#agent-environment)
+  remove Datadog prefixes unless an exact name is allowed, and remove unused
+  provider credentials and gateway key names. A Datadog key under another name
+  can still pass under the default rules. A gateway credential goes to pi in
+  its private `models.json`; a native provider key can pass when no gateway
+  credential is used. A stdio MCP server can receive an explicitly allowed
+  Datadog name, but `$NAME` in an MCP `env` value is not expanded. Experiment
+  metadata records MCP `env` names with `<set>` in place of each value. The
+  MCP tool-list probe uses the MCP SDK defaults and the server's own `env`, not
+  the scenario rules.
   The task prompt goes to pi on stdin, so a prompt
   that starts with `@` is not read as a file.
 

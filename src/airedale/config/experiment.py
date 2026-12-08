@@ -8,10 +8,11 @@ from __future__ import annotations
 
 import math
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from airedale.agent_env import DATADOG_PREFIXES, RESERVED_SET_NAMES, valid_entry
 from airedale.config import ConfigError, read_toml_file
 from airedale.types import ModelSpec
 
@@ -160,6 +161,15 @@ class WorkdirConfig:
 
 
 @dataclass(frozen=True)
+class EnvConfig:
+    """Environment policy for an agent run."""
+
+    allow: tuple[str, ...] = ("*",)
+    deny: tuple[str, ...] = ()
+    set: dict[str, str] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
 class ScenarioConfig:
     """Configuration for a scenario runtime.
 
@@ -186,6 +196,7 @@ class ScenarioConfig:
     timeout_seconds: float | None = None
     codex_sandbox: str = CODEX_SANDBOX_READ_ONLY
     codex_network_access: bool = False
+    env: EnvConfig = field(default_factory=EnvConfig)
 
 
 @dataclass(frozen=True)
@@ -264,6 +275,7 @@ class ExperimentConfig:
 
 
 _SCENARIO_KEYS = {
+    "env",
     "harness",
     "timeout_seconds",
     "description",
@@ -278,6 +290,7 @@ _SCENARIO_KEYS = {
     "codex_network_access",
 }
 _DEFAULTS_KEYS = {
+    "env",
     "harness",
     "timeout_seconds",
     "max_turns",
@@ -524,6 +537,37 @@ def _parse_codex_network_access(value: object, where: str) -> bool:
     return value
 
 
+def _parse_env_table(raw: Any, where: str) -> dict[str, Any]:
+    if not isinstance(raw, dict):
+        raise ConfigError(f"{where} env must be a table")
+    unknown = set(raw) - {"allow", "deny", "set"}
+    if unknown:
+        raise ConfigError(f"{where} env has unknown keys: {', '.join(sorted(unknown))}")
+    for key in ("allow", "deny"):
+        if key not in raw:
+            continue
+        entries = raw[key]
+        if not isinstance(entries, list) or any(
+            not isinstance(entry, str) or not valid_entry(entry) for entry in entries
+        ):
+            raise ConfigError(f"{where} env {key} must contain valid names or prefixes")
+        if key == "allow" and any(
+            entry.endswith("*") and entry.upper().startswith(DATADOG_PREFIXES) for entry in entries
+        ):
+            raise ConfigError(f"{where} env allow cannot contain Datadog prefixes")
+    values = raw.get("set", {})
+    if not isinstance(values, dict):
+        raise ConfigError(f"{where} env set must be a table")
+    seen: set[str] = set()
+    for name, value in values.items():
+        if not valid_entry(name, pattern=False) or name.upper() in RESERVED_SET_NAMES or name.upper() in seen:
+            raise ConfigError(f"{where} env set has an invalid or reserved name: {name}")
+        if not isinstance(value, str) or "\x00" in value:
+            raise ConfigError(f"{where} env set values must be strings without NUL")
+        seen.add(name.upper())
+    return raw
+
+
 def _parse_scenario(
     name: str,
     config: dict[str, Any],
@@ -544,6 +588,13 @@ def _parse_scenario(
         raise ConfigError(f"Scenario '{name}' has unknown keys: {', '.join(sorted(unknown))}")
 
     where = f"Scenario '{name}'"
+    default_env = _parse_env_table(defaults.get("env", {}), "[defaults]")
+    scenario_env = _parse_env_table(config.get("env", {}), where)
+    env = EnvConfig(
+        allow=tuple(scenario_env.get("allow", default_env.get("allow", ["*"]))),
+        deny=tuple(scenario_env.get("deny", default_env.get("deny", []))),
+        set=dict(scenario_env.get("set", default_env.get("set", {}))),
+    )
     timeout_raw = config["timeout_seconds"] if "timeout_seconds" in config else defaults.get("timeout_seconds")
     timeout_seconds = _parse_timeout_seconds(timeout_raw, where) if timeout_raw is not None else None
 
@@ -610,6 +661,7 @@ def _parse_scenario(
         timeout_seconds=timeout_seconds,
         codex_sandbox=codex_sandbox,
         codex_network_access=codex_network_access,
+        env=env,
     )
 
 
@@ -676,6 +728,7 @@ def load_experiment(path: str | Path) -> ExperimentConfig:
     unknown_defaults = set(defaults.keys()) - _DEFAULTS_KEYS
     if unknown_defaults:
         raise ConfigError(f"Unknown [defaults] keys: {', '.join(sorted(unknown_defaults))}")
+    _parse_env_table(defaults.get("env", {}), "[defaults]")
     defaults.setdefault("max_turns", 64)
     defaults.setdefault("effort", "medium")
     if "timeout_seconds" in defaults:
