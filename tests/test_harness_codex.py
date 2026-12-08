@@ -18,21 +18,24 @@ import asyncio
 from types import SimpleNamespace
 
 import pytest
-from openai_codex import ApprovalMode
+from openai_codex import ApprovalMode, Sandbox
 from openai_codex.errors import CodexError, InvalidRequestError, TransportClosedError
 from openai_codex.types import ReasoningEffort
 
-from airedale.config.experiment import ScenarioConfig
+from airedale.config.experiment import CODEX_SANDBOXES, ScenarioConfig
 from airedale.harness import ClaudeRunner, PiRunner, create_runner, runner_engine
 from airedale.harness.base import AgentThought, AgentToolCall
 from airedale.harness.codex import (
     CODEX_BUILTIN_TOOLS,
     CODEX_EFFORTS,
     CODEX_MCP_RESOURCE_TOOLS,
+    CODEX_NETWORK_ACCESS_OVERRIDES,
+    CODEX_SANDBOX_PRESETS,
     CODEX_UNREMOVABLE_BUILTIN_TOOLS,
     ISOLATED_CODEX_HOME_DIRNAME,
     CodexRunner,
     _codex_output_segments,
+    codex_sandbox_plan,
     codex_tool_plan,
     read_codex_turn,
 )
@@ -358,6 +361,85 @@ class TestCodexEffort:
 
     def test_effort_list_matches_sdk(self):
         assert tuple(member.value for member in ReasoningEffort) == CODEX_EFFORTS
+
+
+class TestCodexSandbox:
+    def test_default_is_read_only_on_thread_and_turn(self, fake_codex, tmp_path):
+        fake_codex.handle.events = [_completed()]
+        runner = CodexRunner(cwd=tmp_path, codex_factory=fake_codex.factory)
+        _run_fake(runner)
+        assert fake_codex.start_kwargs["sandbox"] == Sandbox.read_only
+        assert fake_codex.thread.turn_kwargs["sandbox"] == Sandbox.read_only
+        assert not set(CODEX_NETWORK_ACCESS_OVERRIDES) & set(fake_codex.config.config_overrides)
+        assert runner._run_metadata()["codex_sandbox"] == "read-only"
+        assert "codex_network_access" not in runner._run_metadata()
+
+    @pytest.mark.parametrize(
+        ("sandbox", "preset"),
+        [("workspace-write", Sandbox.workspace_write), ("danger-full-access", Sandbox.full_access)],
+    )
+    def test_sandbox_without_network_on_thread_and_turn(self, fake_codex, tmp_path, sandbox, preset):
+        fake_codex.handle.events = [_completed()]
+        _run_fake(CodexRunner(cwd=tmp_path, sandbox=sandbox, codex_factory=fake_codex.factory))
+        assert fake_codex.start_kwargs["sandbox"] == preset
+        assert fake_codex.thread.turn_kwargs["sandbox"] == preset
+        assert not set(CODEX_NETWORK_ACCESS_OVERRIDES) & set(fake_codex.config.config_overrides)
+
+    def test_workspace_write_with_network(self, fake_codex, tmp_path):
+        fake_codex.handle.events = [_completed()]
+        runner = CodexRunner(
+            cwd=tmp_path, sandbox="workspace-write", network_access=True, codex_factory=fake_codex.factory
+        )
+        _run_fake(runner)
+        assert fake_codex.start_kwargs["sandbox"] == Sandbox.workspace_write
+        # A turn preset would send networkAccess=false and replace the thread policy.
+        assert "sandbox" not in fake_codex.thread.turn_kwargs
+        overrides = fake_codex.config.config_overrides
+        assert "sandbox_workspace_write.network_access=true" in overrides
+        # The thread policy also takes the workdir's .codex/config.toml: pin the values the turn preset sends.
+        assert "sandbox_workspace_write.writable_roots=[]" in overrides
+        assert "sandbox_workspace_write.exclude_slash_tmp=false" in overrides
+        assert "sandbox_workspace_write.exclude_tmpdir_env_var=false" in overrides
+        metadata = runner._run_metadata()
+        assert (metadata["codex_sandbox"], metadata["codex_network_access"]) == ("workspace-write", True)
+
+    @pytest.mark.parametrize(
+        ("kwargs", "message"),
+        [
+            ({"sandbox": "full-access"}, "unsupported Codex sandbox 'full-access'"),
+            ({"sandbox": "read-only", "network_access": True}, "requires the 'workspace-write' sandbox"),
+            ({"sandbox": "danger-full-access", "network_access": True}, "requires the 'workspace-write' sandbox"),
+        ],
+    )
+    def test_invalid_settings_refused_before_codex_starts(self, fake_codex, tmp_path, kwargs, message):
+        runner = CodexRunner(cwd=tmp_path, codex_factory=fake_codex.factory, **kwargs)
+        with pytest.raises(ValueError, match=message):
+            asyncio.run(
+                runner.run(
+                    model=ModelSpec.parse("openai/gpt-5.5"),
+                    system_prompt="S",
+                    user_prompt="Q",
+                    prompt_version="v",
+                    harness="h",
+                )
+            )
+        assert fake_codex.config is None
+
+    def test_create_runner_passes_scenario_settings(self, tmp_path):
+        scenario = ScenarioConfig(name="s", codex_sandbox="workspace-write", codex_network_access=True)
+        runner = create_runner(ModelSpec.parse("openai/gpt-5.5"), scenario=scenario, gateway=None, cwd=str(tmp_path))
+        assert isinstance(runner, CodexRunner)
+        assert (runner.sandbox, runner.network_access) == ("workspace-write", True)
+
+    def test_presets_cover_config_names_and_sdk(self):
+        assert tuple(CODEX_SANDBOX_PRESETS) == CODEX_SANDBOXES
+        assert set(CODEX_SANDBOX_PRESETS.values()) == set(Sandbox)
+
+    def test_plan(self):
+        assert codex_sandbox_plan("read-only", network_access=False).config_overrides == ()
+        plan = codex_sandbox_plan("workspace-write", network_access=True)
+        assert (plan.thread_sandbox, plan.turn_sandbox) == (Sandbox.workspace_write, None)
+        assert plan.config_overrides == CODEX_NETWORK_ACCESS_OVERRIDES
 
 
 class TestCodexOutputSegments:

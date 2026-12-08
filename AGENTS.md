@@ -136,7 +136,7 @@ env = { FOO = "bar" }
 tool_names = ["do_thing"]
 
 # Optional defaults applied to every scenario unless the scenario sets the same
-# field. A scenario that sets a field overrides the default ENTIRELY (no merge).
+# field. A scenario replaces each field entirely. The env keys fall back separately.
 [defaults]
 max_turns = 64          # outer agent loop cap (each engine counts it in its own way)
 effort = "medium"       # reasoning effort checked and sent by each engine
@@ -145,6 +145,8 @@ effort = "medium"       # reasoning effort checked and sent by each engine
 # skills = ["apm"]
 # allowed_builtin_tools = ["Read", "Grep", "Glob"]
 # mcp_servers = ["apm"]
+# codex_sandbox = "read-only"         # Codex only; "read-only" (default) | "workspace-write" | "danger-full-access"
+# codex_network_access = false        # Codex only; true requires codex_sandbox = "workspace-write"
 # A default workdir is also allowed; a scenario setting its own [scenarios.X.workdir]
 # replaces it entirely (no merge).
 # [defaults.workdir]
@@ -163,6 +165,8 @@ skills = ["apm"]                      # optional; names from the [skills] regist
 mcp_servers = ["apm"]                 # names from the [mcp_servers.<name>] registry
 max_turns = 64                        # optional per-scenario override
 effort = "medium"                     # optional per-scenario override
+# codex_sandbox = "workspace-write"   # optional per-scenario override (Codex only)
+# codex_network_access = true         # optional per-scenario override (Codex only)
 
 # --- Working directory: where the agent runs (optional) ------------------
 # Without a `workdir` the cell runs in a fresh empty temp dir (hermetic
@@ -207,8 +211,12 @@ Notes:
 - `harness` (scenario or `[defaults]`): `"native"` (default; engine selected
   from the model provider) or `"pi"`. Any other value is a `ConfigError`.
 - `[defaults]` may set `harness`, `max_turns`, `timeout_seconds`, `effort`, `system_prompt`, `skills`,
-  `allowed_builtin_tools`, and `mcp_servers`. When a scenario sets one of these,
-  its value replaces the default **entirely** — lists/tables are never merged.
+  `allowed_builtin_tools`, `mcp_servers`, `codex_sandbox`, `codex_network_access`,
+  and `env`. A scenario value replaces the matching default entirely. For `env`,
+  `allow`, `deny`, and `set` each fall back separately; their lists or tables are
+  not merged. Agent CLI and child shell environments use these rules, but managed
+  HTTP MCP servers and Airedale's own helpers do not. The filter is not an OS
+  sandbox: trust the evaluated repo and model commands.
 - `system_prompt` is optional on both scenarios and `[defaults]`; when present it
   is appended to the base system prompt.
 - Tasks are a table keyed by id (`[tasks.<id>]`), not an array of tables. The id
@@ -222,7 +230,9 @@ Notes:
   the "all" case pre-approves the full `CLAUDE_BUILTIN_TOOLS` set. Codex maps
   names to tool controls as listed in the README. It always turns off
   `request_user_input`; `apply_patch` remains declared, but denied approvals and
-  the read-only sandbox prevent writes when edits are not allowed. MCP servers
+  the read-only sandbox (the default `codex_sandbox`) prevent writes when edits
+  are not allowed; a writable sandbox lets `apply_patch` and the shell write in
+  the workdir. MCP servers
   can add `tool_search` and resource tools; other models can declare different
   tools. For pi the
   list becomes `--tools` (Claude names such as `Read`/`Glob` are mapped to the pi
@@ -240,6 +250,36 @@ Notes:
   change how an engine applies `allowed_builtin_tools`,
   `max_turns`, or `effort`, update this bullet and the README table "Engine
   support for scenario limits".
+- **Codex sandbox:** `codex_sandbox` (`"read-only"` default, `"workspace-write"`,
+  `"danger-full-access"`: the Codex CLI `--sandbox` names) and
+  `codex_network_access` (bool, default `false`) are scenario/`[defaults]`
+  fields, checked at load (`ConfigError`); `codex_network_access = true`
+  requires `"workspace-write"`. Only Codex uses them; Claude and pi ignore
+  them (airedale turns on no sandbox for those engines; see the README section
+  "Codex sandbox"). The sandbox binds the commands that stay in it: with
+  `ApprovalMode.auto_review` (`allowed_builtin_tools` omitted, or allowing the
+  edit tools) an approved request for more access runs outside it, also in
+  `read-only`; with `deny_all` such requests are denied.
+  `codex_sandbox_plan` (`harness/codex.py`) maps them: the
+  thread always gets the SDK preset; without network the turn repeats it (the
+  former behavior for `read-only`); with network the Codex config gets
+  `sandbox_workspace_write.network_access=true`, plus `writable_roots=[]`,
+  `exclude_slash_tmp=false` and `exclude_tmpdir_env_var=false` (the values of
+  the turn preset; without them a workdir's `.codex/config.toml` adds writable
+  roots, even for an untrusted project), and the turn gets **no**
+  sandbox, because the SDK turn preset always sends `networkAccess: false` and a
+  turn policy replaces the thread policy for that turn and the next ones
+  (checked against the `openai-codex` 0.172.0 app-server). The span metadata
+  records `codex_sandbox` (and `codex_network_access` when on). macOS:
+  openai/codex#10390 (Seatbelt ignores `network_access`, DNS blocked) did not
+  reproduce with 0.172.0 in `workspace-write` with network, in `command/exec`
+  and in a `CodexRunner` agent turn driven by a local fake model through the
+  gateway path (DNS and a localhost server reachable; a turn that repeats the
+  sandbox preset loses the network); the README gives `danger-full-access`
+  as a last resort on an isolated runner if agent commands still cannot reach
+  the network, always with `codex_network_access = false` (a `[defaults]`
+  value of `true` would otherwise fail validation).
+  Re-check on a Codex upgrade.
 - A scenario need not reference any MCP server — scenarios with no MCP servers
   are valid (model answers from skills/builtins only).
 - `type` is optional; when omitted it is inferred ("http" if `url` is set,
@@ -407,7 +447,7 @@ Notes:
     child keeps stdout open; exit is detected from `returncode`, not
     `process.wait()`, which can wait for the pipes). On Windows (no process
     groups, no `os.killpg`) the runner puts pi in a
-    Windows Job Object (`harness/windows_job.py`, `ctypes`, `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) that holds the whole tree: pi is assigned to it right after the spawn, `TerminateJobObject` stops every process on cleanup (also when pi already exited), and the job handle is closed in a `finally` (so a dead Airedale also kills the tree). Children that pi starts between the spawn and the assignment are not in the job (a few microseconds; pi needs far longer to start its first child). When the job cannot be made or assigned (a warning is logged), the old path runs: `taskkill /PID <pid> /T /F`, then `TerminateProcess` if pi still runs; its limit is that when pi already exited its children are not found. The job calls are tested with a fake Windows API. The required CI jobs run on Linux only; a separate job `test-windows (py3.13)` (not a required check, not run in the merge queue; a failed run is a regression) runs the whole suite on `windows-latest`.
+    Windows Job Object (`src/airedale/windows_job.py`, `ctypes`, `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) that holds the whole tree: pi is assigned to it right after the spawn, `TerminateJobObject` stops every process on cleanup (also when pi already exited), and the job handle is closed in a `finally` (so a dead Airedale also kills the tree). Children that pi starts between the spawn and the assignment are not in the job (a few microseconds; pi needs far longer to start its first child). When the job cannot be made or assigned (a warning is logged), the old path runs: `taskkill /PID <pid> /T /F`, then `TerminateProcess` if pi still runs; its limit is that when pi already exited its children are not found. The job calls are tested with a fake Windows API. The required CI jobs run on Linux only; a separate job `test-windows (py3.13)` (not a required check, not run in the merge queue; a failed run is a regression) runs the whole suite on `windows-latest`.
     The private agent dir is outside `cwd`, but pi's tools (`bash`, `read`
     with an absolute path) run as the same OS user, and the pi env has
     `PI_CODING_AGENT_DIR`, so a model command can read `models.json` /
@@ -779,7 +819,7 @@ here, including:
   must not have the Datadog copyright line prepended.
 - **Tool records:** pi writes the name of a tool call in its start and its end record (same tool call object in `agent-loop.js` and `nested-tool-calls.js`, 1.4.0 and 1.5.0). An end record whose id is open but whose `toolName` is not the name of any open call with that id is malformed (the run fails; the span recorder does not give it the result). Names are compared **as pi wrote them** (an empty name is shown as `unknown`, but it is not the tool called `unknown`). Parallel calls that share an id keep failing with their own message. The same holds between a `toolCall` block of the assistant message and the execution with its id (`agent-loop.js` takes both from the same block): another name fails the run and the result is not given to that call.
 - **Pi checks before managed servers:** `run_experiments` calls `check_scenario_for_pi` for each selected `pi` scenario before LLMObs, the dataset and `managed_servers(...)` start (scenario server names, how they are written for pi, possible tool name collisions, scenario skill directories). A refused scenario raises `ConfigError` (CLI exit code `2`); `PiRunner.check_scenario` keeps `ValueError`. The call is after the `--dry-run` return, because the check reads the scenario skill directories: a dry run does not check pi scenarios. The checks that need the repo of a run stay in the run (`_check_before_probe`).
-- **Codex effort check before the matrix:** `run_experiments` calls `check_cell_for_codex` for each `(model, scenario)` pair of the matrix, before the `--dry-run` return, LLMObs, the dataset and `managed_servers(...)`. Only the pairs that `runner_engine` gives to Codex are checked. An unsupported `effort` raises `ConfigError` (CLI exit code `2`). `create_runner` and the check select the engine only with `runner_engine`. `CodexRunner._check_before_probe` keeps the same check in each run, for code that builds a `CodexRunner` directly.
+- **Codex effort check before the matrix:** `run_experiments` calls `check_cell_for_codex` for each `(model, scenario)` pair of the matrix, before the `--dry-run` return, LLMObs, the dataset and `managed_servers(...)`. Only the pairs that `runner_engine` gives to Codex are checked. An unsupported `effort`, or a sandbox that `codex_sandbox_plan` refuses (for a `ScenarioConfig` built in code: the config loader already checks it), raises `ConfigError` (CLI exit code `2`). `create_runner` and the check select the engine only with `runner_engine`. `CodexRunner._check_before_probe` keeps the same check in each run, for code that builds a `CodexRunner` directly.
 - **`allowed_builtin_tools` for pi:** the entries are joined into `--tools`, which pi splits at `,`, trims (JavaScript `trim()`: more whitespace than Python's `strip()`, for example U+FEFF), reads `*` as a pattern and a leading `+`/`-` as a change to its defaults. Instead of copying these rules, an entry must match `[A-Za-z0-9_][A-Za-z0-9_.-]*`; any other entry raises `ValueError` before any probe and before any managed server (`check_scenario`, `_check_before_probe`, `_run_agent`).
 - **Boundary of a pi run:** project configuration (repo `.pi/extensions` and the tools they register, `.pi/mcp.json`, `.pi/skills`, `.agents/skills`, `.pi/settings.json`) is part of the experiment and is **not filtered** (no tool allow-list by source); isolation is only from **user** configuration: `PI_CODING_AGENT_DIR` is a private temp directory (settings `{}`, generated `models.json` and `mcp.json`, system prompt, a copy of `auth.json` when needed), and the command has `--no-session --no-skills --no-prompt-templates --no-themes --no-context-files`. `tests/test_pi_isolation.py` starts the installed pi in RPC mode in a fake home with user-level extensions, skills, prompts and an MCP server, and checks that no user extension command, skill name, prompt template name, extension marker file or MCP marker file shows up (and that the project ones do, and that a pi started without the isolation does load the user ones). It does **not** observe settings, themes, packages, `auth.json` or the content of context files; context-file exclusion is checked only through the `--no-context-files` flag. If a new pi release makes pi load a user-level extension, skill, prompt template or MCP server from outside the agent directory, that test must fail: fix it by failing closed, not by filtering project tools. A new kind of user-level source (settings, themes, packages, auth, context-file content) is not observed: add a fixture and an observation for it when pi gains one.
 - **`autoEnableCodemode` in a repo `.pi/mcp.json`:** with scenario MCP servers, Airedale writes `autoEnableCodemode: false` to the global `mcp.json`; pi lets a project value replace it. When the repo file sets `true`, the run goes on (project configuration is part of the experiment), one warning is logged before pi starts (`repository .pi/mcp.json sets autoEnableCodemode=true: pi enables codemode for this run, so the agent can call other models; results may differ from runs without it`) and the `agent` span metadata has `project_auto_enable_codemode: true`. Without scenario servers nothing is set by Airedale, so there is no change and no warning.

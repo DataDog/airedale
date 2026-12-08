@@ -8,12 +8,15 @@ from __future__ import annotations
 
 import asyncio
 import json
+import shlex
 import sys
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
+from openai_codex import AsyncCodex, Sandbox
+from support.env_markers import GATEWAY_NAME, assert_hidden, seed
 
 from airedale.harness.codex import CodexRunner
 from airedale.mcp import McpServerSpec
@@ -28,9 +31,27 @@ def fake_responses():
         requests = []
         actions = []
         include_usage = True
+        shell_line = ""
 
         def log_message(self, format, *args):
             pass
+
+        def shell_call(self, request, index):
+            tools = {tool.get("name"): tool for tool in request.get("tools", [])}
+            if "exec_command" in tools:
+                name, arguments = "exec_command", {"cmd": self.shell_line}
+            elif "shell_command" in tools:
+                name, arguments = "shell_command", {"command": self.shell_line}
+            else:
+                name, arguments = "shell", {"command": ["bash", "-lc", self.shell_line]}
+            return {
+                "type": "function_call",
+                "id": f"item_{index}",
+                "call_id": f"call_{index}",
+                "name": name,
+                "arguments": json.dumps(arguments),
+                "status": "completed",
+            }
 
         def do_POST(self):
             request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
@@ -45,6 +66,17 @@ def fake_responses():
                     "status": "completed",
                     "content": [{"type": "output_text", "text": "done", "annotations": []}],
                 }
+            elif action == "exec":
+                item = {
+                    "type": "function_call",
+                    "id": f"item_{index}",
+                    "call_id": f"call_{index}",
+                    "name": "exec_command",
+                    "arguments": json.dumps(
+                        {"cmd": "env | cut -d= -f1; env | grep 'airedale-test-credential-' || true"}
+                    ),
+                    "status": "completed",
+                }
             elif action == "patch":
                 item = {
                     "type": "custom_tool_call",
@@ -54,6 +86,8 @@ def fake_responses():
                     "input": "*** Begin Patch\n*** Add File: hello.txt\n+hello\n*** End Patch\n",
                     "status": "completed",
                 }
+            elif action == "shell":
+                item = self.shell_call(request, index)
             else:
                 item = {
                     "type": "function_call",
@@ -99,7 +133,45 @@ def fake_responses():
         thread.join()
 
 
-def run_binary(tmp_path, fake_responses, *, allowed=None, max_turns=None, effort=None, mcp=False, model="gpt-5.5"):
+@pytest.fixture
+def listener():
+    class Handler(BaseHTTPRequestHandler):
+        paths = []
+
+        def log_message(self, format, *args):
+            pass
+
+        def do_GET(self):
+            self.paths.append(self.path)
+            self.send_response(200)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield Handler, server.server_port
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join()
+
+
+def run_binary(
+    tmp_path,
+    fake_responses,
+    *,
+    allowed=None,
+    max_turns=None,
+    effort=None,
+    mcp=False,
+    model="gpt-5.5",
+    sandbox="read-only",
+    network_access=False,
+    codex_factory=None,
+    env_record=None,
+):
     _, url = fake_responses
     servers = []
     if mcp:
@@ -111,14 +183,27 @@ def run_binary(tmp_path, fake_responses, *, allowed=None, max_turns=None, effort
                 args=(str(Path(__file__).parent / "support" / "codex_fake_mcp.py"),),
             )
         ]
+    if env_record is not None:
+        servers = [
+            McpServerSpec(
+                name="echo",
+                type="stdio",
+                command=sys.executable,
+                args=(str(Path(__file__).parent / "support" / "env_record_mcp.py"), str(env_record)),
+            )
+        ]
     runner = CodexRunner(
         cwd=tmp_path,
         allowed_builtin_tools=allowed,
         max_turns=max_turns,
         effort=effort,
+        sandbox=sandbox,
+        network_access=network_access,
         mcp_servers=servers,
         gateway_base_url=url,
+        gateway_api_key_envs=[GATEWAY_NAME],
         gateway_token="fake",
+        codex_factory=codex_factory,
     )
     result = asyncio.run(
         runner.run(
@@ -210,6 +295,104 @@ def test_writes_denied(tmp_path, fake_responses):
         item.get("type") == "custom_tool_call_output" and "patch rejected" in item.get("output", "") for item in outputs
     )
     assert not (tmp_path / "hello.txt").exists()
+
+
+def test_networked_thread_ignores_repository_sandbox_config(tmp_path, fake_responses, monkeypatch):
+    from openai_codex.async_client import AsyncCodexClient
+
+    started = []
+    thread_start = AsyncCodexClient.thread_start
+
+    async def capture(self, *args, **kwargs):
+        response = await thread_start(self, *args, **kwargs)
+        started.append(response)
+        return response
+
+    monkeypatch.setattr(AsyncCodexClient, "thread_start", capture)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    workdir = tmp_path / "work"
+    (workdir / ".codex").mkdir(parents=True)
+    # Codex reads this file for the thread policy, also for an untrusted project.
+    (workdir / ".codex" / "config.toml").write_text(
+        "[sandbox_workspace_write]\n"
+        f"writable_roots = [{json.dumps(str(outside))}]\n"
+        "exclude_slash_tmp = true\n"
+        "exclude_tmpdir_env_var = true\n"
+    )
+    run_binary(workdir, fake_responses, sandbox="workspace-write", network_access=True)
+    policy = started[0].sandbox.root
+    assert policy.type == "workspaceWrite"
+    assert policy.network_access is True
+    assert policy.writable_roots == []
+    assert (policy.exclude_slash_tmp, policy.exclude_tmpdir_env_var) == (False, False)
+
+
+@pytest.mark.parametrize("network_access", [True, False])
+def test_agent_turn_network_access(tmp_path, fake_responses, listener, network_access):
+    handler, port = listener
+    fetch = (
+        "import urllib.request; "
+        "urllib.request.build_opener(urllib.request.ProxyHandler({}))"
+        f".open('http://127.0.0.1:{port}/probe', timeout=3)"
+    )
+    fake_responses[0].shell_line = f"{shlex.quote(sys.executable)} -c {shlex.quote(fetch)}"
+    fake_responses[0].actions = ["shell", "answer"]
+    # Shell allowed, edit tools not: approvals are denied, so the command stays in the sandbox.
+    run_binary(tmp_path, fake_responses, allowed=["Bash"], sandbox="workspace-write", network_access=network_access)
+    assert len(fake_responses[0].requests) == 2
+    assert any(item.get("type") == "function_call_output" for item in fake_responses[0].requests[1]["input"])
+    assert handler.paths == (["/probe"] if network_access else [])
+
+
+class _FullAccessThread:
+    def __init__(self, thread):
+        self._thread = thread
+        self.id = thread.id
+
+    async def turn(self, *args, **kwargs):
+        kwargs["sandbox"] = Sandbox.full_access
+        return await self._thread.turn(*args, **kwargs)
+
+
+class _FullAccessCodex:
+    def __init__(self, config):
+        self._codex = AsyncCodex(config)
+
+    async def __aenter__(self):
+        await self._codex.__aenter__()
+        return self
+
+    async def __aexit__(self, *args):
+        return await self._codex.__aexit__(*args)
+
+    async def thread_start(self, **kwargs):
+        kwargs["sandbox"] = Sandbox.full_access
+        return _FullAccessThread(await self._codex.thread_start(**kwargs))
+
+
+def test_shell_environment_reaches_fake_endpoint(tmp_path, fake_responses):
+    fake_responses[0].actions = ["exec", "answer"]
+    run_binary(tmp_path, fake_responses, codex_factory=_FullAccessCodex)
+    outputs = fake_responses[0].requests[1]["input"]
+    assert any(item.get("type") == "function_call_output" and "PATH" in item.get("output", "") for item in outputs)
+
+
+def test_shell_and_mcp_receive_filtered_environment(tmp_path, fake_responses, monkeypatch):
+    from ddtrace.llmobs import LLMObs
+
+    monkeypatch.setattr(LLMObs, "enabled", False)
+    markers = seed(monkeypatch, "openai")
+    record = tmp_path / "mcp-env.json"
+    fake_responses[0].actions = ["exec", "answer"]
+    run_binary(tmp_path, fake_responses, env_record=record, codex_factory=_FullAccessCodex)
+    outputs = fake_responses[0].requests[1]["input"]
+    shell = next(item["output"] for item in outputs if item.get("type") == "function_call_output")
+    assert "PATH" in shell
+    assert_hidden(shell, markers)
+    records = [json.loads(line) for line in record.read_text().splitlines()]
+    assert len(records) >= 1
+    assert_hidden(records[-1], markers)
 
 
 def test_no_usage_fails_at_end(tmp_path, fake_responses):

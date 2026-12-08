@@ -9,10 +9,11 @@ from __future__ import annotations
 import json
 import math
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from airedale.agent_env import DATADOG_PREFIXES, RESERVED_SET_NAMES, valid_entry
 from airedale.config import ConfigError, read_toml_file
 from airedale.types import ModelSpec
 
@@ -37,6 +38,13 @@ def _is_localhost_url(url: str) -> bool:
 HARNESS_NATIVE = "native"
 HARNESS_PI = "pi"
 HARNESSES = (HARNESS_NATIVE, HARNESS_PI)
+
+#: Scenario ``codex_sandbox`` values: the sandbox modes of the Codex CLI
+#: (``--sandbox`` / ``sandbox_mode``). Only the Codex engine uses them.
+CODEX_SANDBOX_READ_ONLY = "read-only"
+CODEX_SANDBOX_WORKSPACE_WRITE = "workspace-write"
+CODEX_SANDBOX_DANGER_FULL_ACCESS = "danger-full-access"
+CODEX_SANDBOXES = (CODEX_SANDBOX_READ_ONLY, CODEX_SANDBOX_WORKSPACE_WRITE, CODEX_SANDBOX_DANGER_FULL_ACCESS)
 
 
 @dataclass(frozen=True)
@@ -238,6 +246,15 @@ class WorkdirConfig:
 
 
 @dataclass(frozen=True)
+class EnvConfig:
+    """Environment policy for an agent run."""
+
+    allow: tuple[str, ...] = ("*",)
+    deny: tuple[str, ...] = ()
+    set: dict[str, str] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
 class ScenarioConfig:
     """Configuration for a scenario runtime.
 
@@ -246,6 +263,9 @@ class ScenarioConfig:
     by name). ``allowed_builtin_tools`` is ``None`` when the field is omitted,
     which means *all* built-in tools are allowed; an explicit empty tuple means
     no built-in tools are exposed.
+
+    ``codex_sandbox`` and ``codex_network_access`` apply to the Codex engine
+    only; the Claude and pi engines ignore them.
     """
 
     name: str
@@ -259,6 +279,9 @@ class ScenarioConfig:
     workdir: WorkdirConfig | None = None
     harness: str = HARNESS_NATIVE
     timeout_seconds: float | None = None
+    env: EnvConfig = field(default_factory=EnvConfig)
+    codex_sandbox: str = CODEX_SANDBOX_READ_ONLY
+    codex_network_access: bool = False
 
 
 @dataclass(frozen=True)
@@ -337,6 +360,7 @@ class ExperimentConfig:
 
 
 _SCENARIO_KEYS = {
+    "env",
     "harness",
     "timeout_seconds",
     "description",
@@ -347,8 +371,11 @@ _SCENARIO_KEYS = {
     "effort",
     "mcp_servers",
     "workdir",
+    "codex_sandbox",
+    "codex_network_access",
 }
 _DEFAULTS_KEYS = {
+    "env",
     "harness",
     "timeout_seconds",
     "max_turns",
@@ -358,6 +385,8 @@ _DEFAULTS_KEYS = {
     "allowed_builtin_tools",
     "mcp_servers",
     "workdir",
+    "codex_sandbox",
+    "codex_network_access",
 }
 _WORKDIR_KEYS = {"repo", "ref", "steps", "capture"}
 _RESTORE_STEP_KEYS = {"op", "from", "paths"}
@@ -631,6 +660,50 @@ def _parse_timeout_seconds(value: object, where: str) -> float:
     return seconds
 
 
+def _parse_codex_sandbox(value: object, where: str) -> str:
+    if not isinstance(value, str) or value not in CODEX_SANDBOXES:
+        expected = ", ".join(f'"{name}"' for name in CODEX_SANDBOXES)
+        raise ConfigError(f"{where} codex_sandbox must be one of: {expected}")
+    return value
+
+
+def _parse_codex_network_access(value: object, where: str) -> bool:
+    if not isinstance(value, bool):
+        raise ConfigError(f"{where} codex_network_access must be true or false")
+    return value
+
+
+def _parse_env_table(raw: Any, where: str) -> dict[str, Any]:
+    if not isinstance(raw, dict):
+        raise ConfigError(f"{where} env must be a table")
+    unknown = set(raw) - {"allow", "deny", "set"}
+    if unknown:
+        raise ConfigError(f"{where} env has unknown keys: {', '.join(sorted(unknown))}")
+    for key in ("allow", "deny"):
+        if key not in raw:
+            continue
+        entries = raw[key]
+        if not isinstance(entries, list) or any(
+            not isinstance(entry, str) or not valid_entry(entry) for entry in entries
+        ):
+            raise ConfigError(f"{where} env {key} must contain valid names or prefixes")
+        if key == "allow" and any(
+            entry.endswith("*") and entry.upper().startswith(DATADOG_PREFIXES) for entry in entries
+        ):
+            raise ConfigError(f"{where} env allow cannot contain Datadog prefixes")
+    values = raw.get("set", {})
+    if not isinstance(values, dict):
+        raise ConfigError(f"{where} env set must be a table")
+    seen: set[str] = set()
+    for name, value in values.items():
+        if not valid_entry(name, pattern=False) or name.upper() in RESERVED_SET_NAMES or name.upper() in seen:
+            raise ConfigError(f"{where} env set has an invalid or reserved name: {name}")
+        if not isinstance(value, str) or "\x00" in value:
+            raise ConfigError(f"{where} env set values must be strings without NUL")
+        seen.add(name.upper())
+    return raw
+
+
 def _parse_scenario(
     name: str,
     config: dict[str, Any],
@@ -651,6 +724,13 @@ def _parse_scenario(
         raise ConfigError(f"Scenario '{name}' has unknown keys: {', '.join(sorted(unknown))}")
 
     where = f"Scenario '{name}'"
+    default_env = _parse_env_table(defaults.get("env", {}), "[defaults]")
+    scenario_env = _parse_env_table(config.get("env", {}), where)
+    env = EnvConfig(
+        allow=tuple(scenario_env.get("allow", default_env.get("allow", ["*"]))),
+        deny=tuple(scenario_env.get("deny", default_env.get("deny", []))),
+        set=dict(scenario_env.get("set", default_env.get("set", {}))),
+    )
     timeout_raw = config["timeout_seconds"] if "timeout_seconds" in config else defaults.get("timeout_seconds")
     timeout_seconds = _parse_timeout_seconds(timeout_raw, where) if timeout_raw is not None else None
 
@@ -694,6 +774,26 @@ def _parse_scenario(
         if pathspec_bytes > 16384:
             raise ConfigError(f"{where} workdir capture exclusion pathspecs exceed 16 KiB")
 
+    codex_sandbox = _parse_codex_sandbox(
+        config["codex_sandbox"]
+        if "codex_sandbox" in config
+        else defaults.get("codex_sandbox", CODEX_SANDBOX_READ_ONLY),
+        where,
+    )
+    codex_network_access = _parse_codex_network_access(
+        config["codex_network_access"]
+        if "codex_network_access" in config
+        else defaults.get("codex_network_access", False),
+        where,
+    )
+    # Codex has a network switch only for the workspace-write sandbox
+    # (`sandbox_workspace_write.network_access`); danger-full-access does not restrict the network.
+    if codex_network_access and codex_sandbox != CODEX_SANDBOX_WORKSPACE_WRITE:
+        raise ConfigError(
+            f'{where} sets codex_network_access = true, which requires codex_sandbox = "{CODEX_SANDBOX_WORKSPACE_WRITE}" '
+            f'(got "{codex_sandbox}")'
+        )
+
     return ScenarioConfig(
         name=name,
         description=config.get("description"),
@@ -706,6 +806,9 @@ def _parse_scenario(
         workdir=workdir,
         harness=harness,
         timeout_seconds=timeout_seconds,
+        codex_sandbox=codex_sandbox,
+        codex_network_access=codex_network_access,
+        env=env,
     )
 
 
@@ -772,10 +875,15 @@ def load_experiment(path: str | Path) -> ExperimentConfig:
     unknown_defaults = set(defaults.keys()) - _DEFAULTS_KEYS
     if unknown_defaults:
         raise ConfigError(f"Unknown [defaults] keys: {', '.join(sorted(unknown_defaults))}")
+    _parse_env_table(defaults.get("env", {}), "[defaults]")
     defaults.setdefault("max_turns", 64)
     defaults.setdefault("effort", "medium")
     if "timeout_seconds" in defaults:
         defaults["timeout_seconds"] = _parse_timeout_seconds(defaults["timeout_seconds"], "[defaults]")
+    if "codex_sandbox" in defaults:
+        _parse_codex_sandbox(defaults["codex_sandbox"], "[defaults]")
+    if "codex_network_access" in defaults:
+        _parse_codex_network_access(defaults["codex_network_access"], "[defaults]")
 
     # Parse the top-level shared registries referenced by name from scenarios.
     # Filesystem paths in the config (skill dirs) resolve relative to the config

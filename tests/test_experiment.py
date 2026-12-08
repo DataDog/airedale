@@ -24,6 +24,38 @@ from airedale.types import ModelSpec
 # ---------------------------------------------------------------------------
 
 
+def test_missing_launcher_fails_before_observability(monkeypatch):
+    config = ExperimentConfig(
+        project="p",
+        models=("anthropic/claude-sonnet-4-6",),
+        scenarios=(ScenarioConfig(name="s"),),
+        tasks=(TaskConfig(id="t", prompt="p", criteria=("c",)),),
+    )
+    monkeypatch.setattr(exp, "find_launcher", lambda: None)
+    monkeypatch.setattr(exp, "enable_llmobs", lambda *args, **kwargs: pytest.fail("observability started"))
+    monkeypatch.setattr(exp, "create_runner", lambda *args, **kwargs: pytest.fail("runner started"))
+    assert asyncio.run(exp.run_experiments(config, gateway=None, dry_run=True)) == []
+    with pytest.raises(RuntimeError, match="agent environment launcher not found"):
+        asyncio.run(exp.run_experiments(config, gateway=None))
+
+
+def test_gateway_set_conflict_is_checked_on_dry_run():
+    from airedale.config.experiment import EnvConfig
+    from airedale.config.gateway import GatewayConfig, ProviderGatewayConfig
+
+    config = ExperimentConfig(
+        project="p",
+        models=("anthropic/claude-sonnet-4-6",),
+        scenarios=(ScenarioConfig(name="s", env=EnvConfig(set={"secret_key": "value"})),),
+        tasks=(TaskConfig(id="t", prompt="p", criteria=("c",)),),
+    )
+    gateway = GatewayConfig(
+        providers={"anthropic": ProviderGatewayConfig(provider="anthropic", api_key_env="SECRET_KEY")}
+    )
+    with pytest.raises(ConfigError, match="secret_key"):
+        asyncio.run(exp.run_experiments(config, gateway=gateway, dry_run=True))
+
+
 class TestNormalizeFilter:
     def test_none_returns_empty_set(self):
         assert _normalize_filter(None) == set()
@@ -253,6 +285,103 @@ class TestPerRunWorkspaces:
         assert len(constructed_cwds) == runs
         # Each run gets a distinct, fresh workspace.
         assert len(set(constructed_cwds)) == runs
+
+
+@pytest.mark.parametrize("outcome", ["success", "error", "timeout"])
+async def test_agent_env_metadata_on_every_outcome(tmp_path, monkeypatch, caplog, outcome):
+    import os
+
+    from airedale.agent_env import resolve
+    from airedale.config.experiment import EnvConfig
+    from airedale.progress import ProgressReporter
+    from airedale.types import HarnessResult, UsageMetrics
+    from airedale.workdir import WorkspaceManager
+
+    parent_secret = "parent-value-marker"
+    set_secret = "set-value-marker"
+    monkeypatch.setenv("REPLACED", parent_secret)
+    monkeypatch.setenv("DD_API_KEY", parent_secret)
+    env_policy = EnvConfig(allow=("*",), deny=("EXCLUDED",), set={"REPLACED": set_secret})
+    scenario = ScenarioConfig(name="s", env=env_policy)
+    model = ModelSpec.parse("anthropic/test")
+    task = TaskConfig(id="t", prompt="Q", criteria=("c",))
+    config = ExperimentConfig(project="p", models=(model.label,), scenarios=(scenario,), tasks=(task,))
+    annotations = []
+    captured = {}
+    errors = []
+    messages = []
+
+    class FakeExperiment:
+        async def run(self, **kwargs):
+            try:
+                await captured["task"]({"prompt": "hi"})
+            except Exception as error:
+                errors.append(error)
+            return {"rows": []}
+
+    class FakeLLMObs:
+        enabled = True
+
+        @staticmethod
+        def async_experiment(**kwargs):
+            captured.update(kwargs)
+            return FakeExperiment()
+
+        @staticmethod
+        def annotate(**kwargs):
+            annotations.append(kwargs)
+
+        @staticmethod
+        def flush():
+            pass
+
+    class FakeRunner:
+        agent_env_report = None
+
+        async def run(self, **kwargs):
+            self.agent_env_report = resolve(
+                os.environ,
+                provider="anthropic",
+                allow=env_policy.allow,
+                deny=env_policy.deny,
+                set_values=env_policy.set,
+            ).report
+            if outcome == "error":
+                raise RuntimeError("runner failed")
+            if outcome == "timeout":
+                await asyncio.Event().wait()
+            return HarnessResult(answer="a", usage=UsageMetrics(input_tokens=1, output_tokens=1, total_tokens=2))
+
+    async def message(self, text):
+        messages.append(text)
+
+    monkeypatch.setattr(exp, "LLMObs", FakeLLMObs)
+    monkeypatch.setattr(exp.dataset_module, "dataset_for_task", lambda dataset, task: None)
+    monkeypatch.setattr(exp, "create_runner", lambda *args, **kwargs: FakeRunner())
+    monkeypatch.setattr(ProgressReporter, "message", message)
+    async with WorkspaceManager(config_dir=tmp_path) as wm:
+        await exp._run_cell(
+            (model, scenario, task),
+            config=config,
+            gateway=None,
+            dataset=None,
+            judge_model="anthropic/test",
+            runs=1,
+            fail_fast=False,
+            progress=ProgressReporter(enabled=False),
+            workspace_manager=wm,
+            timeout_seconds=0.01 if outcome == "timeout" else None,
+        )
+
+    assert captured["config"]["agent_env"] == {"allow": ["*"], "deny": ["EXCLUDED"], "set": ["REPLACED"]}
+    [metadata] = [entry["metadata"]["agent_env"] for entry in annotations if "metadata" in entry]
+    assert "REPLACED" in metadata["passed"] and "REPLACED" not in metadata["removed"]
+    assert "DD_API_KEY" in metadata["removed"]
+    assert len(errors) == (0 if outcome == "success" else 1)
+    if outcome == "timeout":
+        assert isinstance(errors[0], exp.RunTimeoutError)
+    output = repr((captured["config"], annotations, messages, caplog.text))
+    assert parent_secret not in output and set_secret not in output
 
 
 class TestCollectRows:
@@ -503,6 +632,29 @@ class TestCodexEffortRefusedBeforeStart:
         assert "openai/gpt-5.5" in str(error.value)
         assert "unsupported Codex effort 'bogus'" in str(error.value)
         assert calls == []
+
+    @pytest.mark.parametrize(
+        ("sandbox", "network", "message"),
+        [
+            ("full-access", False, "unsupported Codex sandbox 'full-access'"),
+            ("read-only", True, "requires the 'workspace-write' sandbox"),
+        ],
+    )
+    def test_dry_run_refuses_invalid_sandbox(self, capsys, sandbox, network, message):
+        from airedale.experiment import run_experiments
+
+        scenario = ScenarioConfig(name="s", codex_sandbox=sandbox, codex_network_access=network)
+        config = self._config(["openai/gpt-5.5"], scenario)
+        with pytest.raises(ConfigError, match=message):
+            asyncio.run(run_experiments(config, gateway=None, dry_run=True))
+        assert "Matrix:" not in capsys.readouterr().out
+
+    def test_invalid_sandbox_ignored_outside_codex(self):
+        from airedale.experiment import run_experiments
+
+        scenario = ScenarioConfig(name="s", codex_sandbox="full-access")
+        config = self._config(["anthropic/claude-sonnet-4-6"], scenario)
+        assert asyncio.run(run_experiments(config, gateway=None, dry_run=True)) == []
 
     def test_dry_run_refuses_unsupported_effort(self, capsys):
         from airedale.experiment import run_experiments

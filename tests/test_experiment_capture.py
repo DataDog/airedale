@@ -49,7 +49,9 @@ def capture_scenario():
 
 
 def workspace_summary(annotations):
-    summaries = [item["metadata"]["workspace_capture"] for item in annotations if "metadata" in item]
+    summaries = [
+        item["metadata"]["workspace_capture"] for item in annotations if "workspace_capture" in item.get("metadata", {})
+    ]
     assert len(summaries) == 1
     summary = summaries[0]
     assert set(summary) in (
@@ -86,6 +88,21 @@ class TestCaptureSuccessPath:
         summary = workspace_summary(annotations)
         assert summary["status"] == "ok" and summary["run_failed"] is False and summary["total_files"] == 1
         assert "result.txt" not in json.dumps(summary) and "workspace content" not in json.dumps(summary)
+
+    async def test_agent_env_metadata_with_capture(self, run_cell, capture_scenario, capture_test_environment):
+        from types import SimpleNamespace
+
+        annotations, _ = capture_test_environment
+
+        class EnvRunner(WritingRunner):
+            def __init__(self, cwd):
+                super().__init__(cwd)
+                self.agent_env_report = SimpleNamespace(passed=("PATH",), removed=("SECRET",))
+
+        result = await run_cell(lambda cwd: EnvRunner(cwd), scenario=capture_scenario)
+        assert result.rows[0]["output"]["workspace"]["status"] == "ok"
+        assert workspace_summary(annotations)["run_failed"] is False
+        assert {"metadata": {"agent_env": {"passed": ["PATH"], "removed": ["SECRET"]}}} in annotations
 
     async def test_no_capture_four_keys(self, run_cell, capture_test_environment):
         annotations, state = capture_test_environment

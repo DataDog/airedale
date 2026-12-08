@@ -16,8 +16,8 @@ from typing import Any
 import pytest
 
 import airedale.harness.pi as pi_module
-from airedale.harness import windows_job
-from airedale.harness.windows_job import (
+from airedale import windows_job
+from airedale.windows_job import (
     JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
     JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
     PROCESS_SET_QUOTA,

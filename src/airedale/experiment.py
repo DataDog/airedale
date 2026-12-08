@@ -29,6 +29,7 @@ from typing import TYPE_CHECKING, Any
 from ddtrace.llmobs import LLMObs
 
 from airedale import dataset as dataset_module
+from airedale.agent_env import find_launcher
 from airedale.config import ConfigError
 from airedale.config.experiment import HARNESS_NATIVE, WriteStep
 from airedale.harness import (
@@ -228,6 +229,15 @@ async def run_experiments(
         for task in selected_tasks
     ]
 
+    if gateway is not None:
+        gateway_names = {
+            provider.api_key_env.upper() for provider in gateway.providers.values() if provider.api_key_env
+        }
+        for scenario in selected_scenarios:
+            for name in scenario.env.set:
+                if name.upper() in gateway_names:
+                    raise ConfigError(f"Scenario '{scenario.name}' env set name '{name}' conflicts with a gateway key")
+
     if selected_tasks:
         for model in selected_models:
             for scenario in selected_scenarios:
@@ -239,6 +249,12 @@ async def run_experiments(
 
     if not matrix:
         return []
+
+    if (
+        any(runner_engine(model, scenario) in ("claude", "codex") for model, scenario, _ in matrix)
+        and find_launcher() is None
+    ):
+        raise RuntimeError("agent environment launcher not found")
 
     effective_runs = runs if runs is not None else config.runs
     effective_judge_model = judge_model or config.judge_model
@@ -453,6 +469,27 @@ async def _run_cell(
                     except Exception as error:
                         if not deadline.expired():
                             run_error = error
+                    finally:
+                        report = getattr(runner, "agent_env_report", None)
+                        if report is not None and LLMObs.enabled:
+                            if capture_config is None:
+                                LLMObs.annotate(
+                                    metadata={
+                                        "agent_env": {"passed": list(report.passed), "removed": list(report.removed)}
+                                    }
+                                )
+                            else:
+                                try:
+                                    LLMObs.annotate(
+                                        metadata={
+                                            "agent_env": {
+                                                "passed": list(report.passed),
+                                                "removed": list(report.removed),
+                                            }
+                                        }
+                                    )
+                                except Exception:
+                                    logger.warning("Agent environment metadata could not be annotated")
                     if deadline.expired():
                         assert timeout_seconds is not None
                         elapsed = time.monotonic() - started
@@ -560,6 +597,11 @@ async def _run_cell(
                 else {}
             ),
             "mcp_servers": [server.to_safe_dict() for server in cell_mcp_servers],
+            "agent_env": {
+                "allow": list(scenario.env.allow),
+                "deny": list(scenario.env.deny),
+                "set": sorted(scenario.env.set),
+            },
             "gateway_enabled": gateway is not None,
         },
         runs=runs,
