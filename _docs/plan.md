@@ -33,6 +33,11 @@
   - an excluded `.gitignore` still hid another file from `ls-files --others` (a review observation with git 2.54); on macOS, a decomposed entry in a `--pathspec-from-file` file was not composed (a review observation);
   - a whole-directory deletion gave one `D` record for each file, and a file replaced by a directory gave `D notes` and an untracked `notes/new.txt`;
   - on macOS, git with `core.precomposeunicode=true` listed and excluded the composed form of a decomposed name;
+  - `difflib.unified_diff` on a 20,000-line input whose adjacent line pairs are swapped took 10.70 seconds on Python 3.14.7 (5,000 lines: 0.65 seconds; one change in 20,000 lines: 0.004 seconds); a prototype worker process with framed requests stopped that input after 2.0 seconds, the killed worker was reaped (`os.waitpid` raised `ChildProcessError`), and a new worker built the next patch; with `asyncio.create_subprocess_exec`, a 2 MiB request to a worker that never reads expired at its 0.5-second deadline, and a cancelled request left no child while a sibling task ran 29 times in 0.3 seconds (planner, 2026-12-08);
+  - a child that wrote 1 MiB to `stdout` and slept: after `kill()`, `await proc.wait()` alone was still blocked after 1 second on Python 3.11.17 and 3.12.15 and returned on 3.14.7; a close of `stdin`, `os.killpg`, a drain of `stdout` to the end of the file and then `wait()` ended at once on all three (planner, 2026-12-08; the Reviewer saw the block on 3.12.9);
+  - a reply of 530,037 bytes through the child protocol (Python 3.12.15 and 3.14.7): a read that waited for the whole reply in the buffer stopped with 327,680 bytes buffered and expired at 2 seconds; a read that moved chunks as they arrived returned it in 0.02 seconds (planner, 2026-12-08);
+  - a prototype of the child protocol on `loop.subprocess_exec` (Python 3.11.17, 3.12.15 and 3.14.7): a paused reader with a running child stopped at once, with the end of the file and no warning; a leader that exited with code 0 while a helper of its group held `stdout` stopped at the 0.5-second test limit with the warning and the transport closed, and the helper still ran until the probe killed it (planner, 2026-12-08);
+  - on macOS, `os.stat("link/", dir_fd=..., follow_symlinks=False)` gave a directory for a link to a directory, and `os.open("link/", O_DIRECTORY | O_NOFOLLOW, dir_fd=...)` opened the target, while the bare name `link` gave a link and `ENOTDIR` (planner and Reviewer, 2026-12-08);
   - creation through the canonical base, after a test changed the base link to a refused target between the check and the creation, made the directories in the checked place and nothing in the new target (planner prototype with Python 3.14 on macOS, 2026-12-07);
   - on macOS, for a tracked name that the tree holds in decomposed form, a composed exclusion did not stop `add -A` from hashing it, and `diff-files` reported it; an added `:(exclude,literal)` entry with the decomposed bytes kept the blob of the tree, while `diff-files` still reported the path, with no content check, because `read-tree` left no file status in its entry (planner experiment, also seen by the Reviewer).
 - Verified: the POSIX reader rules work with Python 3.14 on macOS (planner prototype and Implementer test, 2026-12-07). A real directory renamed in before its `stat` is read as workspace content, as the design states.
@@ -83,7 +88,7 @@
    - `test_defaults_workdir_replaced`;
    - `test_cli_invalid_capture_exit_2` (with `--dry-run`).
 
-   Also expect one config commit and all checks green. The lists of codes include `control_name` and `guard_incomplete`, and the longest `reason` and `text_omitted` code is `changed_during_capture`.
+   Also expect one config commit and all checks green. The lists of codes include `control_name`, `guard_incomplete` and `too_slow`, and the longest `reason` and `text_omitted` code is `changed_during_capture`.
    Proves: the **Config** criterion.
 
 ### Safe reader (commit `feat(workdir): add a safe reader of the workspace`)
@@ -91,7 +96,7 @@
 4. Create `src/airedale/workspace_reader.py` (Apache-2.0 and Datadog header, 2026) with the rules of "Safe reads in the workspace":
    - **Platform check.** The 4 function checks and the 4 flags of the design, giving `unsafe_platform` when one is missing.
    - **Root identity.** Opened first, `(st_dev, st_ino)` recorded, and the descriptor held until `close()`. `check_root()` opens the root by its path and compares.
-   - **Part opens.** One part at a time with `dir_fd`. A `stat` with `follow_symlinks=False` before each open and an `fstat` after it, with the same kind and `(st_dev, st_ino)`. No entry into another `st_dev`. `O_NONBLOCK` on file opens.
+   - **Part opens.** One part at a time with `dir_fd`. An empty part, or a part with `/` (also a trailing `/`), is refused before any call. A `stat` with `follow_symlinks=False` before each open and an `fstat` after it, with the same kind and `(st_dev, st_ino)`. No entry into another `st_dev`. `O_NONBLOCK` on file opens.
    - **Results.** Each read returns a link entry, a regular file, another kind, refused (`changed_during_capture`) or unreadable (permission error), never an `errno` value.
    - **One read per file.** One pass of bounded reads gives the size (the bytes read), the `sha256` up to the 64 MiB hash limit, and the bytes up to the 1 MiB diff input limit. The caps apply while reading. A count that is not the `fstat` size at the open gives `changed_during_capture`. Both limits are module constants.
    - **Test hooks.** A test can run code before the `stat`, between the `stat` and the open, and after the open, for one named part.
@@ -103,6 +108,7 @@
    - `test_moved_in_directory_is_content` (read with its marker text);
    - `test_swap_under_load` (2 seconds: the inside directory and a link to the outside directory at one name; the outside directory never moves; no marker text in any result);
    - `test_root_replaced` and `test_root_removed` (`check_root()` gives `changed_during_capture`);
+   - `test_part_with_slash_refused` (a part `link/` for a link to an outside directory, an empty part, and `a/b` as one part: refused, and the instrumented `os.stat` and `os.open` see no call for them);
    - `test_final_link_refused`, `test_fifo_not_read`, `test_other_device_not_entered` (with `os.stat` and `os.fstat` patched together), `test_unreadable_file` (mode `000`, skipped for the root user);
    - `test_missing_capability` (parametrized over each function check and each flag: `unsafe_platform`, no open);
    - `test_one_read_per_file` (an instrumented `os.read` sees one pass for each file);
@@ -155,15 +161,43 @@
    - `test_fingerprint_never_serialized`.
 
    Proves: the rule part of the **Copy guard** criterion. Steps 8 and 10 prove it through the captures.
-7. Implement the text builder and the fill, as functions with no workspace access:
-   - **Texts.** The line rule of the design, `difflib.unified_diff(old, new, "a/<path>", "b/<path>", n=3, lineterm="")` for git mode, the 1 MiB and 20,000-line bounds, the binary and UTF-8 rules, `control_name`, `no_text_change`, and the decoded text for files mode.
+7. Implement the text builder, the patch worker and the fill, with no workspace access:
+   - **Texts.** The line rule of the design and `build_patch` in a new `src/airedale/patch_worker.py` (Apache-2.0 and Datadog header, 2026; standard-library imports only): `difflib.unified_diff(old, new, "a/<path>", "b/<path>", n=3, lineterm="")` for git mode, the 1 MiB and 20,000-line bounds, the binary and UTF-8 rules, `control_name`, `no_text_change`, and the decoded text for files mode.
+   - **Patch worker.** The worker loop in `patch_worker.py`, and its control in `workspace_capture.py`:
+     - **Child protocol**, one class `ChildProtocol(asyncio.SubprocessProtocol)` shared with the git runner of step 9: a bounded `stdout` buffer (reading paused above 256 KiB, resumed below 128 KiB), the end-of-file state, an exit future, and the write flow (`pause_writing` and `resume_writing`). It gives an awaitable `write`, an awaitable `read_exactly(n)` and an awaitable `read_chunk()` (at most 64 KiB). `read_exactly(n)` moves each chunk from the buffer into its own frame as it arrives (so the buffer goes below 128 KiB and the reading resumes) and returns only when all `n` bytes are there; a frame length above 4 times `max_file_bytes` gives `internal_error`;
+     - start with `loop.subprocess_exec(<ChildProtocol factory>, sys.executable, "-I", <path of patch_worker.py>, ...)`, `env={}`, the private directory as `cwd` (a test directory here), `stdin` and `stdout` pipes, `stderr=asyncio.subprocess.DEVNULL` and `start_new_session=True`, at the first patch only;
+     - framed requests (both sides, the path, `max_file_bytes` as a character bound) and framed replies (`patch`, `equal`, `too_large`), through the awaitable `write` and `read_exactly`, all inside one `asyncio.timeout_at(<deadline>)` block. No blocking pipe call and no `selectors` wait;
+     - the deadline of each request: the earlier of `PATCH_TIME_LIMIT_SECONDS = 2.0` and the capture deadline (read through the injectable clock), as one absolute loop time. On expiry: the stop of a child (below) before the return, any part of a reply discarded, and `too_slow` or `timeout`, with the facts kept;
+     - on a `CancelledError` during a request: the stop of a child, then the `CancelledError` continues;
+     - **Stop of a child**, one function `stop_child(transport, protocol)` shared with the git runner of step 9, with the 5 actions of the design: cancel the pending write and close the `stdin` pipe transport (errors ignored); only when `transport.get_returncode()` is `None`, `os.killpg(transport.get_pid(), signal.SIGKILL)` (`ProcessLookupError` ignored), and never a signal after the return code is set; read and discard `stdout` with `read_chunk()` until the end of the file; wait for the exit future; then always `transport.close()`. The drain and the wait run inside one stop limit of 2 seconds (`CHILD_STOP_LIMIT_SECONDS = 2.0`); on expiry, one fixed warning, then `transport.close()`;
+     - an exit or a reply outside the protocol that the capture did not cause gives `internal_error`;
+     - at the end: close the input, then `stop_child` when the worker has not ended within 1 second;
+     - a test hook at the start of each request, and `await asyncio.sleep(0)` between entries of the reader pass and of the text step.
    - **Fill.** The fill order of the design, measured with `capture_envelope_bound` and the entries added so far, and the priority of the `partial` reasons.
 
-   Run `uv run pytest tests/test_workspace_capture.py -v -k "TestTextBuilder or TestFill"` → expect these tests to show `PASSED`:
+   Run `uv run pytest tests/test_workspace_capture.py -v -k "TestTextBuilder or TestPatchWorker or TestFill"` → expect these tests to show `PASSED`:
    - `TestTextBuilder`: `test_line_split_rule` (CRLF and LF sides compare by their lines), `test_patch_exact_text` (a small known change gives exactly the expected patch, with no empty line after a control line), `test_added_and_deleted_patches`, `test_no_text_change`, `test_final_newline_not_shown`, `test_control_name` (a path with a line feed), `test_binary_and_not_utf8`, `test_diff_input_bounds` (above 1 MiB and above 20,000 lines: `too_large`, with the limits patched lower) and `test_files_content_decoded`;
+   - `TestPatchWorker` (POSIX):
+     - `test_worker_matches_in_process` (the worker and `build_patch` in process give the same result for the cases of `test_patch_exact_text` and `test_no_text_change`);
+     - `test_slow_input_too_slow` (the slow input: 20,000 distinct lines on each side, with the 10,000 adjacent pairs swapped, so within the 20,000-line limit; `too_slow` in less than 3 seconds, no patch, the worker `returncode` set, and `os.waitpid(pid, os.WNOHANG)` raises `ChildProcessError`);
+     - `test_new_worker_after_stop` (the next request after a stop gets its patch);
+     - `test_capture_deadline_before_text_limit` (the slow input; the test hook at the start of the request moves the controlled clock to 0.5 seconds before the capture limit, so the expiry comes during the patch: `timeout`, the worker reaped, no part of a reply used);
+     - `test_undrained_large_request_expires` (a worker script that sleeps and never reads, and a request of 2 MiB, larger than the pipe buffer: the request expires at a 0.5-second deadline, within 1 second, and the worker is reaped);
+     - `test_cancel_in_flight_request` (a request to the sleeping worker in one task, and a sibling task that counts ticks every 10 ms; the request task is cancelled after 0.3 seconds: `CancelledError`, the worker reaped, and at least 15 sibling ticks during the request);
+     - `test_character_bound_too_large` (a patch with more characters than the bound: `too_large`, no text sent);
+     - `test_worker_exit_internal_error` (a worker script that exits at once: `internal_error`);
+     - `test_worker_isolation` (a spy on `loop.subprocess_exec` sees `-I`, `env={}`, the test directory as `cwd`, `stderr=asyncio.subprocess.DEVNULL` and `start_new_session=True`);
+     - `test_large_fast_reply` (old and new sides of 5,000 different lines of about 50 characters, so the patch has about 530,000 characters and is built in less than 0.01 seconds; `max_bytes` and `max_file_bytes` set to 1,000,000. Expect the `patch` result, the same text as `build_patch` in process, within 1 second. A read that waits for the whole reply in the buffer fails this test, because the reading pauses at 256 KiB);
+     - `test_frame_length_bound` (a worker script that announces a frame above 4 times `max_file_bytes`: `internal_error`, the worker stopped and reaped);
+     - `test_child_protocol_bounded_buffer` (a child that writes 1 MiB: the reading is paused when the buffer passes 256 KiB and resumed below 128 KiB, and all bytes arrive in order through `read_chunk()`);
+     - `test_end_closes_and_reaps` (no child process after the end);
+     - `test_stop_with_paused_stdout` (a worker script that first writes 1 MiB to `stdout`, then sleeps and never reads; a 2 MiB request with a 0.5-second deadline, so the `stdout` reader of the capture pauses while the write waits: the request ends with `too_slow` within 0.5 + 2 seconds, the drain reached the end of the file, no stop-limit warning is in `caplog`, the worker is reaped, and no partial patch is used);
+     - `test_stop_child_order` (a spy sees the close of `stdin`, then `os.killpg`, then the drain, then the exit, then `transport.close()`; and no `os.killpg` when the return code is already set).
+
+   Then run `uv run --python 3.12 pytest tests/test_workspace_capture.py -v -k "stop_with_paused_stdout or undrained_large_request or cancel_in_flight_request"` → expect the same 3 tests `PASSED` on Python 3.12, where a stop that only waits blocks (the CI jobs on 3.11 and 3.12 check this again after the push).
    - `TestFill`: `test_max_files` (ten entries with `max_files = 3`: 3 entries, `omitted_files: 7`), `test_text_above_max_file_bytes` (`too_large`), `test_budget_fill` (200 texts of 10 KiB to 64 KiB: `truncated: true`, `budget` on the later entries, whole texts only), `test_reserve_longest_codes` (a fill up to `max_bytes = 4096`, then `ok` changed to `partial`/`timeout` and `budget` to `timeout`: the length stays at or below 4,096) and `test_reason_priority`.
 
-   Proves: the text part of **Changes and texts** and the fill part of **Limits** and **Capture time**, before any capture uses them.
+   Proves: the text part of **Changes and texts**, the worker part of **Slow patch**, and the fill part of **Limits** and **Capture time**, before any capture uses them.
 8. Implement files mode with the reader, the copy guard, the text builder and the fill:
    - **Baseline map.** Size, `st_mtime_ns` and `sha256` for regular files; the kind, `st_ino` and `st_mtime_ns` for other entries.
    - **Name form.** `match_form` for matching and output; native names for opens.
@@ -187,7 +221,7 @@
    - **Private environment.** For every later command: every inherited `GIT_*` variable removed, then the private variables of the design, with `GIT_ATTR_NOSYSTEM=1`.
    - **Executable.** The absolute git path from `shutil.which("git")`, used for every command and check.
    - **Checks before each private command.** First the object store check (`git_failed` when the recorded object directory is gone), then `config --list --show-scope -z` (a result that is not exactly the snapshot in the `local` scope gives `git_unsafe`). After a failed check, no further git command runs.
-   - **Command runner.** It streams the output, stops the process at the time limit, and never puts stderr into a result or a log.
+   - **Command runner.** An awaitable runner on `loop.subprocess_exec` with the `ChildProtocol` of step 7 (`start_new_session=True`, `stderr` to `DEVNULL`) that streams the output with `read_chunk()` under one absolute deadline, and uses `stop_child` of step 7 at the time limit or on a cancellation. No stderr goes into a result or a log.
    - **Test hook.** A hook runs before each git command.
    - **Real-git fixture.** The session fixture runs the check of step 1 with the same executable, and calls `pytest.fail` with the message `git does not apply GIT_CONFIG_GLOBAL and GIT_CONFIG_NOSYSTEM (a git wrapper, or git older than 2.32): put a real git binary first on PATH, for example $(dirname "$(xcrun --find git)") on macOS` when it fails.
    - **Git version in the log.** `pytest_report_header` in `tests/conftest.py` also prints `git --version`, so the CI log shows the git that the tests used.
@@ -204,14 +238,18 @@
 
      Each gives `git_unsafe`, with no command after the failed `config` call in the log.
    - `TestConfigurationCheck::test_old_git_version`. A fake git that answers `git version 2.31.0` gives `git_unsafe` from the preflight, before any private command.
+   - `TestPrivateGitDirectory::test_runner_stop_with_paused_stdout`. A fake git that writes 1 MiB to `stdout` and then sleeps; the consumer does not read, so the `stdout` reader pauses. At a 0.5-second deadline the runner gives `timeout` within 0.5 + 2 seconds, the drain reached the end of the file, no stop-limit warning is in `caplog`, the fake git is reaped, and no record of it is used.
+   - `TestPrivateGitDirectory::test_runner_stop_leader_exited_helper_holds_stdout`. A fake git (a Python script) forks a helper that keeps `stdout` open and sleeps, writes the helper pid, and exits with code 0 before the stop. With `CHILD_STOP_LIMIT_SECONDS` patched to 0.5 and a 0.5-second deadline, expect `timeout` within 0.5 + 0.5 + 0.5 seconds, one fixed stop-limit warning in `caplog`, the `stdout` pipe transport closed, and no `os.killpg` call after the return code was set (a spy). The `finally` block of the test kills the helper by its pid.
 
-   Proves: the **Configuration check** criterion, the runner part of **Private git directory**, and the git part of **Capture failure** (the object store check). Step 10 proves the rest of **Private git directory** and **Clean environment** through captures.
+   Run both also on Python 3.12: `uv run --python 3.12 pytest tests/test_workspace_capture.py -v -k "runner_stop_with_paused_stdout or runner_stop_leader_exited"` → expect both `PASSED`.
+
+   Proves: the **Configuration check** criterion, the runner part of **Private git directory**, the git part of **Capture failure** (the object store check), and the git-runner stop of **Capture time**. Step 10 proves the rest of **Private git directory** and **Clean environment** through captures.
 10. Implement git mode:
     - **Baseline.** The order of "Baseline after setup" in the design: platform check, root identity, fingerprints, storage, preflight, snapshot, `read-tree` into `baseline.index`, a stream of `ls-files -s -z` for the git link paths and for the excluded tracked names whose bytes are not their name form, the `pathspecs` file (with `:(exclude,literal)` entries for both lists, in the bytes of the index), `add -A --pathspec-from-file`, then a second stream that counts the kept entries that are not git links. These inventory passes keep nothing else. No listing of the repository is kept. Python drops each `diff-files` record of an excluded path.
     - **Capture.** `check_root()`. Then `capture.index` copied from `baseline.index`, `add --refresh --pathspec-from-file` only when the count is above 0, and the streams of `diff-files -z --no-renames --ignore-submodules=all -- . <exclusions>` and `ls-files -z --others --exclude-standard -- . <exclusions>`, with the exclusions in the name form of step 5.
     - **Old blobs.** The protocol of the design: `cat-file --batch-check`, then `cat-file --batch` for the ids within the bounds, a header check (id, `blob`, size), an exact read, and the Python id check (`sha1`, or `sha256` for that object format). `missing` and a digest that is not equal give `null` facts and `changed_during_capture` for that entry. Any other answer gives `git_failed`.
-    - **Records.** Deleted entries come from the `diff-files` record (old mode and id from the private index), with no live-parent check. `change` is `modified` when the old and new kinds are the same, else `type_changed`. New sides go through the reader: a refused parent part drops the entry, and a refused last part gives `changed_during_capture`. A trailing `/` gives a nested-repository entry. Each record of a file and directory replacement is its own entry.
-    - **Copy guard and texts.** The guard of step 6 on both sides, with the remembered `write` targets, then the text builder and the fill of step 7.
+    - **Records.** Deleted entries come from the `diff-files` record (old mode and id from the private index), with no live-parent check. `change` is `modified` when the old and new kinds are the same, else `type_changed`. New sides of tracked records go through the reader: a refused parent part drops the entry, and a refused or missing last part gives `null` facts and `changed_during_capture`. An untracked record (also a nested repository, with a trailing `/`) is confirmed by the reader before the fill: safe parent parts and a successful `lstat` of the last part relative to its parent descriptor, plus an `O_DIRECTORY | O_NOFOLLOW` open for a nested repository. An unconfirmed record is dropped and counted in `omitted_files`, with `partial`/`changed_during_capture`, and never gets a `null`-facts entry. Each record of a file and directory replacement is its own entry.
+    - **Copy guard and texts.** The guard of step 6 on both sides, with the remembered `write` targets, then the text builder, the patch worker and the fill of step 7.
 
     Run `uv run pytest tests/test_workspace_capture.py -v -k "git_mode"` → expect these tests to show `PASSED`:
     - `TestPrivateGitDirectory::test_git_mode_planted_commands_do_not_run`. Each planted command writes a marker file: filter drivers `evil` and `Ev.il` (`clean` and `process`) in the clone configuration with a matching `.gitattributes`, `core.fsmonitor`, `diff.external`, and a `post-index-change` hook in the clone hooks and through a planted `core.hooksPath`. First a positive control runs a normal git command in the worktree and sees each marker file, so the fixture works. Then, after a new fixture, a baseline and a capture make no marker file.
@@ -248,11 +286,14 @@
       - `test_git_mode_unicode_linux` (Linux only, with `core.precomposeunicode=true` in the repository configuration): a composed and a decomposed name are two entries.
     - `TestCopyGuard::test_git_mode_copy_guard`: the cases of step 8, plus a `write` step with a non-canonical `source` path that places a CRLF copy of an operator `auth.json` with `core.autocrlf=true`, which the agent then deletes. Expect a credential copy with no text.
     - `TestCaptureSwap::test_git_mode_swap`: the 5 cases of step 4, through a git-mode capture, with the git-mode results of the design. For a link before the `stat` of a directory that git listed a file below, the entry is dropped and counted in `omitted_files`, with `status: "partial"`.
+    - `TestCaptureSwap::test_git_mode_restored_parent_missing_leaf`: a git wrapper for `ls-files --others` adds the records `d/outside-name` and `d/outside-repo/` below a real directory `d` that holds neither (the result of a swap during the git walk, which a test cannot pause), and the record `d/link/` for a link `d/link` to an outside directory. Expect the three names and any outside name absent from the output and from a report, `omitted_files` three higher than in the same capture without the wrapper, an instrumented `os.open` with no call for the target of `d/link`, `status: "partial"` and `reason: "changed_during_capture"`;
+    - `TestCaptureSwap::test_git_mode_unconfirmed_name_with_budget`: the same wrapper with `max_bytes = 4096` and `max_file_bytes = 4096`, plus two confirmed untracked control files `a1.txt` and `a2.txt` with a text of about 3,000 characters each. Expect `a1.txt` with its text and `a2.txt` with `text_omitted: "budget"`, so the budget branch ran, and the same absence and counts for the wrapper records;
+    - `TestSlowPatch::test_git_mode_slow_patch`: a modified tracked file with the slow input of step 7 (20,000 lines on each side, 10,000 swapped pairs), and a later file in path order with a small change. Expect `too_slow` within 3 seconds, no `patch` key, the `size`, `sha256` and `binary` of the reader pass, no child process left, and the patch of the later file;
     - `TestSwapUnderLoad::test_git_mode_under_load`, `TestRootIdentity::test_git_mode_root_replaced` and `TestRootIdentity::test_git_mode_root_removed`, as in step 8.
 
-    Proves: the **Git baseline**, **Agent view**, **Changes and texts**, **Verified bytes**, **Private git directory** and **Clean environment** criteria, the git part of **Storage location**, and the git-mode parts of **Exclusions**, **Copy guard**, **POSIX parent swap**, **POSIX swap under load** and **Root identity**.
+    Proves: the **Git baseline**, **Agent view**, **Changes and texts**, **Verified bytes**, **Private git directory** and **Clean environment** criteria, the git parts of **Storage location** and **Slow patch**, and the git-mode parts of **Exclusions**, **Copy guard**, **POSIX parent swap**, **POSIX swap under load** and **Root identity**.
 11. Implement the time limit, and check the limits through both captures:
-    - **Time limit.** `CAPTURE_TIME_LIMIT_SECONDS = 60.0`, read through an injectable clock. A limit during the listing gives `error`/`timeout`. A limit during the texts gives `timeout` only to the entries without a final result, and `null` facts to the entries with no copy-guard decision.
+    - **Time limit.** `CAPTURE_TIME_LIMIT_SECONDS = 60.0`, read through an injectable clock. A limit during the listing gives `error`/`timeout`. A limit during the texts gives `timeout` only to the entries without a final result, `null` facts to the entries with no copy-guard decision, and drops and counts the untracked records with no confirmation. The deadline of each patch request is at or before the capture deadline.
 
     Run `uv run pytest tests/test_workspace_capture.py -v -k "TestLimits or TestCaptureTime"` → expect these tests to show `PASSED`:
     - `TestLimits`: `test_max_files_through_capture` and `test_length_bound` (at or below `max_bytes` with many changes, also with non-ASCII text), each parametrized over both modes;
@@ -261,9 +302,11 @@
       - `test_full_budget_then_timeout` (`max_bytes = 4096`, filled, then the time limit: the length stays at or below 4,096);
       - `test_changed_during_capture_has_priority`;
       - `test_timeout_before_guard_decision` (`null` facts and `timeout`);
-      - `test_timeout_in_listing` (`error`/`timeout`).
+      - `test_timeout_in_listing` (`error`/`timeout`);
+      - `test_timeout_before_confirmation` (git mode: the clock passes the limit before the reader pass of an untracked record; the record is absent, counted in `omitted_files`, with `partial`/`timeout`);
+      - `test_capture_limit_during_patch` (git mode, the slow input of step 7; the test hook at the start of the patch request moves the controlled clock to 0.5 seconds before the capture limit, so the expiry comes during the patch and not during the git listing: `text_omitted: "timeout"`, `partial`/`timeout`, no child process left, no partial patch, and the facts kept).
 
-    Proves: the **Limits** and **Capture time** criteria through the captures.
+    Proves: the **Limits** and **Capture time** criteria through the captures, and the capture-limit part of **Slow patch**.
 12. Implement the private report and the summary:
     - **Report.** `write_failed_run_report(capture)` writes `workspace-run-<time>-<id>.json` through `open_private_report`, only for a capture with entries. Any `Exception` gives one fixed warning and `not_written`.
     - **Summary.** `metadata_summary(...)` returns only the 8 fields of the design.
@@ -312,7 +355,7 @@
 ### Docs (commit `docs: document workspace capture`)
 
 15. Update `README.md` ("Working directories" and "Private report of a failed run") and `AGENTS.md` (the `workdir` contract in section 2.1, the `HarnessResult` contract in section 4, and the summary in section 5). Change `.github/workflows/ci.yml` so that both test jobs run `uv run pytest -rs`, which keeps the session header and lists each skipped test with its reason in the log. Add one step to `test-windows (py3.13)` after the suite: `uv run pytest tests/test_experiment_capture.py::TestWindowsRefusal -v`, which prints the id and the result of each refusal test. Then check each item on its own:
-    - Run `for t in "capture = true" "max_file_bytes" "workspace-run-" "credential_copy" "workspace_capture" "unsafe_platform" "unsafe_storage" "git_unsafe" "changed_during_capture" "Linux and macOS" "user cache directory" "safe reader"; do grep -q -- "$t" README.md && echo "README ok: $t" || echo "README MISSING: $t"; done`.
+    - Run `for t in "capture = true" "max_file_bytes" "workspace-run-" "credential_copy" "workspace_capture" "unsafe_platform" "unsafe_storage" "git_unsafe" "changed_during_capture" "too_slow" "Linux and macOS" "user cache directory" "safe reader"; do grep -q -- "$t" README.md && echo "README ok: $t" || echo "README MISSING: $t"; done`.
     - Run the same loop for `AGENTS.md` with `"capture"`, `"workspace"`, `"workspace_capture"`, `"unsafe_platform"` and `"private git directory"`.
     - Run `jj commit -m "docs: document workspace capture"`.
 
