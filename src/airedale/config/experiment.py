@@ -194,9 +194,9 @@ class ScenarioConfig:
     workdir: WorkdirConfig | None = None
     harness: str = HARNESS_NATIVE
     timeout_seconds: float | None = None
+    env: EnvConfig = field(default_factory=EnvConfig)
     codex_sandbox: str = CODEX_SANDBOX_READ_ONLY
     codex_network_access: bool = False
-    env: EnvConfig = field(default_factory=EnvConfig)
 
 
 @dataclass(frozen=True)

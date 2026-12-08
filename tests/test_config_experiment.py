@@ -15,7 +15,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
 from airedale.config import ConfigError
-from airedale.config.experiment import load_experiment
+from airedale.config.experiment import EnvConfig, ScenarioConfig, load_experiment
 
 # ---------------------------------------------------------------------------
 # helpers
@@ -42,6 +42,13 @@ criteria = ["Defines X correctly"]
 
 
 class TestAgentEnv:
+    def test_scenario_accepts_positional_env(self):
+        env = EnvConfig(deny=("AWS_*",))
+        scenario = ScenarioConfig("s", None, None, (), None, None, None, (), None, "native", None, env)
+        assert scenario.env is env
+        assert scenario.codex_sandbox == "read-only"
+        assert scenario.codex_network_access is False
+
     def test_defaults_and_per_key_fallback(self, tmp_path):
         default = load_experiment(write_toml(tmp_path, MINIMAL)).scenarios[0].env
         assert default.allow == ("*",) and default.deny == () and default.set == {}

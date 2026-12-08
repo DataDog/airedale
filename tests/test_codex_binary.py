@@ -37,7 +37,6 @@ def fake_responses():
             pass
 
         def shell_call(self, request, index):
-            """Call the shell tool that the request declares with `shell_line`."""
             tools = {tool.get("name"): tool for tool in request.get("tools", [])}
             if "exec_command" in tools:
                 name, arguments = "exec_command", {"cmd": self.shell_line}
@@ -136,8 +135,6 @@ def fake_responses():
 
 @pytest.fixture
 def listener():
-    """A local HTTP server that records the paths it is asked for."""
-
     class Handler(BaseHTTPRequestHandler):
         paths = []
 
