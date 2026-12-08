@@ -132,7 +132,33 @@ def refused_storage_roots(workspace: str | Path, cache_root: str | Path) -> tupl
 
 
 def _inside(path: str, roots: tuple[str, ...]) -> bool:
-    return any(os.path.commonpath((path, root)) == root for root in roots)
+    normalized = os.path.normcase(path)
+    identities: set[tuple[int, int]] = set()
+    for root in roots:
+        if os.path.commonpath((normalized, os.path.normcase(root))) == os.path.normcase(root):
+            return True
+        try:
+            info = os.stat(root)
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            raise CaptureError("unsafe_storage") from exc
+        identities.add((info.st_dev, info.st_ino))
+    ancestor = path
+    while True:
+        try:
+            info = os.stat(ancestor)
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            raise CaptureError("unsafe_storage") from exc
+        else:
+            if (info.st_dev, info.st_ino) in identities:
+                return True
+        parent = os.path.dirname(ancestor)
+        if parent == ancestor:
+            return False
+        ancestor = parent
 
 
 def text_input(data: bytes | None, *, path: str) -> tuple[str | None, str | None]:
@@ -246,7 +272,35 @@ class CopyGuard:
 
     def remember_write_target(self, reader: WorkspaceReader, workspace: Path, path: str) -> None:
         try:
+            original = workspace
+            for part in Path(path).parts:
+                original = original / part
+                try:
+                    info = os.lstat(original)
+                except FileNotFoundError:
+                    break
+                if stat.S_ISLNK(info.st_mode):
+                    try:
+                        os.stat(original)
+                    except FileNotFoundError as exc:
+                        raise CaptureError("guard_incomplete") from exc
             target = (workspace / path).resolve().relative_to(workspace.resolve())
+            parent = os.dup(reader.fd)
+            try:
+                for part in target.parts[:-1]:
+                    try:
+                        info = os.stat(part, dir_fd=parent, follow_symlinks=False)
+                    except FileNotFoundError:
+                        return
+                    child, _ = reader._open(parent, part, info, directory=True)
+                    os.close(parent)
+                    parent = child
+                try:
+                    os.stat(target.parts[-1], dir_fd=parent, follow_symlinks=False)
+                except FileNotFoundError:
+                    return
+            finally:
+                os.close(parent)
             entry = reader.read(target.parts, hash_limit=FINGERPRINT_LIMIT)
         except (OSError, ValueError, ReaderError) as exc:
             raise CaptureError("guard_incomplete") from exc
@@ -552,6 +606,7 @@ class FilesCapture:
         self.prepare_guard = prepare_guard
         self.reader: WorkspaceReader | None = None
         self.baseline_entries: dict[str, Entry] = {}
+        self.budget_dropped: set[str] = set()
         self.error: str | None = None
 
     async def __aenter__(self) -> FilesCapture:
@@ -582,8 +637,12 @@ class FilesCapture:
         found: dict[str, Entry] = {}
         refused: dict[str, str] = {}
         retained: list[tuple[bytes, str]] = []
+        retained_bytes = 0
+        retention_limit = self.config.max_bytes + 2 * TEXT_INPUT_LIMIT
+        self.budget_dropped.clear()
 
         async def visit(fd: int, prefix: str) -> None:
+            nonlocal retained_bytes
             try:
                 with os.scandir(fd) as stream:
                     names = sorted((item.name for item in stream), key=os.fsencode)
@@ -615,7 +674,11 @@ class FilesCapture:
                             refused[display] = entry.reason
                         else:
                             old = self.baseline_entries.get(display)
-                            if not retain_content or (old is not None and self._same_entry(old, entry)):
+                            if (
+                                not retain_content
+                                or (old is not None and self._same_entry(old, entry))
+                                or (entry.content is not None and len(entry.content) > self.config.max_file_bytes)
+                            ):
                                 entry = replace(entry, content=None)
                             found[display] = entry
                             if entry.content is not None:
@@ -625,9 +688,14 @@ class FilesCapture:
                                     found[display] = replace(entry, content=None)
                                 else:
                                     bisect.insort(retained, (key, display))
-                                    if len(retained) > self.config.max_files:
+                                    retained_bytes += len(entry.content)
+                                    while len(retained) > self.config.max_files or retained_bytes > retention_limit:
                                         _, dropped = retained.pop()
+                                        dropped_content = found[dropped].content
+                                        assert dropped_content is not None
+                                        retained_bytes -= len(dropped_content)
                                         found[dropped] = replace(found[dropped], content=None)
+                                        self.budget_dropped.add(dropped)
                 except ReaderError as exc:
                     refused[display] = exc.reason
                 await asyncio.sleep(0)
@@ -731,6 +799,9 @@ class FilesCapture:
                     record["text_omitted"] = "not_a_file"
                 else:
                     text, reason = text_input(entry.content, path=path)
+                    if path in self.budget_dropped:
+                        reason = "budget"
+                        fill.output["truncated"] = True
                     if entry.binary:
                         reason = "binary"
                     if reason is not None:
@@ -1047,12 +1118,21 @@ class PrivateGitDirectory:
 
     def private_environment(self, index: str) -> dict[str, str]:
         base = self.storage.path
+        alternate = (
+            '"'
+            + "".join(
+                f"\\{byte:03o}" if byte < 32 or byte >= 127 else f"\\{chr(byte)}" if byte in (34, 92) else chr(byte)
+                for byte in os.fsencode(self.objects)
+            )
+            + '"'
+        )
         return {
             **self.env,
             "GIT_DIR": f"{base}/git",
             "GIT_WORK_TREE": str(self.workspace),
             "GIT_INDEX_FILE": f"{base}/{index}",
-            "GIT_OBJECT_DIRECTORY": self.objects,
+            "GIT_OBJECT_DIRECTORY": f"{base}/git/objects",
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES": alternate,
             "GIT_CONFIG_GLOBAL": f"{base}/global.gitconfig",
             "GIT_CONFIG_NOSYSTEM": "1",
             "GIT_ATTR_NOSYSTEM": "1",
@@ -1090,7 +1170,11 @@ class PrivateGitDirectory:
         consume: Callable[[ChildProtocol], Awaitable[bytes]] | None,
     ) -> bytes:
         env = self.private_environment(index)
-        if not os.path.isdir(self.objects):
+        try:
+            objects_info = os.lstat(self.objects)
+        except OSError as exc:
+            raise CaptureError("git_failed") from exc
+        if not stat.S_ISDIR(objects_info.st_mode):
             raise CaptureError("git_failed")
         code, result = await self._command(
             ("--no-pager", "config", "--list", "--show-scope", "-z"), env=env, deadline=deadline
@@ -1148,6 +1232,9 @@ def _copy_private_index(storage: PrivateStorage) -> None:
                 offset = 0
                 while offset < len(chunk):
                     offset += os.write(target, chunk[offset:])
+            # Git uses the index timestamp to detect same-second changes with unchanged stats.
+            source_info = os.fstat(source)
+            os.utime(target, ns=(source_info.st_atime_ns, source_info.st_mtime_ns))
         finally:
             os.close(target)
     finally:
@@ -1169,6 +1256,8 @@ class OldBlob:
     size: int | None
     data: bytes | None
     verified: bool
+    fingerprint: Fingerprint | None = None
+    budget_dropped: bool = False
 
 
 class GitCapture:
@@ -1410,6 +1499,8 @@ class GitCapture:
             raise CaptureError("git_failed")
 
         async def consume(child: ChildProtocol) -> bytes:
+            retained_bytes = 0
+            retention_limit = self.config.max_bytes + 2 * TEXT_INPUT_LIMIT
             try:
                 for oid, size in reads:
                     header = await line_from(child)
@@ -1423,7 +1514,14 @@ class GitCapture:
                         raise CaptureError("git_failed")
                     algorithm = "sha256" if len(oid) == 64 else "sha1"
                     digest = hashlib.new(algorithm, f"blob {size}\0".encode("ascii") + data).hexdigest()
-                    blobs[oid] = OldBlob(size, data if digest == oid else None, digest == oid)
+                    verified = digest == oid
+                    fingerprint = (size, hashlib.sha256(data).hexdigest()) if verified else None
+                    budget_dropped = verified and retained_bytes + size > retention_limit
+                    if verified and not budget_dropped:
+                        retained_bytes += size
+                    blobs[oid] = OldBlob(
+                        size, data if verified and not budget_dropped else None, verified, fingerprint, budget_dropped
+                    )
                 if await child.read_chunk():
                     raise CaptureError("git_failed")
                 return b""
@@ -1504,6 +1602,9 @@ class GitCapture:
             if total > self.config.max_files:
                 fill.output["truncated"] = True
             ready: list[tuple[GitRecord, Entry]] = []
+            retained_bytes = 0
+            retention_limit = self.config.max_bytes + 2 * TEXT_INPUT_LIMIT
+            budget_dropped: set[str] = set()
             for record in records:
                 if self.hook:
                     self.hook("before_confirmation" if record.status == "A" else "before_read", record.path)
@@ -1517,6 +1618,12 @@ class GitCapture:
                 if reason is not None:
                     fill.partial("unreadable_paths" if reason == "unreadable" else "changed_during_capture")
                 if entry is not None:
+                    if entry.content is not None:
+                        if retained_bytes + len(entry.content) > retention_limit:
+                            entry = replace(entry, content=None)
+                            budget_dropped.add(record.path)
+                        else:
+                            retained_bytes += len(entry.content)
                     ready.append((record, entry))
                 await asyncio.sleep(0)
             timed_out = self.clock() >= deadline
@@ -1547,7 +1654,7 @@ class GitCapture:
                 }
                 old = blobs.get(record.oid) if record.oid else None
                 old_data = old.data if old is not None else None
-                old_fp = (len(old_data), hashlib.sha256(old_data).hexdigest()) if old_data is not None else None
+                old_fp = old.fingerprint if old is not None else None
                 if self.hook:
                     self.hook("before_guard", record.path)
                 if timed_out or self.clock() >= deadline or entry.reason == "timeout":
@@ -1571,7 +1678,10 @@ class GitCapture:
                 ):
                     fill.partial("changed_during_capture")
                 if "text_omitted" not in item:
-                    if entry.kind != "file" or change == "type_changed":
+                    if record.path in budget_dropped or (old is not None and old.budget_dropped):
+                        item["text_omitted"] = "budget"
+                        fill.output["truncated"] = True
+                    elif entry.kind != "file" or change == "type_changed":
                         item["text_omitted"] = "not_a_file"
                     else:
                         if change == "deleted" and old_data is not None:

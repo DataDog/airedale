@@ -19,7 +19,7 @@ import pytest
 
 from airedale import experiment as experiment_module
 from airedale import workspace_capture as capture
-from airedale.config.experiment import ScenarioConfig, WorkdirCaptureConfig, WorkdirConfig, WriteStep
+from airedale.config.experiment import RemoveStep, ScenarioConfig, WorkdirCaptureConfig, WorkdirConfig, WriteStep
 from airedale.types import HarnessResult
 
 if TYPE_CHECKING:
@@ -154,6 +154,19 @@ class TestCaptureSuccessPath:
         assert entry["size"] is entry["sha256"] is entry["binary"] is None
         assert ("copy",) in reads and ("excluded", "secret") not in reads
         assert "synthetic credential" not in json.dumps(workspace)
+
+    async def test_removed_setup_write_does_not_disable_capture(self, run_cell):
+        scenario = ScenarioConfig(
+            name="s1",
+            workdir=WorkdirConfig(
+                steps=(WriteStep(path="scratch/file", content="temporary"), RemoveStep(paths=("scratch",))),
+                capture=WorkdirCaptureConfig(),
+            ),
+        )
+        result = await run_cell(lambda cwd: WritingRunner(cwd), scenario=scenario)
+        workspace = result.rows[0]["output"]["workspace"]
+        assert workspace["status"] == "ok"
+        assert workspace["files"][0]["path"] == "result.txt"
 
     async def test_incomplete_operator_guard_still_runs(self, run_cell, capture_scenario, tmp_path):
         operator = tmp_path / "operator-codex"

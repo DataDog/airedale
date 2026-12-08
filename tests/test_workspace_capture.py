@@ -216,6 +216,25 @@ class TestFilesMode:
         finally:
             recorder.close()
 
+    async def test_files_mode_retained_content_is_bounded(self, tmp_path):
+        config = WorkdirCaptureConfig(max_bytes=1_000_000, max_file_bytes=1_000_000)
+        recorder = capture.FilesCapture(tmp_path, config, capture.CopyGuard(set(), set()), ())
+        try:
+            await recorder.baseline()
+            for i in range(6):
+                (tmp_path / f"f{i}").write_bytes(bytes([65 + i]) * 700_000)
+            entries, refused = await recorder._walk()
+            assert not refused
+            assert sum(len(entry.content or b"") for entry in entries.values()) <= (
+                config.max_bytes + 2 * capture.TEXT_INPUT_LIMIT
+            )
+            assert recorder.budget_dropped
+            result = await recorder.capture()
+            assert any(e.get("text_omitted") == "budget" for e in result["files"])
+            assert all(e["sha256"] is not None and e["size"] == 700_000 for e in result["files"])
+        finally:
+            recorder.close()
+
     async def test_files_mode_names_before_text(self, tmp_path):
         config = WorkdirCaptureConfig(max_bytes=4096, max_file_bytes=2000)
         recorder = capture.FilesCapture(tmp_path, config, capture.CopyGuard(set(), set()), ())
@@ -598,6 +617,59 @@ class TestPrivateGitDirectory:
         finally:
             private.close()
 
+    async def test_objects_are_written_only_to_private_storage(self, locations, git_repository, real_git):
+        _, workspace, clone, _, _ = locations
+        _, git = git_repository
+        data = b"private baseline object\n"
+        (workspace / "file").write_bytes(data)
+        oid = (
+            subprocess.run([real_git, "hash-object", "--stdin"], input=data, capture_output=True, check=True)
+            .stdout.decode()
+            .strip()
+        )
+        recorder = capture.GitCapture(workspace, clone, WorkdirCaptureConfig(), capture.CopyGuard(set(), set()), ())
+        try:
+            await recorder.baseline()
+            assert recorder.error is None and recorder.private is not None
+            private = recorder.private
+            assert not (capture.Path(private.objects) / oid[:2] / oid[2:]).exists()
+            assert (capture.Path(private.storage.path) / "git" / "objects" / oid[:2] / oid[2:]).is_file()
+            assert git("status", "--porcelain").stdout
+        finally:
+            recorder.close()
+
+    async def test_alternate_object_path_with_separator(self, locations, git_repository):
+        _, workspace, clone, _, _ = locations
+        private = await capture.PrivateGitDirectory.create(workspace, clone)
+        objects = capture.Path(private.objects)
+        alternate = objects.with_name('objects: "quoted"')
+        try:
+            objects.rename(alternate)
+            private.objects = str(alternate)
+            await private.command(("read-tree", private.tree))
+            assert b"file" in await private.command(("ls-files", "-z"))
+        finally:
+            alternate.rename(objects)
+            private.close()
+
+    async def test_symlink_object_store_refused_before_git(self, locations, git_repository):
+        _, workspace, clone, _, _ = locations
+        commands = []
+        private = await capture.PrivateGitDirectory.create(workspace, clone, hook=commands.append)
+        objects = capture.Path(private.objects)
+        saved = objects.with_name("saved-objects")
+        try:
+            objects.rename(saved)
+            objects.symlink_to(saved, target_is_directory=True)
+            commands.clear()
+            with pytest.raises(capture.CaptureError, match="git_failed"):
+                await private.command(("ls-files", "-z"))
+            assert not commands
+        finally:
+            objects.unlink(missing_ok=True)
+            saved.rename(objects)
+            private.close()
+
     async def test_missing_object_store_git_failed(self, locations, git_repository):
         _, workspace, clone, _, _ = locations
         commands = []
@@ -628,6 +700,73 @@ class TestPrivateGitDirectory:
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX process groups required")
 class TestGitBaseline:
+    async def test_index_copy_preserves_racy_timestamp(self, locations, git_repository):
+        _, workspace, clone, _, _ = locations
+        recorder = capture.GitCapture(workspace, clone, WorkdirCaptureConfig(), capture.CopyGuard(set(), set()), ())
+        try:
+            await recorder.baseline()
+            assert recorder.private is not None
+            storage = recorder.private.storage
+            baseline = capture.Path(storage.path) / "baseline.index"
+            before = baseline.stat()
+            capture._copy_private_index(storage)
+            copied = (capture.Path(storage.path) / "capture.index").stat()
+            assert copied.st_mtime_ns == before.st_mtime_ns
+            original = (workspace / "file").stat()
+            (workspace / "file").write_text("changed!\n")
+            os.utime(workspace / "file", ns=(original.st_atime_ns, original.st_mtime_ns))
+            os.utime(baseline, ns=(original.st_mtime_ns, original.st_mtime_ns))
+            result = await recorder.capture()
+            assert result["status"] == "ok"
+            assert result["files"][0]["path"] == "file"
+            assert "changed!" in result["files"][0]["patch"]
+        finally:
+            recorder.close()
+
+    async def test_git_mode_retained_buffers_are_bounded(self, locations, git_repository, monkeypatch):
+        _, workspace, clone, _, _ = locations
+        _, git = git_repository
+        for i in range(6):
+            (workspace / f"large{i}").write_bytes(bytes([65 + i]) * 700_000)
+        git("add", ".")
+        git("commit", "-qm", "large files")
+        fingerprint = capture.operator_fingerprint(workspace / "large5")
+        assert fingerprint is not None
+        guard = capture.CopyGuard({fingerprint}, set())
+        config = WorkdirCaptureConfig(max_bytes=1_000_000, max_file_bytes=1_000_000)
+        recorder = capture.GitCapture(workspace, clone, config, guard, ())
+        retained_new = []
+        original = guard.protect
+
+        def spy(record, entry, **kwargs):
+            retained_new.append(len(entry.content or b""))
+            return original(record, entry, **kwargs)
+
+        monkeypatch.setattr(guard, "protect", spy)
+        try:
+            await recorder.baseline()
+            for i in range(6):
+                (workspace / f"large{i}").write_bytes(bytes([97 + i]) * 700_000)
+            records, _ = await recorder._list_changes(recorder.clock() + 60)
+            blobs = await recorder._old_blobs(records, recorder.clock() + 60)
+            limit = config.max_bytes + 2 * capture.TEXT_INPUT_LIMIT
+            assert sum(len(blob.data or b"") for blob in blobs.values()) <= limit
+            assert any(blob.budget_dropped for blob in blobs.values())
+            result = await recorder.capture()
+            assert sum(retained_new) <= limit
+            entries = {entry["path"]: entry for entry in result["files"]}
+            assert "large5" in entries, (
+                result["status"],
+                result["reason"],
+                result["total_files"],
+                result["omitted_files"],
+            )
+            assert entries["large5"]["text_omitted"] == "credential_copy"
+            assert entries["large5"]["sha256"] is None
+            assert any(entry.get("text_omitted") == "budget" for entry in entries.values())
+        finally:
+            recorder.close()
+
     async def test_git_mode_setup_steps_not_reported(self, locations, git_repository):
         from airedale.config.experiment import RemoveStep, RestoreStep, WriteStep
         from airedale.workdir import WorkspaceManager
@@ -2778,6 +2917,26 @@ class TestCopyGuardRules:
         finally:
             reader.close()
 
+    @pytest.mark.parametrize("path", ["missing", "missing/child", "folder/missing"])
+    def test_absent_write_target_is_skipped(self, tmp_path, path):
+        (tmp_path / "folder").mkdir()
+        reader = WorkspaceReader(tmp_path)
+        try:
+            guard = capture.CopyGuard(set(), set())
+            guard.remember_write_target(reader, tmp_path, path)
+            assert not guard.write_targets
+        finally:
+            reader.close()
+
+    def test_dangling_write_target_guard_incomplete(self, tmp_path):
+        (tmp_path / "target").symlink_to("missing")
+        reader = WorkspaceReader(tmp_path)
+        try:
+            with pytest.raises(capture.CaptureError, match="guard_incomplete"):
+                capture.CopyGuard(set(), set()).remember_write_target(reader, tmp_path, "target")
+        finally:
+            reader.close()
+
     def test_unreadable_write_target_guard_incomplete(self, tmp_path, monkeypatch):
         from airedale.workspace_reader import Entry
 
@@ -2876,6 +3035,16 @@ class TestStorageLocation:
         with pytest.raises(capture.CaptureError, match="unsafe_storage"):
             capture.prepare_private_storage(tmp_path / "workspace", tmp_path / "clone")
         assert not list(target.iterdir())
+
+    def test_case_alias_into_refused_root(self, locations, monkeypatch):
+        _, workspace, clone, _, tmp = locations
+        alias = tmp.with_name(tmp.name.upper())
+        if not alias.exists():
+            pytest.skip("case-insensitive filesystem required")
+        monkeypatch.setenv("XDG_CACHE_HOME", str(alias / "not-created"))
+        with pytest.raises(capture.CaptureError, match="unsafe_storage"):
+            capture.prepare_private_storage(workspace, clone)
+        assert not (tmp / "not-created").exists()
 
     def test_cache_outside_ok(self, locations):
         _, workspace, clone, cache, _ = locations
