@@ -85,8 +85,8 @@ of that file.
   temporary directory of the system. The directory must belong to you, and it must
   have mode `0700`. If it does not, no file is written, and Airedale logs a fixed
   warning.
-- **When:** only for a run that failed and has raw text to keep. Airedale does not
-  delete the file. Remove it yourself when you no longer need it.
+- **When:** only for a failed run with raw text or captured workspace entries.
+  Airedale does not delete the file. Remove it yourself when you no longer need it.
 - **Windows:** raw-text reports are not written, and Airedale logs a fixed
   warning. Workspace capture is refused with no entries, so it does not try to
   write a workspace report.
@@ -517,7 +517,8 @@ entry has its path, change, kind, size, SHA-256, and binary flag. A git entry
 can have a complete `patch`; a files entry can have complete `content`.
 Otherwise `text_omitted` says why, such as `binary`, `too_large`, `too_slow`,
 `budget`, `timeout`, or `credential_copy`. A text is complete or absent, never
-cut. Names that are not valid UTF-8 are not listed. Deleted files have no new
+cut. To bound memory, `budget` can also omit text before the JSON limit is reached.
+Names that are not valid UTF-8 are not listed. Deleted files have no new
 size or hash. Tracked submodules are not captured.
 
 The baseline is taken after all setup steps, before the runner starts. Git mode
@@ -539,7 +540,8 @@ Capture runs on Linux and macOS with the required POSIX operations. On Windows
 or a platform without them, it returns `error` / `unsafe_platform`, with no
 entries and no workspace read. Git mode requires Git 2.32 or later and creates
 a private git directory in the user cache directory (`$XDG_CACHE_HOME`, or
-`~/.cache`). The private directory must be owned by the user and have mode
+`~/.cache` on Linux and `~/Library/Caches` on macOS). The private directory must
+be owned by the user and have mode
 `0700`; the cache must not be inside a workspace, the clone cache, or a
 temporary directory. An unsafe
 location gives `unsafe_storage`; an unsafe Git version or configuration gives
