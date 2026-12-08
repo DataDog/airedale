@@ -41,6 +41,7 @@ dev = [
 
 [project.scripts]
 airedale = "airedale.cli:main"
+airedale-env-launcher = "airedale.env_launcher:main"
 
 [project.urls]
 Homepage = "https://github.com/DataDog/airedale"

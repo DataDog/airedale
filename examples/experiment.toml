@@ -68,6 +68,12 @@ effort = "medium"
 # allowed_builtin_tools = ["Read", "Grep", "Glob"]
 # mcp_servers = ["apm"]
 
+# Optional agent environment rules. Each key falls back separately.
+# [defaults.env]
+# allow = ["PATH", "HOME", "ANTHROPIC_API_KEY", "OPENAI_API_KEY"]
+# deny = ["AWS_*"]
+# set = { TZ = "UTC" }
+
 # ---------------------------------------------------------------------------
 # Scenarios: named runtime environments for the model. They reference shared
 # skills / MCP servers by name.

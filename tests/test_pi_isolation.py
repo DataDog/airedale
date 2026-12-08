@@ -18,11 +18,14 @@ from __future__ import annotations
 import json
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
+from support.env_markers import GATEWAY_NAME, assert_hidden, seed
 
 from airedale.harness.pi import PiRunner, _make_private_agent_dir
+from airedale.mcp import McpServerSpec
 from airedale.skills import pi_skill_dirs
 from airedale.types import ModelSpec
 
@@ -142,6 +145,51 @@ def test_the_check_can_see_a_leak(world):
     seen = _rpc([_pi(), "--mode", "rpc", "--no-session", "--approve"], env, world["cwd"])
     assert {"user-cmd", "user-prompt", "skill:user-skill", "skill:ua", "proj-cmd"} <= set(seen["names"])
     assert (world["markers"] / "user-ext").exists()
+
+
+@needs_pi
+def test_shell_and_mcp_receive_filtered_environment(tmp_path, monkeypatch):
+    markers = seed(monkeypatch, "openai")
+    monkeypatch.setenv("PI_CODING_AGENT_DIR", str(tmp_path / "operator"))
+    record = tmp_path / "mcp-env.json"
+    server = McpServerSpec(
+        name="echo",
+        type="stdio",
+        command=sys.executable,
+        args=(str(Path(__file__).parent / "support" / "env_record_mcp.py"), str(record)),
+    )
+    runner = PiRunner(cwd=tmp_path, pi_command=[_pi()], mcp_servers=[server], gateway_api_key_env=GATEWAY_NAME)
+    agent_dir = _make_private_agent_dir(tmp_path)
+    try:
+        prompt = runner._write_agent_dir(agent_dir, model=MODEL, system_prompt="S", trace_headers={})
+        command = runner._command(model=MODEL, system_prompt_path=prompt, skill_dirs=[])
+        command[command.index("--mode") + 1] = "rpc"
+        env = runner._env(agent_dir, model=MODEL)
+        request = (
+            json.dumps(
+                {
+                    "id": "env",
+                    "type": "bash",
+                    "command": "env | cut -d= -f1; env | grep 'airedale-test-credential-' || true",
+                }
+            )
+            + "\n"
+        )
+        result = subprocess.run(
+            command, input=request, cwd=tmp_path, env=env, text=True, capture_output=True, timeout=60
+        )
+        responses = [json.loads(line) for line in result.stdout.splitlines() if line.startswith("{")]
+        [response] = [item for item in responses if item.get("id") == "env"]
+        if not response.get("success") and "unknown" in str(response.get("error", "")).lower():
+            pytest.skip("pi has no RPC bash command")
+        assert response["success"], result.stderr[-500:]
+        output = json.dumps(response.get("data"))
+        assert "PATH" in output
+        assert_hidden(output, markers)
+        mcp_record = json.loads(record.read_text().splitlines()[-1])
+        assert_hidden(mcp_record, markers)
+    finally:
+        shutil.rmtree(agent_dir, ignore_errors=True)
 
 
 def test_command_line_and_environment_cut_the_user_level(tmp_path):
