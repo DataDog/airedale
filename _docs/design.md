@@ -92,18 +92,20 @@ The neutral interface. The plan can rename these methods; their meaning is fixed
 
 ```python
 @dataclass(frozen=True)
-class Meta:                      # facts of one entry, bound to one object
-    kind: str                    # "file" | "directory" | "symlink" | "other"
-    identity: tuple[int, int]    # POSIX (st_dev, st_ino); NT (volume serial, file ID)
+class Meta:  # facts of one entry, bound to one object
+    kind: str  # "file" | "directory" | "symlink" | "other"
+    identity: tuple[int, int]  # POSIX (st_dev, st_ino); NT (volume serial, file ID)
     size: int
     mtime_ns: int
-    marker: tuple[int, ...]      # compared before and after a read
+    marker: tuple[int, ...]  # compared before and after a read
+
 
 class WorkspaceReader:
-    root: Directory              # an open directory; Directory.close() releases it
+    root: Directory  # an open directory; Directory.close() releases it
+
     def check_root(self) -> None: ...
-    def lookup(self, parent: Directory, name: str) -> Meta | None: ...   # None: no such name
-    def stat_at(self, parent: Directory, name: str) -> Meta: ...          # lookup, or refuse
+    def lookup(self, parent: Directory, name: str) -> Meta | None: ...  # None: no such name
+    def stat_at(self, parent: Directory, name: str) -> Meta: ...  # lookup, or refuse
     def listing(self, directory: Directory) -> list[Listed]: ...
     def stat_listed(self, directory: Directory, listed: Listed) -> Meta: ...
     def open_directory_at(self, parent: Directory, name: str, before: Meta) -> Directory: ...
@@ -231,7 +233,12 @@ The NT backend checks each name before any system call, as the POSIX backend doe
 
 The reason is `changed_during_capture`, as for the POSIX set (`workspace_reader.py:69-72`). Reason: no new output reason is necessary, and the schema stays the same.
 
-8.3 short-name forms are not refused. Reason: the reader opens only long names. In files mode they come from a listing. In git mode they come from Git, whose names come from long-name listings and from the tree. Inferred: NTFS keeps long and short names unique in one directory, so one name opens at most one object. In files mode, the listing identity check also catches a mismatch.
+8.3 short-name forms are not refused.
+
+- Files mode opens only long names from a listing, and the listing identity check catches a mismatch.
+- Git mode can get a short name. Git's own listings give long names, but a path of the Git tree, and of the private index that comes from it, can be any string. On a volume with 8.3 names, such a path can be the short name of another entry, for example `SENSIT~1` for `sensitive_data`. The reader then opens that entry and reports it under the short-name path, which an exclusion of `sensitive_data` does not match. A process with the restore privilege can also give an entry any free 8.3 name with `SetFileShortName`.
+- Reason that the decision stays: such a path needs a crafted repository tree (the README requires trusted repositories) or the restore privilege. A process that can do either can also copy the bytes of an excluded path to a captured path, on each platform. Exclusions choose what the capture reports. They are not a boundary against the evaluated repository or the agent. The README will state this (see "Documentation").
+- Inferred: NTFS keeps long and short names unique in one directory, so one name opens at most one object. A `test-windows` test checks it (see "Assumptions and risks").
 
 ### Concurrent-change marker
 
@@ -243,7 +250,7 @@ Decision: three checks replace POSIX `st_ctime_ns` (`workspace_reader.py:207-215
 
 `CreationTime` is not used, because writes do not change it. Delete sharing stays allowed, so a rename or a delete during the read works as on POSIX. The bytes still come from the opened object.
 
-Writable mapped views: a mapped view can stay after its file and section handles are closed. Microsoft's FastFAT sample refuses an open that denies write sharing while a writable user mapping exists (`MmDoesFileHaveUserWritableReferences`). Inferred: NTFS does the same. A `test-windows` test checks it (see "Assumptions and risks").
+Writable mapped views: a mapped view can stay after its file and section handles are closed. Microsoft's FastFAT sample refuses an open that denies write sharing while a writable user mapping exists (`MmDoesFileHaveUserWritableReferences`). Inferred: NTFS does the same. A `test-windows` test checks it. If NTFS accepts the open, the work stops and returns to design (see "Assumptions and risks").
 
 ### NTSTATUS classification
 
@@ -316,7 +323,7 @@ Rules:
 
 - Static path check: the rules of the root static check. A path that fails (for example a home directory on a network share) gives `guard_incomplete`. Reason: the first release supports local disks only.
 - Open by NT path: access `FILE_READ_DATA`, `FILE_READ_ATTRIBUTES`, `SYNCHRONIZE`; share read and delete; `FILE_OPEN`; options `FILE_NON_DIRECTORY_FILE`, `FILE_OPEN_NO_RECALL`, `FILE_SYNCHRONOUS_IO_NONALERT`, `FILE_SEQUENTIAL_ONLY`. There is no `FILE_OPEN_REPARSE_POINT`, so a link is followed, as `os.open` follows it on POSIX (`workspace_capture.py:191`).
-- Checks on the handle, the counterpart of `O_NONBLOCK` and `S_ISREG` (`:191-194`): `FileFsDeviceInformation` gives the device type disk; `FileAttributeTagInformation` gives no directory, no reparse, no offline or recall attribute; `EndOfFile` is at most `FINGERPRINT_LIMIT`. A failed check gives `guard_incomplete`. Reason: a link to a directory, a device or a pipe fails closed, as a FIFO fails on POSIX (`TestCopyGuardRules.test_operator_fifo_refused_without_blocking`).
+- Checks on the handle, the counterpart of `O_NONBLOCK` and `S_ISREG` (`:191-194`): `FileFsDeviceInformation` gives the device type disk and the `FILE_REMOTE_DEVICE` flag clear, the same test as the root probe; `FileAttributeTagInformation` gives no directory, no reparse, no offline or recall attribute; `EndOfFile` is at most `FINGERPRINT_LIMIT`. A failed check gives `guard_incomplete`. Reasons: a link to a directory, a device or a pipe fails closed, as a FIFO fails on POSIX (`TestCopyGuardRules.test_operator_fifo_refused_without_blocking`). The static path check sees only the given path, and a followed link can reach a network share, so the handle must show a local disk.
 - Read: a C runtime descriptor in binary mode, then the marker of "Concurrent-change marker" before and after the read. A difference gives `guard_incomplete`.
 - A missing file and a dangling link keep their POSIX results: `None`, and `guard_incomplete` (`:204-211`).
 
@@ -360,15 +367,20 @@ Rules:
 - `PatchWorker._start` passes, on Windows, only the names of `WINDOWS_REQUIRED_NAMES` (`SYSTEMROOT`, `WINDIR`, `SYSTEMDRIVE`, `COMSPEC`, `PATHEXT`) that `os.environ` has, with their values. POSIX keeps `env={}`. Reasons: a Windows program can need `SYSTEMROOT` to start (Python `subprocess` documentation, see "Current behavior"); these names hold no secrets, so the worker stays isolated; the repository already uses this set for agent processes (`src/airedale/agent_env.py:45`, `src/airedale/harness/claude.py:299`).
 - `run_git_process` keeps the environment that its caller gives. `PrivateGitDirectory` gives the operator environment without `GIT_*` names (`workspace_capture.py:1047`), which has these names.
 - `run_git_process` and `PatchWorker._start` put the child in a `WindowsJob` (`KILL_ON_JOB_CLOSE`) directly after the spawn. Reason: Git for Windows `cmd\git.exe` and a virtual environment `python.exe` can start the real program as a child. `TerminateProcess` on the first process does not stop that child.
-- `stop_child` on Windows: `job.terminate()`, or `transport.kill()` when there is no job. Then the same drain and exit wait, with `CHILD_STOP_LIMIT_SECONDS`. Then `job.close()`. The normal end of `run_git_process` and `PatchWorker.close` also call `job.close()`. The POSIX path does not change (`workspace_capture.py:488-509`). Reason for no `taskkill` fallback: job creation fails only under unusual policies, and the drain limit already bounds the wait.
+- `stop_child` on Windows, while the child still runs, uses the sequence of `_stop_process_tree_windows` (`src/airedale/harness/pi.py:1331-1373`):
+  1. With a job: `job.terminate()`.
+  2. With no job, or when `job.terminate()` fails: `taskkill /PID <pid> /T /F`, started from `%SystemRoot%\System32\taskkill.exe` with no standard input or output. The wait is at most `CHILD_STOP_LIMIT_SECONDS`, and a `taskkill` that does not end in that time is killed. Without `SYSTEMROOT`, this step is skipped.
+  3. When the child still runs: `transport.kill()`.
+- Then the same drain and exit wait as on POSIX, with `CHILD_STOP_LIMIT_SECONDS`, then `job.close()`. The normal end of `run_git_process` and `PatchWorker.close` also call `job.close()`. The POSIX path does not change (`workspace_capture.py:488-509`).
+- Reasons: without the job, `transport.kill()` stops only the launcher (`cmd\git.exe`, a virtual environment `python.exe`). The real program can keep running and write objects into the private storage while `close()` removes it. `taskkill /T` stops the tree through the launcher, which waits for its child (inferred). An absolute path does not depend on the executable search order. Capture does not change `harness/pi.py`, because that helper works on `asyncio.subprocess.Process` and capture uses `asyncio.SubprocessTransport`.
 - `start_new_session=True` stays. The Python `subprocess` documentation lists it as POSIX only. Inferred from the CPython Windows code: it is not used there. The Windows child tests show it.
-- Not covered: a grandchild that starts before the job assignment is not in the job. The `windows_job.py` docstring states the same window for pi.
+- Not covered: a grandchild that starts before the job assignment is not in the job. The `windows_job.py` docstring states the same window for pi. With no job, `taskkill /T` finds children through their parent, so it does not find a child whose launcher has already exited (the `_stop_process_tree_windows` docstring states the same limit).
 
 ### Exclusions, Git mode and files mode
 
 - Exclusions keep their rules: `excluded` with ASCII case folding (`workspace_capture.py:114-118`) and Git pathspecs `:(exclude,icase,literal)` (`:121-124`). Files mode never opens an excluded name. Non-ASCII case variants are not matched, as on macOS today (`TestExclusionRules.test_non_ascii_variant_not_matched`). Only `codex_fingerprint` reads the Codex home, through the reader.
 - Files mode. Names come from the listing. `.git` parts are skipped with ASCII case folding. A `.git.` or `.git ` name fails the name rules and is refused. The 8.3 form of `.git` never comes from a listing.
-- Git mode. Git proposes candidates. The reader confirms each one from the root handle, so Git is not proof of safety (`git-worktree` and `git-config` documentation: Git settings do not replace handle checks).
+- Git mode. Git proposes candidates. The reader confirms each one from the root handle, so Git is not proof of safety (`git-worktree` and `git-config` documentation: Git settings do not replace handle checks). A tracked path can be an 8.3 alias of an excluded entry (see "Unsafe Windows names").
 - Git settings. `_preflight` reads the `_SNAPSHOT_KEYS` values (`:1002-1011`) with the operator environment, which does not set `GIT_CONFIG_NOSYSTEM` (`:1114-1123`, `:1047`). So a Git for Windows system value such as `core.autocrlf=true` goes into the snapshot and into the private `git/config`. `core.ignorecase`, `core.symlinks` and `core.filemode` come in the same way. End-of-line conversion still stays off: the private `info/attributes` unsets `text`, `eol`, `crlf`, `working-tree-encoding`, `ident` and `filter` (`:1136`), and `_check_attributes` checks that before the baseline (`:1159-1169`). `GIT_CONFIG_NOSYSTEM=1` is set only in the private environment (`:1189`). There it keeps system-scope entries out of the private commands, so that the `git config --list --show-scope -z` check of `_checked_command` sees only the local snapshot entries (`:1231-1246`).
 - On Windows, the private configuration also sets `core.longpaths=true`, and the snapshot check expects it. Reason: without it, Git for Windows cannot open paths longer than 260 characters and can skip them with no error code, while the reader has no length limit.
 - A linked worktree's `.git` file is read by Git in `_preflight`, with the operator environment, and never by the reader. Git does not list it.
@@ -377,7 +389,7 @@ Rules:
 
 ### Documentation
 
-- `README.md`, workspace capture section: capture runs on Linux, macOS and Windows (local NTFS, build 17763 or later). It lists the Windows refusals and their reasons, the storage location and its access rules, the deny-write read, the refusal of unsafe names and case-sensitive subdirectories, and that alternate data streams are not captured.
+- `README.md`, workspace capture section: capture runs on Linux, macOS and Windows (local NTFS, build 17763 or later). It lists the Windows refusals and their reasons, the storage location and its access rules, the deny-write read, the refusal of unsafe names and case-sensitive subdirectories, that alternate data streams are not captured, and that an exclusion matches names, so a tracked 8.3 alias path of an excluded entry is not excluded.
 - `README.md`, private reports: on Windows, a failed run with capture entries reports `not_written`.
 - `README.md`, Windows support: capture uses the real Windows API and `test-windows` tests it.
 - `AGENTS.md`, capture bullet: the same facts in short form.
@@ -439,19 +451,22 @@ Edge cases:
 - `advapi32` SDDL calls for the security descriptor. Rejected: a second error domain and string parsing of SDDL short names. Byte layouts let Linux unit tests check the policy.
 - Pin the private storage with a handle that denies delete sharing. Rejected: it is stronger than POSIX and depends on the share mode that Windows uses when Git renames its lock files. If that assumption is wrong, each git-mode capture fails.
 - The full parent environment for the patch worker on Windows. Rejected: the worker gets workspace bytes, and the POSIX design keeps it without an environment. Only the names that Windows needs to start a program are added.
-- A `taskkill` fallback in `stop_child`. Rejected: see "Child processes on Windows".
+- `transport.kill()` alone when there is no job. Rejected: it stops only the launcher (see "Child processes on Windows").
+- Refuse capture when the job cannot be made. Rejected: `taskkill /T` stops the tree in that case, and a rare Windows policy would then make each capture fail.
+- Refuse 8.3 alias names in git mode, or check the long name of each opened entry. Rejected for the first release: a name rule cannot see a short name set with `SetFileShortName`, a long-name check adds a query to each open, and neither one stops a process that copies excluded bytes (see "Unsafe Windows names").
 
 ## 5. Assumptions and risks
 
 - Assumption: on the NTFS volume of `windows-latest`, the five "Handle facts" queries succeed on handles with `FILE_READ_ATTRIBUTES` and `SYNCHRONIZE`. Source: these are base classes of NTFS, and Microsoft documents `FILE_READ_ATTRIBUTES` for `FileBasicInformation`. Check: the root probe in each `test-windows` capture test, and the probe criterion below. If false: each capture gives `unsafe_platform` on CI, whatever the status (also `STATUS_ACCESS_DENIED`), and the `test-windows` criteria fail. There is no further fallback class. The Implementer stops and sends the class, the status and the build to the Delivery Lead.
 - Assumption: on `windows-latest`, `FileCaseSensitiveInformation` succeeds on a local NTFS directory and gives the flag clear. Source: the feature exists on NTFS from build 17134 (Microsoft WSL "Case sensitivity" page). Check: the root probe, and the case-flag criterion below. If false (for example `STATUS_NOT_SUPPORTED`): capture stays `unsafe_platform` on that runner, because a failed query is never read as "flag clear". The `test-windows` criteria fail. The Implementer stops and sends the status and the build to the Delivery Lead. A rule that accepts a failed query needs a new design decision.
-- Assumption: NTFS refuses an open that denies write sharing while a writable user mapping exists. Source: Microsoft's FastFAT sample and the `MmDoesFileHaveUserWritableReferences` page; NTFS is inferred. Check: a `test-windows` test maps a file for write, closes the file and section handles, keeps the view, and captures. If false: a process of the same user that writes through a mapped view during the read and does not change the time stamps can give a torn read. The design does not change; the README states this limit.
+- Assumption: NTFS refuses an open that denies write sharing while a writable user mapping exists. Source: Microsoft's FastFAT sample and the `MmDoesFileHaveUserWritableReferences` page; NTFS is inferred. Check: a `test-windows` test maps a file for write, closes the file and section handles, keeps the view, and captures. If false: a process of the same user that writes through a mapped view during the read and does not change the time stamps can give a torn read, and the mapped-view criterion cannot pass. The work stops and returns to design for another consistency check. Delivery waits for that decision.
 - Assumption: the `FileId` of a listing record equals the `IndexNumber` of `FileInternalInformation` on NTFS. Check: each positive read test. If false: each read fails closed, and CI shows it.
 - Assumption: `EaSize` of a listing record has the reparse tag when the reparse attribute is set. Check: the kind tests for junctions and symbolic links. If false: only the kind label changes (`other` in place of `symlink`). No bytes are read in either case.
+- Assumption: NTFS refuses a long name that equals the short name of another entry in the same directory. Check: the name-uniqueness criterion below. If false: one name can open two objects, and the work stops and returns to design.
 - Assumption: a relative open needs no specific access on the `RootDirectory` handle. Check: each relative open in `test-windows`. If false: the relative opens fail closed (`changed_during_capture`, `unsafe_storage`), and the plan adds `FILE_TRAVERSE` to the directory handles.
 - Assumption: the `windows-latest` runner can make symbolic links, junctions and volume mount points (the runner user is an administrator). Check: these tests fail, and do not skip, when `GITHUB_ACTIONS` is `true`.
 - Risk: a wrong `argtypes` value or structure layout can crash the process (access violation) in place of an exception. Mitigation: each function has `argtypes` and `restype`, a unit test checks each layout, the PR review has a checklist for the ABI, and `test-windows` runs each call.
-- Risk: a grandchild of a Git or patch worker launcher can start before the job assignment and stay alive after a stop. The stop still ends within `CHILD_STOP_LIMIT_SECONDS` and logs the fixed warning. This is the window that pi already accepts.
+- Risk: a grandchild of a Git or patch worker launcher can start before the job assignment and stay alive after a stop. With no job, a child of a launcher that has already exited is not found by `taskkill`. The stop still ends within its time limits and logs the fixed warning. These are the limits that pi already accepts.
 - Risk: a process of the same user can change the private storage during the run, as on POSIX. The check of the private configuration before each Git command stays the guard. This is not a regression.
 - Risk: a blocking call (oplock break, slow disk) can make capture exceed 60 seconds, as on POSIX.
 - Risk: on Windows, a failed run loses its capture entries, because the private report is not written (`private_report.py:46-48`). The metadata says `not_written`.
@@ -484,8 +499,10 @@ Each criterion has a tag for its check type: `[unit]` runs in the Linux `test` j
 20. `[test-windows]` Time out a fake Git (a Python script started with the required Windows names, which starts a grandchild and sleeps), and run the patch worker tests (start, stop, cancel, frame limit, isolation) → expect both processes of the fake Git to end within the stop limit, and an isolation test that sees only required Windows names, with `SYSTEMROOT` among them.
 21. `[test-windows]` Count the process handles before and after 20 files-mode captures of a tree with files, directories, links, refused names and a held write handle → expect the same count. Reason for files mode only: child processes and the event loop make their own handles.
 22. `[test-windows]` Fingerprint an operator file with CRLF line ends → expect the same fingerprint as for the same bytes on POSIX.
-23. `[checks]` Run `ruff`, `pyright`, and `pyright --pythonplatform Windows src/airedale/nt_files.py` → expect no error.
-24. `[docs]` Read `README.md` and `AGENTS.md` → expect the facts listed in "Documentation".
-25. `[review]` The Adversarial Reviewer challenges this design, and Romain approves it, before the plan step.
-26. `[review]` The PR review checks: `argtypes` and `restype` for each function; each buffer alive across its call; each handle closed on each path; no `OBJ_INHERIT`; `FILE_OPEN_REPARSE_POINT` and one name on each relative open; the access, share and option values of each open equal to this design; the status table equal to this design; no raw status or path in outputs and logs; a POSIX diff that is only mechanical.
-27. `[review]` The Reviewer's PR readiness report uses a `test-windows` run on the PR head commit in which each `[test-windows]` criterion passed and did not skip. The only allowed skip is the `fsutil` case of the case-flag criterion.
+23. `[test-windows]` Force `WindowsJob.attach` to return `None`, then time out a fake Git (a Python script started with the required Windows names, which starts a grandchild and sleeps) → expect `taskkill` from `%SystemRoot%\System32` to run, both processes to end within the stop limits, and no "did not stop" warning.
+24. `[test-windows]` Make a directory `sensitive_data` in the temporary directory, read its short name with `GetShortPathNameW`, then create a long name equal to that short name in the same directory → expect `STATUS_OBJECT_NAME_COLLISION`. If the volume makes no 8.3 names, `GetShortPathNameW` gives the long name, the test records that fact, and no alias can exist there.
+25. `[checks]` Run `ruff`, `pyright`, and `pyright --pythonplatform Windows src/airedale/nt_files.py` → expect no error.
+26. `[docs]` Read `README.md` and `AGENTS.md` → expect the facts listed in "Documentation".
+27. `[review]` The Adversarial Reviewer challenges this design, and Romain approves it, before the plan step.
+28. `[review]` The PR review checks: `argtypes` and `restype` for each function; each buffer alive across its call; each handle closed on each path; no `OBJ_INHERIT`; `FILE_OPEN_REPARSE_POINT` and one name on each relative open; the access, share and option values of each open equal to this design; the status table equal to this design; no raw status or path in outputs and logs; a POSIX diff that is only mechanical.
+29. `[review]` The Reviewer's PR readiness report uses a `test-windows` run on the PR head commit in which each `[test-windows]` criterion passed and did not skip. The only allowed skip is the `fsutil` case of the case-flag criterion.
