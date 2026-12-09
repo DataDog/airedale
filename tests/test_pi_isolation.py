@@ -16,9 +16,13 @@ installed.
 from __future__ import annotations
 
 import json
+import secrets
+import select
 import shutil
+import socket
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -56,6 +60,170 @@ needs_pi = pytest.mark.skipif(_pi_or_none() is None, reason="needs node and a pi
 def _write(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(text)
+
+
+def _last_record(path: Path):
+    try:
+        text = path.read_text(encoding="utf-8")
+        if not text.endswith("\n"):
+            return None
+        return json.loads(text.splitlines()[-1])
+    except (FileNotFoundError, IndexError, UnicodeDecodeError, json.JSONDecodeError):
+        return None
+
+
+class _StubControl:
+    def __init__(self) -> None:
+        self.listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.listener.bind(("127.0.0.1", 0))
+        self.listener.listen()
+        self.listener.setblocking(False)
+        self.token = secrets.token_hex(16)
+        self.reply = secrets.token_hex(16)
+        host, port = self.listener.getsockname()
+        self.argument = f"{host}:{port}:{self.token}:{self.reply}"
+        self.pending: dict[socket.socket, bytes] = {}
+        self.connection: socket.socket | None = None
+
+    def poll(self, *, reply: bool = True) -> None:
+        while True:
+            try:
+                conn, _ = self.listener.accept()
+            except BlockingIOError:
+                break
+            conn.setblocking(False)
+            self.pending[conn] = b""
+        for conn in list(self.pending):
+            try:
+                data = conn.recv(1024)
+            except BlockingIOError:
+                continue
+            except OSError:
+                data = b""
+            value = self.pending[conn] + data
+            if not data or len(value) > len(self.token) + 1:
+                del self.pending[conn]
+                conn.close()
+            elif value.endswith(b"\n"):
+                del self.pending[conn]
+                if value == (self.token + "\n").encode() and self.connection is None:
+                    self.connection = conn
+                    if reply:
+                        conn.sendall((self.reply + "\n").encode())
+                else:
+                    conn.close()
+            else:
+                self.pending[conn] = value
+
+    def stop(self, timeout: float = 5) -> str:
+        self.poll(reply=False)
+        self.listener.close()
+        for conn in self.pending:
+            conn.close()
+        self.pending.clear()
+        conn = self.connection
+        if conn is None:
+            return "not connected"
+        try:
+            ready, _, _ = select.select([conn], [], [], 0)
+            if ready and not conn.recv(1024):
+                return "exited with pi"
+            conn.shutdown(socket.SHUT_WR)
+            ready, _, _ = select.select([conn], [], [], timeout)
+            if ready and not conn.recv(1024):
+                return "stopped by the test"
+            return "still running"
+        except OSError:
+            return "exited with pi"
+        finally:
+            conn.close()
+
+
+def _wait_for_control(control: _StubControl, timeout: float = 5) -> None:
+    deadline = time.monotonic() + timeout
+    while control.connection is None and time.monotonic() < deadline:
+        control.poll()
+        time.sleep(0.01)
+    assert control.connection is not None
+
+
+@pytest.mark.parametrize(
+    ("content", "expected"),
+    [
+        (None, None),
+        ("", None),
+        ('{"a":1}', None),
+        ("bad\n", None),
+        ('{"a":1}\n', {"a": 1}),
+        ('{"a":1}\n{"a":2}\n', {"a": 2}),
+    ],
+)
+def test_record_reader_last_complete_line(tmp_path, content, expected):
+    path = tmp_path / "record"
+    if content is not None:
+        path.write_text(content)
+    assert _last_record(path) == expected
+
+
+def _stub_process(record: Path, control: _StubControl, *args: str) -> subprocess.Popen:
+    stub = Path(__file__).parent / "support" / "env_record_mcp.py"
+    return subprocess.Popen([sys.executable, str(stub), str(record), "--control", control.argument, *args])
+
+
+def test_stub_control_stops_a_slow_start(tmp_path):
+    control = _StubControl()
+    record = tmp_path / "record"
+    process = _stub_process(record, control, "--sleep-before-record", "30")
+    try:
+        _wait_for_control(control)
+        assert control.stop() == "stopped by the test"
+        assert process.wait(timeout=5) == 0
+        assert not record.exists()
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait()
+
+
+def test_stub_control_late_stub_ends(tmp_path):
+    control = _StubControl()
+    record = tmp_path / "record"
+    assert control.stop() == "not connected"
+    process = _stub_process(record, control, "--sleep-before-ready", "1")
+    try:
+        assert process.wait(timeout=5) == 0
+        assert not record.exists()
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait()
+
+
+@pytest.mark.parametrize("echo", [True, False], ids=["echo", "silent"])
+def test_stub_control_port_in_use(tmp_path, echo):
+    control = _StubControl()
+    address = control.listener.getsockname()
+    assert control.stop() == "not connected"
+    record = tmp_path / "record"
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+        listener.bind(address)
+        listener.listen()
+        listener.settimeout(5)
+        process = _stub_process(record, control)
+        try:
+            conn, _ = listener.accept()
+            with conn:
+                conn.settimeout(5)
+                token = conn.recv(1024)
+                assert token == (control.token + "\n").encode()
+                if echo:
+                    conn.sendall(token)
+                assert process.wait(timeout=10) == 0
+                assert not record.exists()
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait()
 
 
 @pytest.fixture
