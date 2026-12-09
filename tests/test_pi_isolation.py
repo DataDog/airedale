@@ -15,10 +15,13 @@ installed.
 
 from __future__ import annotations
 
+import contextlib
 import json
+import os
 import secrets
 import select
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -34,6 +37,9 @@ from airedale.skills import pi_skill_dirs
 from airedale.types import ModelSpec
 
 MODEL = ModelSpec.parse("openai/gpt-5.5")
+WAIT_TIMEOUT = 30
+EXIT_TIMEOUT = 30
+STUB_TIMEOUT = 5
 
 EXTENSION = """
 import { writeFileSync } from "node:fs";
@@ -180,6 +186,8 @@ def test_stub_control_stops_a_slow_start(tmp_path):
         assert process.wait(timeout=5) == 0
         assert not record.exists()
     finally:
+        if control.listener.fileno() != -1:
+            control.stop()
         if process.poll() is None:
             process.kill()
             process.wait()
@@ -214,7 +222,11 @@ def test_stub_control_port_in_use(tmp_path, echo):
             conn, _ = listener.accept()
             with conn:
                 conn.settimeout(5)
-                token = conn.recv(1024)
+                token = b""
+                while not token.endswith(b"\n"):
+                    chunk = conn.recv(1024)
+                    assert chunk
+                    token += chunk
                 assert token == (control.token + "\n").encode()
                 if echo:
                     conn.sendall(token)
@@ -315,19 +327,51 @@ def test_the_check_can_see_a_leak(world):
     assert (world["markers"] / "user-ext").exists()
 
 
-@needs_pi
-def test_shell_and_mcp_receive_filtered_environment(tmp_path, monkeypatch):
+def _stdout_records(path: Path) -> list[dict]:
+    text = path.read_text(encoding="utf-8", errors="replace")
+    lines = text.split("\n")[:-1]
+    records = []
+    for line in lines:
+        try:
+            item = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(item, dict):
+            records.append(item)
+    return records
+
+
+def _run_environment_test(tmp_path, monkeypatch, *, before_record: str, before_ready: str = "0", forced: bool = False):
     markers = seed(monkeypatch, "openai")
     monkeypatch.setenv("PI_CODING_AGENT_DIR", str(tmp_path / "operator"))
     record = tmp_path / "mcp-env.json"
+    control = _StubControl()
     server = McpServerSpec(
         name="echo",
         type="stdio",
         command=sys.executable,
-        args=(str(Path(__file__).parent / "support" / "env_record_mcp.py"), str(record)),
+        args=(
+            str(Path(__file__).parent / "support" / "env_record_mcp.py"),
+            str(record),
+            "--control",
+            control.argument,
+            "--sleep-before-record",
+            before_record,
+            "--sleep-before-ready",
+            before_ready,
+        ),
     )
     runner = PiRunner(cwd=tmp_path, pi_command=[_pi()], mcp_servers=[server], gateway_api_key_env=GATEWAY_NAME)
     agent_dir = _make_private_agent_dir(tmp_path)
+    process = None
+    stub_state = "not connected"
+    reason = ""
+    killed = False
+    connected = False
+    started = time.monotonic()
+    io_dir = tmp_path / "pi-io"
+    io_dir.mkdir()
+    stdout_path, stderr_path = io_dir / "stdout", io_dir / "stderr"
     try:
         prompt = runner._write_agent_dir(agent_dir, model=MODEL, system_prompt="S", trace_headers={})
         command = runner._command(model=MODEL, system_prompt_path=prompt, skill_dirs=[])
@@ -343,21 +387,117 @@ def test_shell_and_mcp_receive_filtered_environment(tmp_path, monkeypatch):
             )
             + "\n"
         )
-        result = subprocess.run(
-            command, input=request, cwd=tmp_path, env=env, text=True, capture_output=True, timeout=60
-        )
-        responses = [json.loads(line) for line in result.stdout.splitlines() if line.startswith("{")]
-        [response] = [item for item in responses if item.get("id") == "env"]
-        if not response.get("success") and "unknown" in str(response.get("error", "")).lower():
-            pytest.skip("pi has no RPC bash command")
-        assert response["success"], result.stderr[-500:]
-        output = json.dumps(response.get("data"))
-        assert "PATH" in output
-        assert_hidden(output, markers)
-        mcp_record = json.loads(record.read_text().splitlines()[-1])
-        assert_hidden(mcp_record, markers)
+        with stdout_path.open("w", encoding="utf-8") as stdout, stderr_path.open("w", encoding="utf-8") as stderr:
+            try:
+                process = subprocess.Popen(
+                    command, stdin=subprocess.PIPE, stdout=stdout, stderr=stderr, cwd=tmp_path, env=env, text=True
+                )
+                assert process.stdin is not None
+                try:
+                    process.stdin.write(request)
+                    process.stdin.flush()
+                except BrokenPipeError:
+                    reason = "pi closed stdin before the request"
+                deadline = time.monotonic() + WAIT_TIMEOUT
+                while not reason:
+                    control.poll()
+                    responses = [
+                        r for r in _stdout_records(stdout_path) if r.get("type") == "response" and r.get("id") == "env"
+                    ]
+                    response = responses[-1] if responses else None
+                    if forced and control.connection is not None:
+                        connected = True
+                        process.send_signal(signal.SIGSTOP)
+                        break
+                    if response is not None and (not response.get("success") or _last_record(record) is not None):
+                        break
+                    if process.poll() is not None:
+                        reason = "pi exited before the response and record were ready"
+                        break
+                    if time.monotonic() >= deadline:
+                        reason = f"response or complete record missing after {WAIT_TIMEOUT} s"
+                        break
+                    time.sleep(0.01)
+            finally:
+                if process is not None:
+                    if process.stdin is not None:
+                        with contextlib.suppress(BrokenPipeError):
+                            process.stdin.close()
+                    try:
+                        process.wait(timeout=EXIT_TIMEOUT)
+                    except subprocess.TimeoutExpired:
+                        process.kill()
+                        process.wait()
+                        killed = True
+                        reason = f"pi did not exit within {EXIT_TIMEOUT} s after the stdin close; killed"
     finally:
-        shutil.rmtree(agent_dir, ignore_errors=True)
+        try:
+            stub_state = control.stop(STUB_TIMEOUT)
+        finally:
+            shutil.rmtree(agent_dir, ignore_errors=True)
+    records = _stdout_records(stdout_path)
+    responses = [r for r in records if r.get("type") == "response" and r.get("id") == "env"]
+    response = responses[-1] if responses else None
+    mcp_record = _last_record(record)
+    failed = bool(
+        reason
+        or stub_state == "still running"
+        or process is None
+        or process.returncode != 0
+        or response is None
+        or not response.get("success")
+        or mcp_record is None
+    )
+    version = "unknown"
+    if failed:
+        with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+            version = subprocess.run([_pi(), "--version"], text=True, capture_output=True, timeout=10).stdout.strip()
+    state = (
+        "absent"
+        if not record.exists()
+        else f"size={record.stat().st_size}, newline={record.read_bytes().endswith(bytes([10]))}"
+    )
+    diagnostics = (
+        f"{reason}; elapsed={time.monotonic() - started:.2f}s; wait bound={WAIT_TIMEOUT}s; "
+        f"pi exit={process.returncode if process is not None else 'not started'}; pi version={version}; "
+        f"stderr={stderr_path.read_text(encoding='utf-8', errors='replace')[-2000:]}; "
+        f"record={state}; stub={stub_state}; stdout kinds={[(r.get('type'), r.get('id')) for r in records]}"
+    )
+    return response, mcp_record, diagnostics, stub_state, killed, connected, markers, failed
+
+
+@needs_pi
+@pytest.mark.parametrize("before_record", ["0", "1.5"], ids=["fast-start", "slow-start"])
+def test_shell_and_mcp_receive_filtered_environment(tmp_path, monkeypatch, before_record):
+    response, mcp_record, diagnostics, stub_state, killed, _, markers, failed = _run_environment_test(
+        tmp_path, monkeypatch, before_record=before_record
+    )
+    assert not killed and stub_state != "still running", diagnostics
+    if response is not None and not response.get("success") and "unknown" in str(response.get("error", "")).lower():
+        pytest.skip("pi has no RPC bash command")
+    assert not failed, diagnostics
+    assert response is not None and response.get("success"), diagnostics
+    assert mcp_record is not None, diagnostics
+    output = json.dumps(response.get("data"))
+    assert "PATH" in output
+    assert_hidden(output, markers)
+    assert_hidden(mcp_record, markers)
+
+
+@needs_pi
+@pytest.mark.skipif(os.name == "nt", reason="SIGSTOP is not available on Windows")
+@pytest.mark.parametrize("before_ready", ["0", "1"], ids=["ready-now", "ready-late"])
+def test_forced_shutdown_stops_the_stub(tmp_path, monkeypatch, before_ready):
+    monkeypatch.setattr(sys.modules[__name__], "EXIT_TIMEOUT", 1)
+    _, mcp_record, diagnostics, stub_state, killed, connected, _, _ = _run_environment_test(
+        tmp_path, monkeypatch, before_record="30", before_ready=before_ready, forced=True
+    )
+    assert connected, diagnostics
+    assert killed, diagnostics
+    assert "pi did not exit within 1 s after the stdin close; killed" in diagnostics
+    assert stub_state == "stopped by the test", diagnostics
+    assert mcp_record is None, diagnostics
+    assert not (tmp_path / "mcp-env.json").exists()
 
 
 def test_command_line_and_environment_cut_the_user_level(tmp_path):
