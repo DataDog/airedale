@@ -431,6 +431,19 @@ localhost. Reachability is probed through the MCP protocol itself with a
 | `headers` | table | Static HTTP headers (http transport only) |
 | `tool_names` | list of strings | Allow-list of MCP tools; empty = all tools |
 
+**MCP server startup.** For Codex runs, Airedale marks each scenario MCP server
+as required (`required = true`), so Codex waits for each server to start before
+the first model request. The Codex default startup timeout is 30 seconds for
+each startup step (start, `initialize`, `tools/list`). It is not a limit on the
+total wait. If a server does not start, the run fails before the model gets the
+task. As for other runner errors, the experiment row and the `--fail-fast` error
+show only the type and the place of the error (for example
+`InternalRpcError at client.py:<line>`); the error that the runner raises in the
+process, and the `agent` span of the run, keep the Codex message with the server
+name. If `timeout_seconds` ends the run first, the run fails with a run timeout,
+which does not name the server. Claude runs also wait for their MCP servers
+(15 seconds) and fail if a server does not connect.
+
 #### Task fields (`[tasks.<id>]`)
 
 Each task is its own table keyed by a stable task **id** (`[tasks.ssi_overview]`).

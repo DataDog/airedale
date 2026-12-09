@@ -16,6 +16,7 @@ from pathlib import Path
 
 import pytest
 from openai_codex import AsyncCodex, Sandbox
+from openai_codex.errors import CodexError
 from support.env_markers import GATEWAY_NAME, assert_hidden, seed
 
 from airedale.harness.codex import CodexRunner
@@ -166,6 +167,7 @@ def run_binary(
     max_turns=None,
     effort=None,
     mcp=False,
+    mcp_args: tuple[str, ...] | None = None,
     model="gpt-5.5",
     sandbox="read-only",
     network_access=False,
@@ -180,7 +182,9 @@ def run_binary(
                 name="echo",
                 type="stdio",
                 command=sys.executable,
-                args=(str(Path(__file__).parent / "support" / "codex_fake_mcp.py"),),
+                args=mcp_args
+                if mcp_args is not None
+                else (str(Path(__file__).parent / "support" / "codex_fake_mcp.py"),),
             )
         ]
     if env_record is not None:
@@ -229,6 +233,24 @@ def test_declared_tools_match_report(tmp_path, fake_responses, allowed, mcp):
         names.add("shell")
     assert names == set(runner._effective_builtin_tools())
     assert "request_user_input" not in names
+
+
+def test_slow_mcp_server_reaches_first_request(tmp_path, fake_responses):
+    server = Path(__file__).parent / "support" / "codex_fake_mcp.py"
+    runner, _ = run_binary(
+        tmp_path, fake_responses, allowed=[], mcp=True, mcp_args=(str(server), "--startup-delay", "2.5")
+    )
+    tools = fake_responses[0].requests[0]["tools"]
+    names = {tool.get("name", tool.get("type")) for tool in tools}
+    assert names == set(runner._effective_builtin_tools())
+    assert "tool_search" in names
+
+
+def test_broken_mcp_server_fails_before_model_request(tmp_path, fake_responses):
+    with pytest.raises(CodexError, match="required MCP servers failed to initialize") as error:
+        run_binary(tmp_path, fake_responses, allowed=[], mcp=True, mcp_args=("-c", "raise SystemExit(3)"))
+    assert "echo" in str(error.value)
+    assert fake_responses[0].requests == []
 
 
 def test_empty_list_declares_only_unremovable(tmp_path, fake_responses):

@@ -2,6 +2,9 @@
 #
 # This product includes software developed at Datadog (https://www.datadoghq.com/) Copyright 2026-present Datadog, Inc.
 
+import argparse
+import time
+
 from mcp.server.fastmcp import FastMCP
 
 server = FastMCP("echo")
@@ -13,4 +16,8 @@ def echo(text: str) -> str:
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--startup-delay", type=float, default=0)
+    args = parser.parse_args()
+    time.sleep(args.startup_delay)
     server.run()
