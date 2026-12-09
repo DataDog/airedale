@@ -39,6 +39,7 @@ from airedale.harness.codex import (
     codex_tool_plan,
     read_codex_turn,
 )
+from airedale.mcp import McpServerSpec
 from airedale.types import ModelSpec
 
 ENGINE_CASES = [
@@ -599,6 +600,17 @@ class TestCodexToolPlan:
         assert fake_codex.start_kwargs["approval_mode"] == ApprovalMode.deny_all
         assert fake_codex.thread.turn_kwargs["approval_mode"] == ApprovalMode.deny_all
         assert len(fake_codex.config.config_overrides) == 7
+        assert not any(".required=" in override for override in fake_codex.config.config_overrides)
+
+    def test_run_requires_scenario_mcp_server(self, fake_codex, tmp_path):
+        fake_codex.handle.events = [_completed()]
+        runner = CodexRunner(
+            cwd=tmp_path,
+            mcp_servers=[McpServerSpec(name="echo", command="python")],
+            codex_factory=fake_codex.factory,
+        )
+        _run_fake(runner)
+        assert "mcp_servers.echo.required=true" in fake_codex.config.config_overrides
 
 
 class TestCodexEnv:

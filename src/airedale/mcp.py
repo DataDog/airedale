@@ -133,7 +133,7 @@ class McpServerSpec:
         raise ValueError(f"MCP server {self.name!r} has unsupported type (expected 'stdio' or 'http')")
 
     def to_codex_config_overrides(self, trace_headers: Mapping[str, str]) -> list[str]:
-        """Render this spec as Codex CLI config override strings."""
+        """Render Codex overrides that require the server to start."""
         key_prefix = _toml_key_path("mcp_servers", self.name)
         overrides: list[str] = []
         if self.type == "http":
@@ -141,6 +141,7 @@ class McpServerSpec:
             headers = self.merged_headers(trace_headers)
             if headers:
                 overrides.append(f"{key_prefix}.http_headers={_toml_value(headers)}")
+            overrides.append(f"{key_prefix}.required=true")
             return overrides
         if self.type == "stdio":
             overrides.append(f"{key_prefix}.command={_toml_value(self.command)}")
@@ -148,6 +149,7 @@ class McpServerSpec:
                 overrides.append(f"{key_prefix}.args={_toml_value(list(self.args))}")
             if self.env:
                 overrides.append(f"{key_prefix}.env={_toml_value(dict(self.env))}")
+            overrides.append(f"{key_prefix}.required=true")
             return overrides
         raise ValueError(f"MCP server {self.name!r} has unsupported type (expected 'stdio' or 'http')")
 

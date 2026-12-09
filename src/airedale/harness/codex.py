@@ -30,7 +30,9 @@ The scenario ``codex_sandbox`` selects the Codex sandbox (default
 ``workspace-write`` sandbox (see ``codex_sandbox_plan``).
 
 MCP servers are wired through ``CodexConfig(config_overrides=...)`` rendered by
-``McpServerSpec.to_codex_config_overrides``; distributed-tracing headers from
+``McpServerSpec.to_codex_config_overrides``. Each scenario server is required:
+Codex waits for it and refuses to create the thread if it does not start.
+Distributed-tracing headers from
 ``current_trace_headers()`` are merged into the per-server ``http_headers``
 override so MCP-side spans link back to the experiment span (HTTP transport
 only; stdio servers cannot receive per-request headers).
