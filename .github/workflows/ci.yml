@@ -106,6 +106,3 @@ jobs:
 
       - name: Run tests
         run: uv run pytest -rs
-
-      - name: Check workspace capture refusal
-        run: uv run pytest tests/test_experiment_capture.py::TestWindowsRefusal -v
