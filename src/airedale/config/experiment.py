@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import json
 import math
 import re
 from dataclasses import dataclass, field
@@ -147,6 +148,89 @@ WorkdirStep = RestoreStep | RemoveStep | WriteStep
 
 
 @dataclass(frozen=True)
+class WorkdirCaptureConfig:
+    """Limits for opt-in workspace capture."""
+
+    max_bytes: int = 262144
+    max_files: int = 200
+    max_file_bytes: int = 65536
+    exclude: tuple[str, ...] = ()
+
+
+CAPTURE_STATUSES = ("ok", "partial", "error")
+CAPTURE_REASONS = (
+    "unsafe_platform",
+    "unsafe_storage",
+    "baseline_failed",
+    "guard_incomplete",
+    "git_unsafe",
+    "git_failed",
+    "changed_during_capture",
+    "unreadable_paths",
+    "timeout",
+    "internal_error",
+)
+CAPTURE_TEXT_OMISSIONS = (
+    "binary",
+    "not_utf8",
+    "too_large",
+    "too_slow",
+    "budget",
+    "timeout",
+    "credential_copy",
+    "changed_during_capture",
+    "unreadable",
+    "no_text_change",
+    "control_name",
+    "deleted",
+    "not_a_file",
+)
+
+
+def capture_envelope(
+    capture: WorkdirCaptureConfig,
+    *,
+    mode: str,
+    status: str,
+    reason: str | None,
+    truncated: bool,
+    total_files: int,
+    omitted_files: int,
+) -> dict[str, Any]:
+    """Build the fixed fields of a workspace capture."""
+    return {
+        "schema_version": 1,
+        "mode": mode,
+        "status": status,
+        "reason": reason,
+        "truncated": truncated,
+        "total_files": total_files,
+        "omitted_files": omitted_files,
+        "limits": {
+            "max_bytes": capture.max_bytes,
+            "max_files": capture.max_files,
+            "max_file_bytes": capture.max_file_bytes,
+            "exclude": list(capture.exclude),
+        },
+    }
+
+
+def capture_envelope_bound(capture: WorkdirCaptureConfig) -> int:
+    """Return the reserved serialized size of an empty capture."""
+    envelope = capture_envelope(
+        capture,
+        mode="files",
+        status=max(CAPTURE_STATUSES, key=len),
+        reason=max(CAPTURE_REASONS, key=len),
+        truncated=False,
+        total_files=10**20 - 1,
+        omitted_files=10**20 - 1,
+    )
+    envelope["files"] = []
+    return len(json.dumps(envelope, ensure_ascii=True))
+
+
+@dataclass(frozen=True)
 class WorkdirConfig:
     """Scenario working-directory configuration.
 
@@ -158,6 +242,7 @@ class WorkdirConfig:
     repo: str | None = None
     ref: str | None = None
     steps: tuple[WorkdirStep, ...] = ()
+    capture: WorkdirCaptureConfig | None = None
 
 
 @dataclass(frozen=True)
@@ -303,7 +388,7 @@ _DEFAULTS_KEYS = {
     "codex_sandbox",
     "codex_network_access",
 }
-_WORKDIR_KEYS = {"repo", "ref", "steps"}
+_WORKDIR_KEYS = {"repo", "ref", "steps", "capture"}
 _RESTORE_STEP_KEYS = {"op", "from", "paths"}
 _REMOVE_STEP_KEYS = {"op", "paths"}
 _WRITE_STEP_KEYS = {"op", "path", "content", "source"}
@@ -414,6 +499,56 @@ def _parse_workdir_step(name: str, index: int, raw: Any, *, config_dir: Path, ha
     raise ConfigError(f"{where} has unknown op '{op}' (expected 'restore', 'remove', or 'write')")
 
 
+def _parse_capture(raw: Any, *, where: str) -> WorkdirCaptureConfig | None:
+    if raw is None or raw is False:
+        return None
+    if raw is True:
+        raw = {}
+    if not isinstance(raw, dict):
+        raise ConfigError(f"{where} 'capture' must be a boolean or table")
+    unknown = set(raw) - {"max_bytes", "max_files", "max_file_bytes", "exclude"}
+    if unknown:
+        raise ConfigError(f"{where} 'capture' has unknown keys: {', '.join(sorted(unknown))}")
+
+    def limit(key: str, default: int, minimum: int, maximum: int) -> int:
+        value = raw.get(key, default)
+        if isinstance(value, bool) or not isinstance(value, int) or not minimum <= value <= maximum:
+            raise ConfigError(f"{where} 'capture.{key}' must be an integer from {minimum} to {maximum}")
+        return value
+
+    max_bytes = limit("max_bytes", 262144, 4096, 2000000)
+    max_files = limit("max_files", 200, 1, 10000)
+    max_file_bytes = limit("max_file_bytes", 65536, 1, max_bytes)
+    raw_exclude = raw.get("exclude", [])
+    if not isinstance(raw_exclude, list) or len(raw_exclude) > 64:
+        raise ConfigError(f"{where} 'capture.exclude' must be a list of at most 64 paths")
+    exclude: list[str] = []
+    for item in raw_exclude:
+        if not isinstance(item, str):
+            raise ConfigError(f"{where} 'capture.exclude' entries must be paths")
+        path = item.removeprefix("./").removesuffix("/")
+        if (
+            not path
+            or path.startswith("/")
+            or "\\" in path
+            or "\0" in path
+            or any(part in ("", ".", "..") for part in path.split("/"))
+            or Path(path).is_absolute()
+        ):
+            raise ConfigError(f"{where} 'capture.exclude' contains an invalid path")
+        try:
+            path_bytes = path.encode("utf-8")
+        except UnicodeEncodeError:
+            raise ConfigError(f"{where} 'capture.exclude' contains an invalid path") from None
+        if len(path_bytes) > 255:
+            raise ConfigError(f"{where} 'capture.exclude' path exceeds 255 bytes")
+        exclude.append(path)
+    capture = WorkdirCaptureConfig(max_bytes, max_files, max_file_bytes, tuple(exclude))
+    if capture_envelope_bound(capture) > max_bytes:
+        raise ConfigError(f"{where} 'capture.exclude' exceeds the capture byte limit")
+    return capture
+
+
 def _parse_workdir(name: str, raw: Any, *, config_dir: Path) -> WorkdirConfig:
     """Parse and validate a scenario (or defaults) ``workdir`` block."""
     where = f"Scenario '{name}' workdir"
@@ -450,7 +585,8 @@ def _parse_workdir(name: str, raw: Any, *, config_dir: Path) -> WorkdirConfig:
         for index, step in enumerate(raw_steps)
     )
 
-    return WorkdirConfig(repo=repo, ref=ref, steps=steps)
+    capture = _parse_capture(raw.get("capture"), where=where)
+    return WorkdirConfig(repo=repo, ref=ref, steps=steps, capture=capture)
 
 
 def _parse_mcp_server(name: str, config: dict[str, Any]) -> McpServerConfig:
@@ -626,6 +762,17 @@ def _parse_scenario(
     # Scenario workdir wins entirely over the [defaults] workdir (no merge).
     workdir_raw = config["workdir"] if "workdir" in config else defaults.get("workdir")
     workdir = _parse_workdir(name, workdir_raw, config_dir=config_dir) if workdir_raw is not None else None
+    if workdir is not None and workdir.capture is not None:
+        from airedale.skills import _derive_skill_name
+
+        paths = (
+            *workdir.capture.exclude,
+            ".dd-ai-devx-codex-home",
+            *(f".claude/skills/{_derive_skill_name(Path(skill).name)}" for skill in skills),
+        )
+        pathspec_bytes = sum(len(f":(exclude,icase,literal){path}".encode()) for path in paths)
+        if pathspec_bytes > 16384:
+            raise ConfigError(f"{where} workdir capture exclusion pathspecs exceed 16 KiB")
 
     codex_sandbox = _parse_codex_sandbox(
         config["codex_sandbox"]

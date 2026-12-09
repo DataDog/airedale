@@ -41,6 +41,120 @@ criteria = ["Defines X correctly"]
 """
 
 
+class TestWorkdirCapture:
+    @staticmethod
+    def parse(tmp_path, value):
+        from airedale.config.experiment import _parse_workdir
+
+        return _parse_workdir("test", {"capture": value}, config_dir=tmp_path).capture
+
+    def test_capture_true_defaults(self, tmp_path):
+        from airedale.config.experiment import WorkdirCaptureConfig
+
+        assert self.parse(tmp_path, True) == WorkdirCaptureConfig()
+        assert self.parse(tmp_path, {}) == WorkdirCaptureConfig()
+
+    def test_capture_false_and_absent(self, tmp_path):
+        assert self.parse(tmp_path, False) is None
+        assert load_experiment(write_toml(tmp_path, MINIMAL)).scenarios[0].workdir is None
+
+    def test_capture_table(self, tmp_path):
+        from airedale.config.experiment import WorkdirCaptureConfig
+
+        assert self.parse(
+            tmp_path,
+            {"max_bytes": 4096, "max_files": 3, "max_file_bytes": 100, "exclude": ["./node_modules/"]},
+        ) == WorkdirCaptureConfig(4096, 3, 100, ("node_modules",))
+
+    @pytest.mark.parametrize(
+        "value",
+        [
+            "true",
+            {"unknown": 1},
+            {"max_bytes": 4095},
+            {"max_bytes": 2000001},
+            {"max_files": 0},
+            {"max_files": 10001},
+            {"max_file_bytes": 0},
+            {"max_file_bytes": 262145},
+            {"max_files": True},
+            {"exclude": "dist"},
+        ],
+    )
+    def test_capture_ranges(self, tmp_path, value):
+        with pytest.raises(ConfigError):
+            self.parse(tmp_path, value)
+
+    @pytest.mark.parametrize("path", ["", ".", "./", "/abs", "a/../b", "a//b", "a/./b", "foo\\bar", "a\0b"])
+    def test_exclude_refused(self, tmp_path, path):
+        with pytest.raises(ConfigError):
+            self.parse(tmp_path, {"exclude": [path]})
+
+    def test_exclude_too_many(self, tmp_path):
+        with pytest.raises(ConfigError, match="64"):
+            self.parse(tmp_path, {"exclude": ["x"] * 65})
+
+    def test_exclude_entry_too_long(self, tmp_path):
+        with pytest.raises(ConfigError, match="255"):
+            self.parse(tmp_path, {"exclude": ["é" * 128]})
+
+    def test_envelope_bound_uses_longest_codes(self, tmp_path):
+        import json
+
+        from airedale.config.experiment import WorkdirCaptureConfig, capture_envelope, capture_envelope_bound
+
+        paths = tuple(["é" * 127] * 4 + ["é" * 81, "x" * 252])
+        config = WorkdirCaptureConfig(4096, 200, 1, paths)
+        short = capture_envelope(
+            config,
+            mode="files",
+            status="partial",
+            reason="unreadable_paths",
+            truncated=False,
+            total_files=10**20 - 1,
+            omitted_files=10**20 - 1,
+        )
+        short["files"] = []
+        assert len(json.dumps(short, ensure_ascii=True)) <= 4096 < capture_envelope_bound(config)
+        with pytest.raises(ConfigError, match="byte limit"):
+            self.parse(tmp_path, {"max_bytes": 4096, "max_file_bytes": 1, "exclude": list(paths)})
+
+    def test_pathspecs_too_long(self, tmp_path):
+        skills = {f"s{i}": str(tmp_path / ("x" * 240 + str(i))) for i in range(1000)}
+        from airedale.config.experiment import _parse_scenario
+
+        with pytest.raises(ConfigError, match="16 KiB"):
+            _parse_scenario(
+                "test", {"workdir": {"capture": True}, "skills": list(skills)}, {}, skills, {}, config_dir=tmp_path
+            )
+
+    @pytest.mark.parametrize("key,low,high", [("max_bytes", 4096, 2000000), ("max_files", 1, 10000)])
+    def test_capture_range_endpoints(self, tmp_path, key, low, high):
+        for value in (low, high):
+            settings = {key: value}
+            if key == "max_bytes":
+                settings["max_file_bytes"] = 1
+            assert self.parse(tmp_path, settings) is not None
+
+    def test_max_file_bytes_above_max_bytes(self, tmp_path):
+        with pytest.raises(ConfigError):
+            self.parse(tmp_path, {"max_bytes": 4096, "max_file_bytes": 4097})
+        assert self.parse(tmp_path, {"max_bytes": 4096, "max_file_bytes": 4096}) is not None
+
+    def test_exclude_normalized(self, tmp_path):
+        capture = self.parse(tmp_path, {"exclude": ["./node_modules/"]})
+        assert capture is not None
+        assert capture.exclude == ("node_modules",)
+
+    def test_defaults_workdir_replaced(self, tmp_path):
+        config = MINIMAL.replace(
+            '[scenarios.default]\ndescription = "Default scenario"',
+            "[defaults.workdir]\ncapture = true\n\n[scenarios.default.workdir]\ncapture = false",
+        )
+        workdir = load_experiment(write_toml(tmp_path, config)).scenarios[0].workdir
+        assert workdir is not None and workdir.capture is None
+
+
 class TestAgentEnv:
     def test_scenario_accepts_positional_env(self):
         env = EnvConfig(deny=("AWS_*",))

@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import logging
 import signal
 import sys
 import time
@@ -30,7 +31,7 @@ from ddtrace.llmobs import LLMObs
 from airedale import dataset as dataset_module
 from airedale.agent_env import find_launcher
 from airedale.config import ConfigError
-from airedale.config.experiment import HARNESS_NATIVE
+from airedale.config.experiment import HARNESS_NATIVE, WriteStep
 from airedale.harness import (
     check_cell_for_codex,
     check_scenario_for_pi,
@@ -38,6 +39,8 @@ from airedale.harness import (
     mcp_system_prompt,
     runner_engine,
 )
+from airedale.harness.codex import CodexRunner
+from airedale.harness.pi import _operator_agent_dir
 from airedale.mcp import McpServerSpec, managed_servers
 from airedale.observability import enable_llmobs
 from airedale.progress import ProgressReporter
@@ -47,12 +50,28 @@ from airedale.scoring.decisions import DECISIONS_MODEL, DecisionsRubricEvaluator
 from airedale.summary import ExperimentSummary, print_summary
 from airedale.types import ModelSpec, slugify
 from airedale.workdir import WorkspaceManager
+from airedale.workspace_capture import (
+    CaptureError,
+    CopyGuard,
+    FilesCapture,
+    GitCapture,
+    error_capture,
+    excluded,
+    exclusion_entries,
+    match_form,
+    metadata_summary,
+    write_failed_run_report,
+)
 
 if TYPE_CHECKING:
+    from pathlib import Path
     from types import FrameType
 
-    from airedale.config.experiment import ExperimentConfig, ScenarioConfig, TaskConfig
+    from airedale.config.experiment import ExperimentConfig, ScenarioConfig, TaskConfig, WorkdirConfig
     from airedale.config.gateway import GatewayConfig
+    from airedale.workspace_reader import WorkspaceReader
+
+logger = logging.getLogger(__name__)
 
 
 class ExperimentTaskError(RuntimeError):
@@ -343,6 +362,28 @@ async def run_experiments(
     return summaries
 
 
+def _prepare_capture_guard(
+    reader: WorkspaceReader, cwd: Path, workdir: WorkdirConfig, exclusions: tuple[str, ...]
+) -> CopyGuard:
+    guard = CopyGuard.baseline(CodexRunner._operator_codex_home(), _operator_agent_dir())
+    normalized_exclusions = tuple(match_form(path, platform=sys.platform, precompose=True) for path in exclusions)
+    for step in workdir.steps:
+        if not isinstance(step, WriteStep):
+            continue
+        try:
+            target = (cwd / step.path).resolve().relative_to(cwd.resolve()).as_posix()
+        except (OSError, ValueError) as exc:
+            raise CaptureError("guard_incomplete") from exc
+        normalized = match_form(target, platform=sys.platform, precompose=True)
+        if excluded(target, exclusions, files_mode=workdir.repo is None) or excluded(
+            normalized, normalized_exclusions, files_mode=workdir.repo is None
+        ):
+            guard.write_targets.add(target)
+            continue
+        guard.remember_write_target(reader, cwd, step.path)
+    return guard
+
+
 async def _run_cell(
     cell: tuple[ModelSpec, ScenarioConfig, TaskConfig],
     *,
@@ -376,41 +417,129 @@ async def _run_cell(
 
     async def _task_body(input_data: dict[str, Any]) -> dict[str, Any]:
         await progress.message(f"running {model.label} / {scenario.name} / {task.id}")
-        async with workspace_manager.workspace(scenario.workdir) as cwd:
-            runner = create_runner(model, scenario=scenario, gateway=gateway, cwd=str(cwd))
-            started = time.monotonic()
-            deadline = asyncio.timeout(timeout_seconds)
-            result = None
+        workdir = scenario.workdir
+        capture_config = workdir.capture if workdir is not None else None
+        async with workspace_manager.workspace(workdir) as cwd:
+            recorder: FilesCapture | GitCapture | None = None
+            capture_result: dict[str, Any] | None = None
+            mode = "git" if workdir is not None and workdir.repo is not None else "files"
             try:
-                async with deadline:
-                    result = await runner.run(
-                        model=model,
-                        system_prompt=system_prompt,
-                        user_prompt=str(input_data.get("prompt") or ""),
-                        prompt_version=scenario.name,
-                        harness=scenario.name,
-                        progress=progress.message,
-                    )
-            except Exception:
-                if not deadline.expired():
-                    raise
+                if capture_config is not None and workdir is not None:
+                    try:
+                        exclusions = exclusion_entries(
+                            runner_engine(model, scenario), scenario.skills, capture_config.exclude
+                        )
+                        guard = CopyGuard(set(), set())
+
+                        def prepare_guard(reader: WorkspaceReader) -> CopyGuard:
+                            return _prepare_capture_guard(reader, cwd, workdir, exclusions)
+
+                        if mode == "git":
+                            assert workspace_manager._cache_root is not None
+                            recorder = GitCapture(
+                                cwd,
+                                workspace_manager._cache_root,
+                                capture_config,
+                                guard,
+                                exclusions,
+                                prepare_guard=prepare_guard,
+                            )
+                        else:
+                            recorder = FilesCapture(cwd, capture_config, guard, exclusions, prepare_guard=prepare_guard)
+                        await recorder.baseline()
+                    except Exception:
+                        capture_result = error_capture(capture_config, mode, "baseline_failed")
+
+                result = None
+                run_error: Exception | None = None
+                try:
+                    runner = create_runner(model, scenario=scenario, gateway=gateway, cwd=str(cwd))
+                    started = time.monotonic()
+                    deadline = asyncio.timeout(timeout_seconds)
+                    try:
+                        async with deadline:
+                            result = await runner.run(
+                                model=model,
+                                system_prompt=system_prompt,
+                                user_prompt=str(input_data.get("prompt") or ""),
+                                prompt_version=scenario.name,
+                                harness=scenario.name,
+                                progress=progress.message,
+                            )
+                    except Exception as error:
+                        if not deadline.expired():
+                            run_error = error
+                    finally:
+                        report = getattr(runner, "agent_env_report", None)
+                        if report is not None and LLMObs.enabled:
+                            if capture_config is None:
+                                LLMObs.annotate(
+                                    metadata={
+                                        "agent_env": {"passed": list(report.passed), "removed": list(report.removed)}
+                                    }
+                                )
+                            else:
+                                try:
+                                    LLMObs.annotate(
+                                        metadata={
+                                            "agent_env": {
+                                                "passed": list(report.passed),
+                                                "removed": list(report.removed),
+                                            }
+                                        }
+                                    )
+                                except Exception:
+                                    logger.warning("Agent environment metadata could not be annotated")
+                    if deadline.expired():
+                        assert timeout_seconds is not None
+                        elapsed = time.monotonic() - started
+                        stats.timeouts += 1
+                        await progress.message(
+                            f"timed out after {timeout_seconds:g}s (runner elapsed {elapsed:.1f}s): "
+                            f"{model.label} / {scenario.name} / {task.id}"
+                        )
+                        run_error = RunTimeoutError(timeout_seconds, elapsed)
+                except Exception as error:
+                    run_error = error
+
+                if capture_config is not None:
+                    if capture_result is None:
+                        try:
+                            assert recorder is not None
+                            capture_result = await recorder.capture()
+                        except Exception:
+                            capture_result = error_capture(capture_config, mode, "internal_error")
+                    report = None
+                    if run_error is not None:
+                        try:
+                            report = write_failed_run_report(capture_result)
+                        except Exception:
+                            logger.warning("Workspace capture report could not be written")
+                            report = "not_written" if capture_result.get("files") else "none"
+                    if LLMObs.enabled:
+                        try:
+                            summary = metadata_summary(capture_result, run_failed=run_error is not None, report=report)
+                            LLMObs.annotate(metadata={"workspace_capture": summary})
+                        except Exception:
+                            logger.warning("Workspace capture metadata could not be annotated")
+                    if result is not None:
+                        result.workspace = capture_result
+                if run_error is not None:
+                    raise run_error
+                assert result is not None
             finally:
-                report = getattr(runner, "agent_env_report", None)
-                if report is not None and LLMObs.enabled:
-                    LLMObs.annotate(
-                        metadata={"agent_env": {"passed": list(report.passed), "removed": list(report.removed)}}
-                    )
-            if deadline.expired():
-                assert timeout_seconds is not None
-                elapsed = time.monotonic() - started
-                stats.timeouts += 1
-                await progress.message(
-                    f"timed out after {timeout_seconds:g}s (runner elapsed {elapsed:.1f}s): "
-                    f"{model.label} / {scenario.name} / {task.id}"
-                )
-                raise RunTimeoutError(timeout_seconds, elapsed)
-            assert result is not None
-        _annotate_experiment_usage(result, scenario=scenario.name, model=model.label, task=task.id)
+                if recorder is not None:
+                    try:
+                        recorder.close()
+                    except Exception:
+                        logger.warning("Workspace capture cleanup failed")
+        if capture_config is None:
+            _annotate_experiment_usage(result, scenario=scenario.name, model=model.label, task=task.id)
+        else:
+            try:
+                _annotate_experiment_usage(result, scenario=scenario.name, model=model.label, task=task.id)
+            except Exception:
+                logger.warning("Run usage metadata could not be annotated")
         return result.to_output_data()
 
     async def experiment_task(input_data: dict[str, Any], config: dict[str, Any] | None = None) -> dict[str, Any]:

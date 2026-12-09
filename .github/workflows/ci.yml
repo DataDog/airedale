@@ -77,7 +77,7 @@ jobs:
         run: uv sync --locked --prerelease=allow
 
       - name: Run tests
-        run: uv run pytest
+        run: uv run pytest -rs
 
   test-windows:
     name: test-windows (py3.13)
@@ -105,4 +105,4 @@ jobs:
         run: uv sync --locked --prerelease=allow
 
       - name: Run tests
-        run: uv run pytest
+        run: uv run pytest -rs

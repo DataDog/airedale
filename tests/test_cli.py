@@ -159,6 +159,13 @@ def test_main_passes_run_timeout(tmp_path, monkeypatch):
 
 
 class TestMainDryRun:
+    def test_cli_invalid_capture_exit_2(self, tmp_path):
+        config = write_experiment_toml(tmp_path)
+        config.write_text(
+            config.read_text().replace("[scenarios.default]", "[scenarios.default]\nworkdir = { capture = 1 }")
+        )
+        assert main([str(config), "--dry-run"]) == 2
+
     def test_rejects_inherit_and_gateway_key_in_set(self, tmp_path, capsys):
         config = write_experiment_toml(tmp_path)
         original = config.read_text()

@@ -255,12 +255,16 @@ class HarnessResult:
     usage: UsageMetrics = field(default_factory=UsageMetrics)
     tool_calls: list[dict[str, Any]] = field(default_factory=list)
     harness: str = ""
+    workspace: dict[str, Any] | None = None
 
     def to_output_data(self) -> dict[str, Any]:
         """Return JSON-serializable output for LLMObs Experiments."""
-        return {
+        output = {
             "answer": self.answer,
             "usage": self.usage.to_llmobs_metrics(),
             "tool_calls": self.tool_calls,
             "harness": self.harness,
         }
+        if self.workspace is not None:
+            output["workspace"] = self.workspace
+        return output

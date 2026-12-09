@@ -22,7 +22,12 @@ import pytest
 
 def pytest_report_header(config: pytest.Config) -> str:
     """Show the text encoding: in UTF-8 mode the helper tests cannot tell strict UTF-8 from a locale fallback."""
-    return f"encoding: locale.getpreferredencoding(False)={locale.getpreferredencoding(False)}, sys.flags.utf8_mode={sys.flags.utf8_mode}"
+    encoding = f"encoding: locale.getpreferredencoding(False)={locale.getpreferredencoding(False)}, sys.flags.utf8_mode={sys.flags.utf8_mode}"
+    try:
+        version = subprocess.run(["git", "--version"], capture_output=True, text=True, check=True).stdout.strip()
+    except (OSError, subprocess.CalledProcessError):
+        version = "git version unavailable"
+    return f"{encoding}\n{version}"
 
 
 @pytest.fixture(autouse=True)
@@ -384,13 +389,18 @@ def run_cell(ddtrace_experiment, monkeypatch, tmp_path):
     from airedale.workdir import WorkspaceManager
 
     async def run(
-        make_runner: Any, *, fail_fast: bool = False, runs: int = 1, timeout_seconds: float | None = None
+        make_runner: Any,
+        *,
+        fail_fast: bool = False,
+        runs: int = 1,
+        timeout_seconds: float | None = None,
+        scenario: ScenarioConfig | None = None,
     ) -> Any:
         monkeypatch.setattr(
             experiment_module, "create_runner", lambda model, *, scenario, gateway, cwd: make_runner(Path(cwd))
         )
         model = ModelSpec.parse("anthropic/claude-3-haiku-20240307")
-        scenario = ScenarioConfig(name="s1")  # (No workdir: an empty temporary directory for each attempt.)
+        scenario = scenario or ScenarioConfig(name="s1")
         task = TaskConfig(id="t1", prompt="Q", criteria=("c",))
         config = ExperimentConfig(project="p", models=(model.label,), scenarios=(scenario,), tasks=(task,))
         async with WorkspaceManager(config_dir=tmp_path) as workspace_manager:

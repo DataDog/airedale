@@ -78,14 +78,18 @@ of that file.
   "Claude runs" below.
 
 - **File name:** `pi-run-<time>-<id>.log` for a pi run, `claude-run-<time>-<id>.log`
-  for a Claude run. The file has mode `0600`.
+  for a Claude run. When workspace capture is on, a failed run with captured
+  entries also writes `workspace-run-<time>-<id>.json`. Each file has mode `0600`.
+  The workspace report can contain source code and other workspace data.
 - **Directory:** `$AIREDALE_OUTPUT_DIR` if it is set, else `airedale-<uid>` in the
   temporary directory of the system. The directory must belong to you, and it must
   have mode `0700`. If it does not, no file is written, and Airedale logs a fixed
   warning.
-- **When:** only for a run that failed and has raw text to keep. Airedale does not
-  delete the file. Remove it yourself when you no longer need it.
-- **Windows:** no file is written, and Airedale logs a fixed warning.
+- **When:** only for a failed run with raw text or captured workspace entries.
+  Airedale does not delete the file. Remove it yourself when you no longer need it.
+- **Windows:** raw-text reports are not written, and Airedale logs a fixed
+  warning. Workspace capture is refused with no entries, so it does not try to
+  write a workspace report.
 - **Claude runs:** the error that the run raises in the process still has raw
   text, and so do the native `ddtrace` Claude spans (child spans). Romain
   accepted this. The `ddtrace` experiment records (the experiment span, the row,
@@ -455,6 +459,7 @@ workspace**, so file mutations never leak between repetitions.
 [scenarios.regression.workdir]
 repo = "self"          # "self" (repo containing experiment.toml) | a git URL | a local path
 ref  = "v2.3.0"        # optional; default = the source repo's current HEAD
+capture = true         # optional; record workspace changes with default limits
 
 # Ordered setup steps applied inside each fresh worktree (all optional):
 [[scenarios.regression.workdir.steps]]
@@ -482,6 +487,86 @@ source = "./fixtures/input.json"   # resolved relative to experiment.toml's dir
 | `repo` | string | `"self"`, a git URL, or a local path. Omitted = start from an empty directory |
 | `ref` | string | Branch/tag/commit to check out; default = source repo's current HEAD |
 | `steps` | array of tables | Ordered setup steps, each discriminated by `op` (`restore` / `remove` / `write`) |
+| `capture` | boolean or table | Opt in to a bounded record of changes after setup; default is off |
+
+#### Workspace capture
+
+Set `capture = true` to use the defaults. To change the limits, omit that line
+and use a table instead:
+
+```toml
+[scenarios.regression.workdir.capture]
+max_bytes = 262144       # whole workspace object; range 4096–2000000
+max_files = 200          # entries; range 1–10000
+max_file_bytes = 65536   # each patch or content; range 1–max_bytes
+exclude = ["node_modules", "dist"]  # literal workspace-relative paths
+```
+
+The limits count the JSON representation with ASCII escapes. The configuration
+must leave enough space for the empty object and the exclusion list. Each
+`exclude` path uses `/`, has no empty, `.` or `..` part, and is at most 255 UTF-8
+bytes. At most 64 paths are allowed. A leading `./` and a trailing `/` are
+removed. `[defaults.workdir]` can set capture; a scenario's own `workdir`
+replaces that default.
+
+A successful run adds `workspace` to its output. Without capture, the output
+keeps its four fields. The workspace object has `schema_version`, `mode`
+(`git` or `files`), `status` (`ok`, `partial`, or `error`), `reason`,
+`truncated`, `total_files`, `omitted_files`, `limits`, and `files`. Each file
+entry has its path, change, kind, size, SHA-256, and binary flag. A git entry
+can have a complete `patch`; a files entry can have complete `content`.
+Otherwise `text_omitted` says why, such as `binary`, `too_large`, `too_slow`,
+`budget`, `timeout`, or `credential_copy`. A text is complete or absent, never
+cut. To bound memory, `budget` can also omit text before the JSON limit is reached.
+Names that are not valid UTF-8 are not listed. Deleted files have no new
+size or hash. Tracked submodules are not captured.
+
+The baseline is taken after all setup steps, before the runner starts. Git mode
+compares against a private index, not the real index or `HEAD`; files mode
+compares against a listing of the empty workspace after setup. The capture runs
+before workspace cleanup. It has a 60-second limit, separate from the runner's
+timeout. A blocking file-system call can exceed that limit. Hashes stop at
+64 MiB. Text input is limited to 1 MiB and 20,000 lines per side. A patch
+worker has 2 seconds per text; a slow patch gets `too_slow`.
+
+On a runner error or timeout, captured entries go to a private report, not the
+row output. Capture failures do not replace the run result. Cancellation does
+not start a capture. With LLM Observability enabled, the
+`workspace_capture` metadata summary contains only the mode, status, reason,
+truncation and counts, `run_failed`, and, for a failed run, whether the report
+was `written`, `not_written`, or `none`. It contains no file names or text.
+
+Capture runs on Linux and macOS with the required POSIX operations. On Windows
+or a platform without them, it returns `error` / `unsafe_platform`, with no
+entries and no workspace read. Git mode requires Git 2.32 or later and creates
+a private git directory in the user cache directory (`$XDG_CACHE_HOME`, or
+`~/.cache` on Linux and `~/Library/Caches` on macOS). The private directory must
+be owned by the user and have mode
+`0700`; the cache must not be inside a workspace, the clone cache, or a
+temporary directory. An unsafe
+location gives `unsafe_storage`; an unsafe Git version or configuration gives
+`git_unsafe`. The private git directory unsets `text`, `eol`, `crlf`,
+`working-tree-encoding`, `ident` and `filter`, so the old side of each entry is
+the raw workspace bytes after setup. A changed root gives `changed_during_capture`. Other fixed reasons
+include `baseline_failed`, `guard_incomplete`, `git_failed`, `unreadable_paths`,
+`timeout`, and `internal_error`; raw Git errors are not included.
+
+The safe reader opens directories and files by descriptor, does not follow links
+or cross mounts, and checks that the workspace root has not changed. Git can
+still read workspace `.gitignore` and `.gitattributes` files, even below an
+exclusion, to decide which paths changed. Such a file can hide a change, but
+its contents do not supply output bytes. Use a trusted Git executable and
+trusted repositories.
+
+The Codex home `.dd-ai-devx-codex-home`, the scenario skills staged for Claude
+or Codex, and configured exclusions are not captured. Other repository skills
+remain eligible. The copy guard hides exact copies and LF or CRLF variants of
+the operator's Codex and pi `auth.json` files seen at baseline, and of the
+isolated Codex `auth.json` seen at capture. It is not a secret scanner. A
+refreshed credential that exists only during the run, is copied elsewhere, and
+is then replaced in the isolated Codex home before capture is **not covered**.
+Exclude sensitive paths explicitly;
+review capture output and reports before sharing them.
 
 Notes:
 
