@@ -27,6 +27,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 from support.env_markers import GATEWAY_NAME, assert_hidden, seed
@@ -130,17 +131,25 @@ class _StubControl:
         conn = self.connection
         if conn is None:
             return "not connected"
+        stage = "pre-shutdown select"
         try:
             ready, _, _ = select.select([conn], [], [], 0)
+            stage = "pre-shutdown recv"
             if ready and not conn.recv(1024):
                 return "exited with pi"
+            stage = "shutdown"
             conn.shutdown(socket.SHUT_WR)
+            stage = "final select"
             ready, _, _ = select.select([conn], [], [], timeout)
+            stage = "final recv"
             if ready and not conn.recv(1024):
                 return "stopped by the test"
             return "still running"
-        except OSError:
-            return "exited with pi"
+        except OSError as error:
+            return (
+                f"socket error during {stage}: {type(error).__name__}; "
+                f"errno={error.errno}; winerror={getattr(error, 'winerror', None)}"
+            )
         finally:
             conn.close()
 
@@ -182,7 +191,10 @@ def test_stub_control_stops_a_slow_start(tmp_path):
     process = _stub_process(record, control, "--sleep-before-record", "30")
     try:
         _wait_for_control(control)
-        assert control.stop() == "stopped by the test"
+        before_stop = process.poll()
+        state = control.stop()
+        after_stop = process.poll()
+        assert state == "stopped by the test", f"{state}; process before stop={before_stop}, after stop={after_stop}"
         assert process.wait(timeout=5) == 0
         assert not record.exists()
     finally:
@@ -191,6 +203,34 @@ def test_stub_control_stops_a_slow_start(tmp_path):
         if process.poll() is None:
             process.kill()
             process.wait()
+
+
+@pytest.mark.parametrize(
+    "stage", ["pre-shutdown select", "pre-shutdown recv", "shutdown", "final select", "final recv"]
+)
+def test_stub_control_reports_socket_errors(monkeypatch, stage):
+    class ProbeResetError(ConnectionResetError):
+        winerror = 10054
+
+    control = _StubControl()
+    conn = Mock(spec=socket.socket)
+    control.connection = conn
+    error = ProbeResetError(54, "injected")
+    pre = ([conn], [], []) if stage == "pre-shutdown recv" else ([], [], [])
+    post = ([conn], [], [])
+    select_results = [pre, post]
+    if stage == "pre-shutdown select":
+        select_results[0] = error
+    elif stage == "final select":
+        select_results[1] = error
+    elif stage in ("pre-shutdown recv", "final recv"):
+        conn.recv.side_effect = error
+    elif stage == "shutdown":
+        conn.shutdown.side_effect = error
+    monkeypatch.setattr(select, "select", Mock(side_effect=select_results))
+
+    assert control.stop() == f"socket error during {stage}: ProbeResetError; errno=54; winerror=10054"
+    conn.close.assert_called_once()
 
 
 def test_stub_control_late_stub_ends(tmp_path):
@@ -442,6 +482,7 @@ def _run_environment_test(tmp_path, monkeypatch, *, before_record: str, before_r
     failed = bool(
         reason
         or stub_state == "still running"
+        or stub_state.startswith("socket error")
         or process is None
         or process.returncode != 0
         or response is None
@@ -472,7 +513,7 @@ def test_shell_and_mcp_receive_filtered_environment(tmp_path, monkeypatch, befor
     response, mcp_record, diagnostics, stub_state, killed, _, markers, failed = _run_environment_test(
         tmp_path, monkeypatch, before_record=before_record
     )
-    assert not killed and stub_state != "still running", diagnostics
+    assert not killed and stub_state in ("not connected", "exited with pi", "stopped by the test"), diagnostics
     if response is not None and not response.get("success") and "unknown" in str(response.get("error", "")).lower():
         pytest.skip("pi has no RPC bash command")
     assert not failed, diagnostics
