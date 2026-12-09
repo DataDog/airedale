@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import hashlib
 import json
 import os
@@ -741,6 +742,34 @@ class TestPrivateGitDirectory:
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX process groups required")
 class TestGitBaseline:
+    async def test_close_releases_descriptors_when_private_removal_fails(self, locations, git_repository, monkeypatch):
+        _, workspace, clone, _, _ = locations
+        recorder = capture.GitCapture(workspace, clone, WorkdirCaptureConfig(), capture.CopyGuard(set(), set()), ())
+        await recorder.baseline()
+        assert recorder.error is None and recorder.private is not None and recorder.reader is not None
+        storage = recorder.private.storage
+        private_path = storage.path
+        descriptors = (storage.fd, storage.parent_fd, recorder.reader.fd)
+        for fd in descriptors:
+            os.fstat(fd)
+
+        def fail_remove(*args, **kwargs):
+            raise PermissionError("private removal failed")
+
+        try:
+            with monkeypatch.context() as patch:
+                patch.setattr(capture.shutil, "rmtree", fail_remove)
+                with pytest.raises(PermissionError, match="private removal failed"):
+                    recorder.close()
+            assert recorder.private is None and recorder.reader is None
+            for fd in descriptors:
+                with pytest.raises(OSError) as error:
+                    os.fstat(fd)
+                assert error.value.errno == errno.EBADF
+            recorder.close()
+        finally:
+            shutil.rmtree(private_path)
+
     async def test_index_copy_preserves_racy_timestamp(self, locations, git_repository):
         _, workspace, clone, _, _ = locations
         recorder = capture.GitCapture(workspace, clone, WorkdirCaptureConfig(), capture.CopyGuard(set(), set()), ())

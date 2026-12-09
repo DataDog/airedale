@@ -395,6 +395,58 @@ class TestCaptureFailure:
         assert len(commands) == after_delete[0]
         assert "fatal" not in str(result.rows).lower() and "fatal" not in caplog.text.lower()
 
+    @pytest.mark.parametrize("failed", [False, True], ids=["success", "runner-error"])
+    async def test_git_cleanup_removal_failure_keeps_outcome(self, run_cell, tmp_path, monkeypatch, caplog, failed):
+        home = tmp_path / "home"
+        home.mkdir()
+        monkeypatch.setenv("HOME", str(home))
+        monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+        monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+        monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+        source = tmp_path / "source"
+        source.mkdir()
+
+        def git(*args):
+            return subprocess.run(["git", *args], cwd=source, check=True, capture_output=True)
+
+        git("init", "-q")
+        git("config", "user.name", "Test")
+        git("config", "user.email", "test@example.invalid")
+        (source / "file").write_text("old\n")
+        git("add", "file")
+        git("commit", "-qm", "baseline")
+        monkeypatch.setattr(capture, "refused_storage_roots", lambda workspace, cache: (str(workspace), str(cache)))
+        monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "safe-cache"))
+        original = shutil.rmtree
+        removals = []
+
+        def fail_private_removal(path, *args, **kwargs):
+            if kwargs.get("dir_fd") is not None and str(path).startswith("capture-"):
+                removals.append(path)
+                raise PermissionError("private removal failed")
+            return original(path, *args, **kwargs)
+
+        monkeypatch.setattr(shutil, "rmtree", fail_private_removal)
+        error = ValueError("runner error") if failed else None
+        seen_errors = []
+        original_safe_error = experiment_module.safe_error
+
+        def spy(error, cls):
+            seen_errors.append(error)
+            return original_safe_error(error, cls)
+
+        monkeypatch.setattr(experiment_module, "safe_error", spy)
+        scenario = ScenarioConfig(name="s1", workdir=WorkdirConfig(repo=str(source), capture=WorkdirCaptureConfig()))
+        result = await run_cell(lambda cwd: WritingRunner(cwd, error=error), scenario=scenario)
+        row = result.rows[0]
+        assert len(removals) == 1 and "Workspace capture cleanup failed" in caplog.text
+        assert "private removal failed" not in caplog.text and "private removal failed" not in str(result.rows)
+        if failed:
+            assert row["output"] is None and seen_errors == [error]
+        else:
+            assert row["output"]["answer"] == "answer" and row["output"]["workspace"]["status"] == "ok"
+            assert not row["error"]["message"]
+
     async def test_baseline_failure_still_runs_runner(self, run_cell, capture_scenario, monkeypatch):
         async def fail(recorder):
             raise ValueError("private baseline error")

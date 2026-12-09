@@ -1791,12 +1791,14 @@ class GitCapture:
             await worker.close()
 
     def close(self) -> None:
-        if self.private is not None:
-            self.private.close()
-            self.private = None
-        if self.reader is not None:
-            self.reader.close()
-            self.reader = None
+        private, self.private = self.private, None
+        reader, self.reader = self.reader, None
+        try:
+            if private is not None:
+                private.close()
+        finally:
+            if reader is not None:
+                reader.close()
 
     def _error(self, reason: str) -> dict:
         result = capture_envelope(
