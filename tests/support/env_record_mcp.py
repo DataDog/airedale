@@ -67,6 +67,10 @@ if args.control:
             os._exit(0)
 
     threading.Thread(target=watch_control, daemon=True).start()
+    try:
+        control.sendall(b"ready\n")
+    except OSError:
+        os._exit(0)
 
 from mcp.server.fastmcp import FastMCP  # noqa: E402
 

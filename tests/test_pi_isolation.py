@@ -114,6 +114,9 @@ class _StubControl:
         self.argument = f"{host}:{port}:{self.token}:{self.reply}"
         self.pending: dict[socket.socket, bytes] = {}
         self.connection: socket.socket | None = None
+        self.awaiting_ack = False
+        self.ack = b""
+        self.ready = False
 
     def _socket_error(self, operation: str, error: OSError) -> None:
         self.socket_errors.append(
@@ -127,6 +130,19 @@ class _StubControl:
             self._socket_error(operation, error)
 
     def poll(self, *, reply: bool = True) -> None:
+        if self.connection is not None and self.awaiting_ack:
+            try:
+                data = self.connection.recv(1024)
+            except BlockingIOError:
+                pass
+            except OSError as error:
+                self._socket_error("ack recv", error)
+                self.awaiting_ack = False
+            else:
+                self.ack += data
+                if not data or len(self.ack) >= len(b"ready\n"):
+                    self.ready = self.ack == b"ready\n"
+                    self.awaiting_ack = False
         while True:
             try:
                 conn, _ = self.listener.accept()
@@ -165,6 +181,8 @@ class _StubControl:
                             conn.sendall((self.reply + "\n").encode())
                         except OSError as error:
                             self._socket_error("reply send", error)
+                        else:
+                            self.awaiting_ack = True
                 else:
                     self._close(conn, "pending close")
             else:
@@ -197,12 +215,12 @@ class _StubControl:
         return "still running"
 
 
-def _wait_for_control(control: _StubControl, timeout: float = 5) -> None:
+def _wait_for_control(control: _StubControl, timeout: float = 5, *, reply: bool = True) -> None:
     deadline = time.monotonic() + timeout
-    while control.connection is None and time.monotonic() < deadline:
-        control.poll()
+    while not control.ready and time.monotonic() < deadline:
+        control.poll(reply=reply)
         time.sleep(0.01)
-    assert control.connection is not None
+    assert control.ready
 
 
 @pytest.mark.parametrize(
@@ -249,6 +267,32 @@ def test_stub_control_stops_a_slow_start(tmp_path):
         state = control.stop()
         after_stop = process.poll()
         assert state == "stopped by the test", f"{state}; process before stop={before_stop}, after stop={after_stop}"
+        assert process.wait(timeout=5) == 0
+        assert not record.exists()
+    finally:
+        if control.listener.fileno() != -1:
+            control.stop()
+        if process.poll() is None:
+            process.kill()
+            process.wait()
+
+
+def test_stub_control_missing_reply_cannot_signal_ready(tmp_path):
+    control = _StubControl(tmp_path / "alive")
+    record = tmp_path / "record"
+    process = _stub_process(record, control, "--sleep-before-record", "30")
+    try:
+        deadline = time.monotonic() + 5
+        while control.connection is None and time.monotonic() < deadline:
+            control.poll(reply=False)
+            time.sleep(0.01)
+        assert control.connection is not None
+        with pytest.raises(AssertionError):
+            _wait_for_control(control, timeout=0.25, reply=False)
+        assert not control.ready
+        assert not select.select([control.connection], [], [], 0)[0]
+        assert process.poll() is None
+        assert control.stop() == "stopped by the test"
         assert process.wait(timeout=5) == 0
         assert not record.exists()
     finally:
@@ -372,11 +416,40 @@ def test_stub_control_reply_send_error(tmp_path, lock_held):
         os.close(fd)
 
 
+def test_stub_control_acknowledgment(tmp_path):
+    cases = [
+        ([b"re", b"ady\n"], True, False),
+        ([b"other\n"], False, False),
+        ([ConnectionResetError(54, "injected")], False, True),
+    ]
+    for parts, ready, error in cases:
+        control = _StubControl(tmp_path / "alive")
+        control.listener.close()
+        listener = Mock(spec=socket.socket)
+        conn = Mock(spec=socket.socket)
+        control.listener = listener
+        listener.accept.side_effect = [(conn, ("127.0.0.1", 1)), BlockingIOError()]
+        conn.recv.side_effect = [(control.token + "\n").encode(), *parts]
+        control.poll()
+        listener.accept.side_effect = BlockingIOError()
+        for _ in parts:
+            control.poll()
+        assert control.ready is ready
+        assert not control.awaiting_ack
+        assert control.connection is conn
+        if error:
+            assert control.socket_errors == ["ack recv: ConnectionResetError; errno=54; winerror=None"]
+        else:
+            assert not control.socket_errors
+        assert control.stop(timeout=0) == "still running"
+        conn.close.assert_called_once()
+
+
 def test_stub_control_connection_end_is_not_proof(tmp_path):
     control = _StubControl(tmp_path / "alive")
     host, port, token, reply = control.argument.split(":")
     program = """\
-import os, socket, sys, time
+import os, socket, sys
 fd = os.open(sys.argv[1], os.O_RDWR | os.O_CREAT, 0o600)
 if os.name == 'nt':
     import msvcrt
@@ -390,11 +463,14 @@ received = b''
 while not received.endswith(b'\\n'):
     received += sock.recv(1)
 assert received == (sys.argv[5] + '\\n').encode()
+sock.sendall(b'ready\\n')
 sock.shutdown(socket.SHUT_WR)
 sock.close()
-time.sleep(3)
+sys.stdin.buffer.read(1)
 """
-    process = subprocess.Popen([sys.executable, "-c", program, str(control.alive_file), host, port, token, reply])
+    process = subprocess.Popen(
+        [sys.executable, "-c", program, str(control.alive_file), host, port, token, reply], stdin=subprocess.PIPE
+    )
     try:
         _wait_for_control(control)
         assert control.connection is not None
@@ -405,9 +481,13 @@ time.sleep(3)
     finally:
         if control.listener.fileno() != -1:
             control.stop()
-        if process.poll() is None:
+        assert process.stdin is not None
+        process.stdin.close()
+        try:
+            process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
             process.kill()
-        process.wait()
+            process.wait()
 
 
 def test_stub_control_missing_alive_file_is_not_free(tmp_path):
@@ -645,7 +725,7 @@ def _run_environment_test(tmp_path, monkeypatch, *, before_record: str, before_r
                         r for r in _stdout_records(stdout_path) if r.get("type") == "response" and r.get("id") == "env"
                     ]
                     response = responses[-1] if responses else None
-                    if forced and control.connection is not None:
+                    if forced and control.ready:
                         connected = True
                         process.send_signal(signal.SIGSTOP)
                         break
