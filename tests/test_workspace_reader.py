@@ -12,7 +12,7 @@ import threading
 import time
 
 import pytest
-from support.windows_links import make_symlink
+from support.windows_links import make_symlink, retry_windows_access
 
 from airedale import workspace_reader as module
 from airedale.workspace_reader import ReaderError, WorkspaceReader
@@ -161,13 +161,13 @@ def test_swap_under_load(tree):
     def swap():
         while not stop.is_set():
             try:
-                (root / "d").rename(root / "real")
+                retry_windows_access(lambda: (root / "d").rename(root / "real"))
                 link_to(root / "d", outside, directory=True)
                 if windows:
-                    os.rmdir(root / "d")
+                    retry_windows_access(lambda: os.rmdir(root / "d"))
                 else:
                     (root / "d").unlink()
-                (root / "real").rename(root / "d")
+                retry_windows_access(lambda: (root / "real").rename(root / "d"))
             except OSError as exc:
                 errors.append(exc)
                 break

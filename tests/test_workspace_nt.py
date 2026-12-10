@@ -370,22 +370,30 @@ def test_root_probe_plain_directory(root):
         reader.close()
 
 
+def _writer_open_status(path):
+    try:
+        handle = nt.open_handle(
+            "\\??\\" + str(path), parent=None, access=0x100002, share=7, disposition=1, options=0x60
+        )
+    except nt.NtError as exc:
+        return exc.status
+    nt.close_handle(handle)
+    pytest.fail("writer opened a file during a protected read")
+
+
 def test_change_during_read_writer_opens(root, monkeypatch):
     original_read = os.read
     failures = []
 
     def read(fd, size):
-        try:
-            (root / "sub" / "file").write_bytes(b"different")
-        except PermissionError as exc:
-            failures.append(getattr(exc, "winerror", None))
+        failures.append(_writer_open_status(root / "sub" / "file"))
         return original_read(fd, size)
 
     reader = WorkspaceReader(root)
     try:
         monkeypatch.setattr(module.os, "read", read)
         entry = reader.read(("sub", "file"))
-        assert failures and set(failures) == {32}
+        assert failures and set(failures) == {0xC0000043}
         assert entry.content == b"original"
     finally:
         reader.close()
@@ -599,7 +607,7 @@ def test_unreadable_file_with_deny_entry(root):
     sid = next(csv.reader(result.stdout.splitlines()))[1]
     path = root / "sub" / "file"
     target = f"*{sid}"
-    subprocess.run(["icacls", str(path), "/deny", target + ":(R)"], check=True, capture_output=True)
+    subprocess.run(["icacls", str(path), "/deny", target + ":(RD)"], check=True, capture_output=True)
     try:
         reader = WorkspaceReader(root)
         try:
@@ -972,10 +980,7 @@ async def test_git_capture_writer_opens_during_read(private_location, monkeypatc
         nonlocal armed
         if armed:
             armed = False
-            try:
-                path.write_bytes(b"outside writer")
-            except PermissionError as exc:
-                errors.append(getattr(exc, "winerror", None))
+            errors.append(_writer_open_status(path))
         return original_read(fd, size)
 
     def hook(phase, name):
@@ -990,7 +995,7 @@ async def test_git_capture_writer_opens_during_read(private_location, monkeypatc
         recorder.hook = hook
         monkeypatch.setattr(module.os, "read", read)
         result = await recorder.capture()
-        assert errors == [32]
+        assert errors == [0xC0000043]
         assert result["status"] == "ok" and "+changed" in result["files"][0]["patch"]
         assert "outside writer" not in str(result)
     finally:

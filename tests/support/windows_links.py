@@ -7,12 +7,26 @@ import ctypes
 import os
 import subprocess
 import sys
+import time
 from typing import TYPE_CHECKING
 
 import pytest
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from pathlib import Path
+
+
+def retry_windows_access(operation: Callable[[], object]) -> None:
+    deadline = time.monotonic() + 2
+    while True:
+        try:
+            operation()
+            return
+        except OSError as exc:
+            if os.name != "nt" or getattr(exc, "winerror", None) not in (5, 32, 33) or time.monotonic() >= deadline:
+                raise
+            time.sleep(0.005)
 
 
 def _unavailable(detail: str) -> None:

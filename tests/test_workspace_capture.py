@@ -27,7 +27,7 @@ from typing import cast
 import pytest
 from support.fake_exe import fake_exe
 from support.processes import assert_reaped
-from support.windows_links import make_symlink
+from support.windows_links import make_symlink, retry_windows_access
 
 from airedale import workspace_capture as capture
 from airedale.config.experiment import WorkdirCaptureConfig
@@ -71,6 +71,21 @@ def isolated_environment(tmp_path, monkeypatch):
     )
 
 
+@pytest.fixture(autouse=True)
+def launch_fake_git_without_batch_parsing(monkeypatch):
+    if os.name != "nt":
+        return
+    original = capture.run_git_process
+
+    async def launch(executable, args, **kwargs):
+        script = capture.Path(executable).with_suffix(".py")
+        if executable.lower().endswith(".cmd") and script.is_file():
+            return await original(sys.executable, (str(script), *args), **kwargs)
+        return await original(executable, args, **kwargs)
+
+    monkeypatch.setattr(capture, "run_git_process", launch)
+
+
 @pytest.fixture
 def unsafe_storage(monkeypatch):
     monkeypatch.setattr(capture, "refused_storage_roots", _REAL_REFUSED_STORAGE_ROOTS)
@@ -100,6 +115,13 @@ def test_fake_executable(tmp_path):
     executable = fake_exe(tmp_path / "fake", "print('fake')\n")
     result = subprocess.run([str(executable)], check=True, capture_output=True, text=True)
     assert result.stdout.strip() == "fake"
+
+
+async def test_fake_git_preserves_arguments(tmp_path):
+    executable = fake_exe(tmp_path / "fake-git", "import json,sys\nprint(json.dumps(sys.argv[1:]))\n")
+    args = ("HEAD^{tree}", "path with spaces", "literal&value", ":(exclude,literal)dir")
+    code, output = await capture.run_git_process(str(executable), args, cwd=str(tmp_path), env=dict(os.environ))
+    assert code == 0 and json.loads(output) == list(args)
 
 
 class TestWindowsChildStop:
@@ -609,10 +631,10 @@ class TestSwapUnderLoad:
         def swap():
             while not stop.is_set():
                 try:
-                    (root / "d").rename(root / "moved")
+                    retry_windows_access(lambda: (root / "d").rename(root / "moved"))
                     _make_test_link(root / "d", outside, directory=True)
-                    _remove_test_link(root / "d", directory=True)
-                    (root / "moved").rename(root / "d")
+                    retry_windows_access(lambda: _remove_test_link(root / "d", directory=True))
+                    retry_windows_access(lambda: (root / "moved").rename(root / "d"))
                 except OSError as exc:
                     failures.append(exc)
                     break
@@ -888,7 +910,7 @@ class TestPrivateGitDirectory:
         (template / "hooks").mkdir(parents=True)
         (template / "hooks" / "post-index-change").write_text("planted")
         config = capture.Path(os.environ["HOME"]) / ".gitconfig"
-        config.write_text(f"[init]\n templateDir = {template}\n")
+        config.write_text(f"[init]\n templateDir = {template.as_posix()}\n")
         private = await capture.PrivateGitDirectory.create(workspace, clone)
         try:
             assert not list((capture.Path(private.storage.path) / "hooks").iterdir())
@@ -1647,7 +1669,9 @@ class TestChangesAndTexts:
         custom_ignore = home / "global-ignore"
         custom_ignore.write_text("custom-ignore.txt\n", newline="\n")
         (default_ignore.parent / "attributes").write_text("*.txt -text\n", newline="\n")
-        (home / ".gitconfig").write_text(f"[core]\n excludesFile = {custom_ignore}\n autocrlf = true\n", newline="\n")
+        (home / ".gitconfig").write_text(
+            f"[core]\n excludesFile = {custom_ignore.as_posix()}\n autocrlf = true\n", newline="\n"
+        )
         (workspace / "tracked.txt").write_bytes(b"before\r\n")
         recorder = capture.GitCapture(workspace, clone, WorkdirCaptureConfig(), capture.CopyGuard(set(), set()), ())
         try:
@@ -1952,10 +1976,10 @@ class TestGitCaptureSwap:
         def swap():
             while not stop.is_set():
                 try:
-                    (workspace / "d").rename(workspace / "moved")
+                    retry_windows_access(lambda: (workspace / "d").rename(workspace / "moved"))
                     _make_test_link(workspace / "d", outside, directory=True)
-                    _remove_test_link(workspace / "d", directory=True)
-                    (workspace / "moved").rename(workspace / "d")
+                    retry_windows_access(lambda: _remove_test_link(workspace / "d", directory=True))
+                    retry_windows_access(lambda: (workspace / "moved").rename(workspace / "d"))
                 except OSError as exc:
                     failures.append(exc)
                     break
@@ -2367,6 +2391,7 @@ class TestVerifiedBytes:
                 nonlocal changed
                 if not changed and "--batch-check" in args:
                     changed = True
+                    object_file.chmod(stat.S_IREAD | stat.S_IWRITE)
                     object_file.unlink()
                     if not missing:
                         object_file.write_bytes(zlib.compress(b"blob 9\0tampering"))
@@ -2391,6 +2416,7 @@ class TestVerifiedBytes:
             (record,) = records
             assert record.oid is not None and recorder.private is not None
             object_file = capture.Path(recorder.private.objects) / record.oid[:2] / record.oid[2:]
+            object_file.chmod(stat.S_IREAD | stat.S_IWRITE)
             if missing:
                 object_file.unlink()
             else:
