@@ -308,15 +308,28 @@ Notes:
     at load; see the README for their ranges. The baseline is after setup and
     before runner creation. Git worktrees use a private index; empty workspaces
     use a file listing. The real index and `HEAD` are not changed.
-  - Capture uses the safe reader on Linux and macOS. Windows and platforms
-    without the required POSIX operations return `error` / `unsafe_platform`
-    with no workspace read. The private git directory is created in the user
-    cache, outside the workspace, clone cache and temporary directories. Unsafe
-    storage or Git configuration fails closed. Git must be version 2.32 or later.
-    The private git directory unsets `text`, `eol`, `crlf`, `working-tree-encoding`,
+  - Capture uses the safe reader on Linux, macOS, and Windows build 17763 or
+    later on local NTFS. Other platforms and unsafe volume or root checks give
+    `error` / `unsafe_platform` with no workspace read. On Windows the reader
+    denies write sharing during reads, refuses unsafe names and case-sensitive
+    subdirectories, and does not capture alternate data streams. Exclusions match
+    names, so an excluded long name does not exclude a tracked 8.3 alias.
+    Git mode proves each staged blob that differs from `HEAD` with the reader;
+    a mismatch or refusal (including a junction, mount point, case-sensitive
+    directory or offline file) gives `git_unsafe`. A junction made after the
+    baseline gives `partial` / `changed_during_capture` for paths below it; a
+    large tree can reach the 60-second limit. On Windows a failed run with
+    captured entries reports `not_written` for its private report.
+  - The private git directory is created in the user cache, outside the workspace,
+    clone cache and temporary directories. On Windows the cache uses an absolute
+    `XDG_CACHE_HOME`, then `LOCALAPPDATA`, then `~/AppData/Local`; its protected
+    access list permits only the user, SYSTEM and Administrators. Unsafe storage
+    or Git configuration fails closed. Git must be version 2.32 or later. The
+    private git directory unsets `text`, `eol`, `crlf`, `working-tree-encoding`,
     `ident` and `filter`, so the old side of each entry is the raw workspace bytes
-    after setup. The 60-second capture limit is separate from the runner timeout; a blocking
-    file-system call can exceed it. Each patch worker request has a 2-second limit.
+    after setup. The 60-second capture limit is separate from the runner timeout;
+    a blocking file-system call can exceed it. Each patch worker request has a
+    2-second limit.
   - The Codex home, staged scenario skills and configured exclusions are not
     captured. The copy guard hides exact copies and LF or CRLF variants of
     operator Codex and pi `auth.json` files seen at baseline and of isolated
