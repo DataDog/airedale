@@ -735,6 +735,8 @@ def _to_experiment_summaries(summaries: list[ExperimentRunSummary]) -> list[Expe
             timeouts=summary.timeouts,
             timeout_seconds=summary.timeout_seconds,
             warning=summary.row_warning,
+            scored_labels=summary.scored_labels,
+            report_only_labels=summary.report_only_labels,
         )
         for row in summary.rows:
             if isinstance(row, dict):

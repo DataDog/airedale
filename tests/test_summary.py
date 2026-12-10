@@ -71,6 +71,65 @@ class TestEvaluators:
         assert [(s.scores, s.passes) for s in summaries] == [([0.9], 1), ([0.9], 1)]
 
 
+class TestMultipleEvaluators:
+    def test_one_judge_has_identical_output(self):
+        legacy = cell()
+        current = cell()
+        current.scored_labels = ("rubric_score",)
+        for value in (0.9, 0.7):
+            legacy.add_row(row(value, "pass"))
+            current.add_row(row(value, "pass"))
+        assert render_summary([legacy]) == render_summary([current])
+
+    def test_minimum_and_all_pass(self):
+        summary = cell()
+        summary.scored_labels = ("rubric_score", "regex")
+        summary.add_row(
+            {
+                "evaluations": {
+                    "rubric_score": {"value": 0.9, "assessment": "pass"},
+                    "regex": {"value": 1.0, "assessment": "pass"},
+                }
+            }
+        )
+        summary.add_row(
+            {
+                "evaluations": {
+                    "rubric_score": {"value": 1.0, "assessment": "pass"},
+                    "regex": {"value": 0.0, "assessment": "fail"},
+                }
+            }
+        )
+        assert summary.scores == [0.9, 0.0]
+        assert summary.passes == 1 and summary.errors == 0
+        assert "  EVALUATORS" in render_summary([summary])
+        assert any("lowest evaluator score" in line for line in render_summary([summary]))
+
+    def test_missing_scored_label_is_error(self):
+        summary = cell()
+        summary.scored_labels = ("rubric_score", "regex")
+        summary.add_row(row(1.0, "pass"))
+        assert summary.errors == 1 and not summary.scores
+
+    def test_report_only_failure_or_error_does_not_change_score(self):
+        summary = cell()
+        summary.scored_labels = ("rubric_score",)
+        summary.report_only_labels = ("observation",)
+        summary.add_row(
+            {
+                "evaluations": {
+                    "rubric_score": {"value": 1.0, "assessment": "pass"},
+                    "observation": {"value": 0.0, "assessment": "fail"},
+                }
+            }
+        )
+        summary.add_row(
+            {"evaluations": {"rubric_score": {"value": 1.0, "assessment": "pass"}, "observation": {"error": "broken"}}}
+        )
+        assert summary.scores == [1.0, 1.0] and summary.errors == 0 and summary.passes == 2
+        assert summary.evaluator_summaries["observation"].errors == 1
+
+
 class TestPass:
     def test_pass_counts_all_runs_in_denominator(self):
         summary = cell()

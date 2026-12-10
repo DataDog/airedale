@@ -26,6 +26,13 @@ EVALUATOR_NAMES = ("rubric_score", "decisions_rubric_score")
 
 
 @dataclass
+class EvaluatorSummary:
+    values: list[float | None] = field(default_factory=list)
+    passes: int = 0
+    errors: int = 0
+
+
+@dataclass
 class ExperimentSummary:
     """Aggregated stats for one ``(model, scenario, task)`` cell."""
 
@@ -45,6 +52,9 @@ class ExperimentSummary:
     run_attempts: int = 0
     timeouts: int = 0
     timeout_seconds: float | None = None
+    scored_labels: tuple[str, ...] | None = None
+    report_only_labels: tuple[str, ...] = ()
+    evaluator_summaries: dict[str, EvaluatorSummary] = field(default_factory=dict)
 
     def add_run(self, *, usage: UsageMetrics, tool_calls: int = 0, latency_ms: float = 0.0) -> None:
         """Incorporate one experiment run (one dataset row) into the cell."""
@@ -65,10 +75,13 @@ class ExperimentSummary:
         tool_call_count = len(tool_calls) if isinstance(tool_calls, list) else 0
         self.add_run(usage=usage, tool_calls=tool_call_count, latency_ms=_row_latency_ms(row))
         task_error = row.get("error")
+        evaluations = row.get("evaluations")
+        if self.scored_labels is not None:
+            self._add_evaluators(evaluations, bool(isinstance(task_error, dict) and task_error.get("message")))
+            return
         if isinstance(task_error, dict) and task_error.get("message"):
             self.errors += 1
             return
-        evaluations = row.get("evaluations")
         evaluation = (
             next((evaluations[name] for name in EVALUATOR_NAMES if name in evaluations), None)
             if isinstance(evaluations, dict)
@@ -84,6 +97,42 @@ class ExperimentSummary:
         self.scores.append(float(value))
         if evaluation.get("assessment") == "pass":
             self.passes += 1
+
+    def _add_evaluators(self, evaluations: Any, task_failed: bool) -> None:
+        assert self.scored_labels is not None
+        row_scores: list[float] = []
+        row_passes = True
+        row_error = task_failed
+        for label in (*self.scored_labels, *self.report_only_labels):
+            stats = self.evaluator_summaries.setdefault(label, EvaluatorSummary())
+            evaluation = evaluations.get(label) if isinstance(evaluations, dict) else None
+            value = evaluation.get("value") if isinstance(evaluation, dict) else None
+            invalid = (
+                not isinstance(evaluation, dict)
+                or bool(evaluation.get("error"))
+                or isinstance(value, bool)
+                or not isinstance(value, int | float)
+                or not 0 <= value <= 1
+            )
+            if invalid:
+                stats.values.append(None)
+                stats.errors += 1
+                if label in self.scored_labels:
+                    row_error = True
+                continue
+            assert isinstance(evaluation, dict) and isinstance(value, int | float)
+            score = float(value)
+            stats.values.append(score)
+            passed = evaluation.get("assessment") == "pass"
+            stats.passes += int(passed)
+            if label in self.scored_labels:
+                row_scores.append(score)
+                row_passes = row_passes and passed
+        if row_error or not row_scores:
+            self.errors += 1
+        else:
+            self.scores.append(min(row_scores))
+            self.passes += int(row_passes)
 
 
 def hoeffding_interval(scores: Sequence[float]) -> tuple[float, float] | None:
@@ -227,9 +276,29 @@ def render_summary(summaries: list[ExperimentSummary]) -> list[str]:
                     f"{summary.timeouts} of {summary.run_attempts} runs (limit {summary.timeout_seconds:g}s)"
                 )
         lines.append(f"  TOTAL: {timeouts} of {sum(summary.run_attempts for summary in summaries)} runs")
+    multiple = [summary for summary in summaries if len((summary.scored_labels or ()) + summary.report_only_labels) > 1]
+    if multiple:
+        lines.append("  EVALUATORS")
+        for summary in multiple:
+            entries = []
+            for label in (*(summary.scored_labels or ()), *summary.report_only_labels):
+                stats = summary.evaluator_summaries.get(label, EvaluatorSummary())
+                values = [value for value in stats.values if value is not None]
+                mean = f"{fmean(values):.2f}" if values else "-"
+                details = f"{stats.passes}/{len(stats.values)} pass"
+                if stats.errors:
+                    details += f", {stats.errors} errors"
+                if label in summary.report_only_labels:
+                    details += ", report only"
+                entries.append(f"{label} {mean} ({details})")
+            lines.append(f"  {summary.model} | {summary.scenario} | {summary.task}: {', '.join(entries)}")
     lines.append(sep)
     lines.append("Score: mean of runs without errors. 95% CI: Hoeffding interval, assumes independent runs.")
     lines.append("Pass: passed runs / all runs. Latency: mean per run. TOTAL: same weight for each cell with a score.")
+    if multiple:
+        lines.append(
+            "With several evaluators, the score of a run is its lowest evaluator score, and a run passes when all its evaluators pass."
+        )
     if count < len(summaries):
         lines.append(f"TOTAL Score covers {count} of {len(summaries)} cells.")
     lines.extend(f"warning: {s.model} / {s.scenario} / {s.task}: {s.warning}" for s in summaries if s.warning)
