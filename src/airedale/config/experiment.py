@@ -287,8 +287,6 @@ class ScenarioConfig:
 
 @dataclass(frozen=True, kw_only=True)
 class EvaluatorConfig:
-    """Common settings for a deterministic evaluator."""
-
     type: str
     name: str
     pass_threshold: float = 1.0
@@ -351,6 +349,8 @@ class TaskConfig:
 
     def __post_init__(self) -> None:
         if not self.criteria and not any(not entry.report_only for entry in self.evaluators):
+            if not self.evaluators:
+                raise ConfigError(f"Task '{self.id}' must have at least one criterion")
             raise ConfigError(f"Task '{self.id}' must have at least one criterion or scored evaluator")
         seen: set[str] = set()
         for index, entry in enumerate(self.evaluators, 1):
@@ -974,6 +974,8 @@ def _parse_task(task_id: str, config: dict[str, Any], defaults: dict[str, Any]) 
         f"Task '{task_id}'",
         latency_limit=config.get("latency_threshold_ms"),
     )
+    if not config.get("criteria") and not evaluators:
+        raise ConfigError(f"Task '{task_id}' must have at least one criterion")
 
     return TaskConfig(
         id=task_id,

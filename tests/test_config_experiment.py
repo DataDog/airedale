@@ -1314,6 +1314,13 @@ class TestTaskEvaluators:
         task = load_experiment(write_toml(tmp_path, MINIMAL)).tasks[0]
         assert task == TaskConfig(id="task1", prompt="What is X?", criteria=("Defines X correctly",))
 
+    @pytest.mark.parametrize("criteria", ["", "criteria = []", "criteria = false"])
+    def test_no_evaluators_keeps_empty_criteria_error(self, tmp_path, criteria):
+        content = MINIMAL.replace('criteria = ["Defines X correctly"]', criteria)
+        with pytest.raises(ConfigError) as exc:
+            load_experiment(write_toml(tmp_path, content))
+        assert str(exc.value) == "Task 'task1' must have at least one criterion"
+
     def test_criteria_free_with_regex(self, tmp_path):
         content = MINIMAL.replace(
             'criteria = ["Defines X correctly"]', 'evaluators = [{type = "regex", pattern = "ok"}]'

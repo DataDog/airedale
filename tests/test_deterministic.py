@@ -2,8 +2,6 @@
 #
 # This product includes software developed at Datadog (https://www.datadoghq.com/) Copyright 2026-present Datadog, Inc.
 
-"""Tests for deterministic evaluators."""
-
 from __future__ import annotations
 
 import json
