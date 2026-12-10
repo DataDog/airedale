@@ -9,7 +9,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any
 
 from airedale import dataset as dataset_module
-from airedale.config.experiment import TaskConfig
+from airedale.config.experiment import RegexEvaluatorConfig, TaskConfig
 from airedale.dataset import get_or_create_dataset, task_to_record
 
 if TYPE_CHECKING:
@@ -95,3 +95,38 @@ class TestGetOrCreateDataset:
 
         assert result == "created"
         assert created["records"] == [task_to_record(task) for task in tasks]
+
+
+class TestEvaluatorDatasetCompatibility:
+    def test_unchanged_record_does_not_push(self):
+        from unittest.mock import MagicMock
+
+        task = TaskConfig(id="t", prompt="Q", criteria=("c",))
+        dataset = MagicMock()
+        dataset.__iter__.return_value = iter([task_to_record(task)])
+        dataset_module.sync_dataset_records(dataset, [task])
+        for method in (dataset.append, dataset.update, dataset.delete, dataset.push):
+            method.assert_not_called()
+
+    def test_adding_evaluator_does_not_change_record(self):
+        from unittest.mock import MagicMock
+
+        task = TaskConfig(id="t", prompt="Q", criteria=("c",))
+        with_check = TaskConfig(
+            id="t",
+            prompt="Q",
+            criteria=("c",),
+            evaluators=(RegexEvaluatorConfig(type="regex", name="regex", pattern="x"),),
+        )
+        assert task_to_record(task) == task_to_record(with_check)
+        dataset = MagicMock()
+        dataset.__iter__.return_value = iter([task_to_record(task)])
+        dataset_module.sync_dataset_records(dataset, [with_check])
+        for method in (dataset.append, dataset.update, dataset.delete, dataset.push):
+            method.assert_not_called()
+
+    def test_criteria_free_record_has_empty_criteria(self):
+        task = TaskConfig(
+            id="t", prompt="Q", evaluators=(RegexEvaluatorConfig(type="regex", name="regex", pattern="x"),)
+        )
+        assert task_to_record(task)["expected_output"] == {"criteria": []}
