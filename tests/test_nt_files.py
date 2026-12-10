@@ -1,0 +1,119 @@
+# Unless explicitly stated otherwise all files in this repository are licensed under the Apache-2.0 License.
+#
+# This product includes software developed at Datadog (https://www.datadoghq.com/) Copyright 2026-present Datadog, Inc.
+
+"""Tests for pure NT file helpers."""
+
+import ctypes
+import struct
+
+import pytest
+
+from airedale import nt_files as nt
+
+
+def test_record_layouts():
+    assert nt.FileIdBothDirectoryInformation.FileId.offset == 96
+    assert nt.FileIdBothDirectoryInformation.FileName.offset == 104
+    assert ctypes.sizeof(nt.FileBasicInformation) == 40
+    assert ctypes.sizeof(nt.FileStandardInformation) == 24
+    assert ctypes.sizeof(nt.FileInternalInformation) == 8
+    assert ctypes.sizeof(nt.FileAttributeTagInformation) == 8
+    assert nt.FileFsVolumeInformation.VolumeSerialNumber.offset == 8
+    pointer = ctypes.sizeof(ctypes.c_void_p)
+    assert ctypes.sizeof(nt.UnicodeString) == (16 if pointer == 8 else 8)
+    assert ctypes.sizeof(nt.ObjectAttributes) == (48 if pointer == 8 else 24)
+    assert ctypes.sizeof(nt.IoStatusBlock) == 2 * pointer
+
+
+def record(name, *, next_offset=0, attributes=0, tag=0):
+    encoded = name.encode("utf-16-le", "surrogatepass")
+    length = next_offset or 104 + len(encoded)
+    data = bytearray(length)
+    struct.pack_into("<I", data, 0, next_offset)
+    struct.pack_into("<q", data, 24, 123)
+    struct.pack_into("<q", data, 32, 456)
+    struct.pack_into("<q", data, 40, 42)
+    struct.pack_into("<III", data, 56, attributes, len(encoded), tag)
+    struct.pack_into("<q", data, 96, 99)
+    data[104 : 104 + len(encoded)] = encoded
+    return bytes(data)
+
+
+def test_listing_page_parser():
+    data = record(".", next_offset=112) + record("..", next_offset=112) + record("entry", attributes=0x400, tag=3)
+    assert nt.parse_directory_page(data, len(data)) == [nt.DirectoryRecord("entry", 99, 0x400, 3, 42, 123, 456)]
+    for corrupt in (b"", bytes(103), record("a")[:104], record("a", next_offset=112)):
+        with pytest.raises(ValueError):
+            nt.parse_directory_page(corrupt, len(corrupt))
+    odd = bytearray(record("a"))
+    struct.pack_into("<I", odd, 60, 1)
+    with pytest.raises(ValueError):
+        nt.parse_directory_page(bytes(odd), len(odd))
+    with pytest.raises(ValueError):
+        nt.parse_directory_page(record("a"), 0)
+
+
+@pytest.mark.parametrize(
+    "status,expected",
+    [
+        (0, "success"),
+        (0xC0000034, "missing"),
+        (0xC0000022, "denied"),
+        (0xC0000043, "in_use"),
+        (0xC0000103, "wrong_kind"),
+        (0x8000002D, "link_or_recall"),
+        (0xC0000003, "not_supported"),
+        (0x80000005, "size"),
+        (0x80000006, "end"),
+        (0xC0000035, "name_taken"),
+        (0x103, "pending"),
+        (1, "other"),
+    ],
+)
+def test_status_classes(status, expected):
+    assert nt.status_class(status) == expected
+    assert nt.status_class(ctypes.c_int32(status).value) == expected
+
+
+@pytest.mark.parametrize(
+    "name", ["", ".", "..", "CON", "nul.txt", "COM¹", "CONIN$", "a:b", "a\\b", "x.", "x ", "a" * 256]
+)
+def test_name_rules_refuse(name):
+    assert not nt.valid_name(name)
+
+
+@pytest.mark.parametrize("name", ["aux_file.c", " lead", "\ud800"])
+def test_name_rules_accept(name):
+    assert nt.valid_name(name)
+
+
+@pytest.mark.parametrize("path", ["C:workspace", "\\workspace", "workspace", "\\\\server\\share\\x", "\\\\?\\C:\\x"])
+def test_root_path_form_refuses(path):
+    assert not nt.valid_root_form(path)
+
+
+def test_root_path_form_accepts():
+    assert nt.valid_root_form("C:\\x\\y")
+
+
+def test_security_descriptor_policy():
+    user = b"\x01\x01\x00\x00\x00\x00\x00\x05" + struct.pack("<I", 1000)
+    descriptor = nt.build_private_security_descriptor(user)
+    assert nt.private_security_descriptor_allowed(descriptor, user)
+    assert not nt.private_security_descriptor_allowed(descriptor, user[:-1])
+    assert not nt.private_security_descriptor_allowed(descriptor[:-1], user)
+    wrong_owner = nt.build_private_security_descriptor(user[:-4] + struct.pack("<I", 1001))
+    assert not nt.private_security_descriptor_allowed(wrong_owner, user)
+    null_dacl = bytearray(descriptor)
+    struct.pack_into("<I", null_dacl, 16, 0)
+    assert not nt.private_security_descriptor_allowed(bytes(null_dacl), user)
+    object_ace = bytearray(descriptor)
+    dacl = struct.unpack_from("<I", object_ace, 16)[0]
+    object_ace[dacl + 8] = 5
+    assert not nt.private_security_descriptor_allowed(bytes(object_ace), user)
+    everyone = bytearray(descriptor)
+    sid = dacl + 8 + 8
+    everyone[sid + 7] = 1
+    struct.pack_into("<I", everyone, sid + 8, 0)
+    assert not nt.private_security_descriptor_allowed(bytes(everyone), user)
