@@ -163,9 +163,11 @@ in the PR body:
 ## Continuous integration
 
 All automated checks must pass before a PR is eligible for merging. PRs with
-failing checks will not be reviewed as a priority.
+failing checks will not be reviewed as a priority. This rule covers every check
+of the CI workflow, also a check that GitHub does not enforce: GitHub can allow
+the merge of a PR with such a red check, but do not merge it.
 
-The [CI workflow](./.github/workflows/ci.yml) runs two jobs:
+The [CI workflow](./.github/workflows/ci.yml) runs four jobs:
 
 1. **checks (format, lint):**
    - `uv run ruff format --check .` — formatting.
@@ -173,6 +175,13 @@ The [CI workflow](./.github/workflows/ci.yml) runs two jobs:
    - `uv run pyright` — type check of `src` and `tests` against the pinned
      dependency types.
 2. **test (py3.11 – py3.14):** `uv run pytest` on every supported Python version.
+3. **test-windows (py3.13):** the whole suite on `windows-latest`.
+4. **test-macos (py3.13):** the whole suite on `macos-15`, with one result line
+   for each test. It includes `tests/test_codex_binary.py`, which checks the
+   sandbox and the loopback network switch of the pinned Codex binary.
+
+Every job runs on pull requests, in the merge queue and on pushes to `main`. A
+failed run of any job is a regression.
 
 A separate [LICENSE-3rdparty workflow](./.github/workflows/license-3rdparty.yml)
 verifies that [`LICENSE-3rdparty.csv`](./LICENSE-3rdparty.csv) matches the current
