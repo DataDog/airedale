@@ -40,7 +40,7 @@ from airedale.config.experiment import (
 )
 from airedale.private_report import open_private_report
 from airedale.skills import _derive_skill_name
-from airedale.workspace_reader import Entry, ReaderError, WorkspaceReader, reader_supported
+from airedale.workspace_reader import Directory, Entry, ReaderError, WorkspaceReader, reader_supported
 
 logger = logging.getLogger(__name__)
 
@@ -219,20 +219,14 @@ def operator_fingerprint(path: Path, *, normalized: set[Fingerprint] | None = No
 def codex_fingerprint(reader: WorkspaceReader, *, normalized: set[Fingerprint] | None = None) -> Fingerprint | None:
     home = ".dd-ai-devx-codex-home"
     try:
-        os.stat(home, dir_fd=reader.fd, follow_symlinks=False)
-    except FileNotFoundError:
-        return None
-    except OSError as exc:
-        raise CaptureError("guard_incomplete") from exc
-    try:
+        if reader.lookup(reader.root, home) is None:
+            return None
         parent = reader.open_directory((home,))
         try:
-            try:
-                os.stat("auth.json", dir_fd=parent, follow_symlinks=False)
-            except FileNotFoundError:
+            if reader.lookup(parent, "auth.json") is None:
                 return None
         finally:
-            os.close(parent)
+            parent.close()
         entry = reader.read((home, "auth.json"), hash_limit=FINGERPRINT_LIMIT)
     except (OSError, ReaderError) as exc:
         raise CaptureError("guard_incomplete") from exc
@@ -302,32 +296,30 @@ class CopyGuard:
                 elif stat.S_ISREG(info.st_mode) and index < len(parts) - 1:
                     break
             target = (workspace / path).resolve().relative_to(workspace.resolve())
-            parent = os.dup(reader.fd)
+            parent = reader.open_directory(())
             try:
                 for part in target.parts[:-1]:
-                    try:
-                        info = os.stat(part, dir_fd=parent, follow_symlinks=False)
-                    except FileNotFoundError:
+                    info = reader.lookup(parent, part)
+                    if info is None:
                         return
-                    if stat.S_ISREG(info.st_mode):
-                        child, _ = reader._open(parent, part, info, directory=False)
-                        os.close(child)
+                    if info.kind == "file":
+                        child_file = reader.open_file_at(parent, part, info)
+                        child_file.close()
                         return
-                    child, _ = reader._open(parent, part, info, directory=True)
-                    os.close(parent)
+                    child = reader.open_directory_at(parent, part, info)
+                    parent.close()
                     parent = child
-                try:
-                    info = os.stat(target.parts[-1], dir_fd=parent, follow_symlinks=False)
-                except FileNotFoundError:
+                info = reader.lookup(parent, target.parts[-1])
+                if info is None:
                     return
-                if stat.S_ISDIR(info.st_mode):
+                if info.kind == "directory":
                     if leaf_is_link:
                         raise CaptureError("guard_incomplete")
-                    child, _ = reader._open(parent, target.parts[-1], info, directory=True)
-                    os.close(child)
+                    child = reader.open_directory_at(parent, target.parts[-1], info)
+                    child.close()
                     return
             finally:
-                os.close(parent)
+                parent.close()
             entry = reader.read(target.parts, hash_limit=FINGERPRINT_LIMIT)
         except (OSError, ValueError, ReaderError) as exc:
             raise CaptureError("guard_incomplete") from exc
@@ -671,18 +663,15 @@ class FilesCapture:
         retention_limit = self.config.max_bytes + 2 * TEXT_INPUT_LIMIT
         self.budget_dropped.clear()
 
-        async def visit(fd: int, prefix: str) -> None:
+        async def visit(directory: Directory, prefix: str) -> None:
             nonlocal retained_bytes
             try:
-                with os.scandir(fd) as stream:
-                    names = sorted((item.name for item in stream), key=os.fsencode)
-            except PermissionError:
-                refused[self._name(prefix)] = "unreadable"
+                listed_entries = sorted(reader.listing(directory), key=lambda item: os.fsencode(item.name))
+            except ReaderError as exc:
+                refused[self._name(prefix)] = exc.reason
                 return
-            except OSError:
-                refused[self._name(prefix)] = "changed_during_capture"
-                return
-            for native in names:
+            for listed in listed_entries:
+                native = listed.name
                 if deadline is not None and self.clock() >= deadline:
                     raise CaptureError("timeout")
                 path = f"{prefix}/{native}" if prefix else native
@@ -691,15 +680,15 @@ class FilesCapture:
                     await asyncio.sleep(0)
                     continue
                 try:
-                    info = reader._stat(fd, native)
-                    if stat.S_ISDIR(info.st_mode):
-                        child, _ = reader._open(fd, native, info, directory=True)
+                    info = reader.stat_listed(directory, listed)
+                    if info.kind == "directory":
+                        child = reader.open_directory_at(directory, native, info)
                         try:
                             await visit(child, path)
                         finally:
-                            os.close(child)
+                            child.close()
                     else:
-                        entry = reader.read_stat(fd, native, info)
+                        entry = reader.read_stat(directory, native, info)
                         if entry.reason in ("changed_during_capture", "unreadable"):
                             refused[display] = entry.reason
                         else:
@@ -732,7 +721,7 @@ class FilesCapture:
             if deadline is not None and self.clock() >= deadline:
                 raise CaptureError("timeout")
 
-        await visit(reader.fd, "")
+        await visit(reader.root, "")
         return found, refused
 
     async def baseline(self) -> None:
@@ -1610,17 +1599,17 @@ class GitCapture:
             return None, exc.reason
         try:
             try:
-                info = reader._stat(parent, parts[-1])
+                info = reader.stat_at(parent, parts[-1])
             except ReaderError as exc:
                 if record.status == "A":
                     return None, exc.reason
                 return Entry(kind=old_kind, reason=exc.reason), exc.reason
             if record.nested:
-                if not stat.S_ISDIR(info.st_mode):
+                if info.kind != "directory":
                     return None, "changed_during_capture"
                 try:
-                    fd, _ = reader._open(parent, parts[-1], info, directory=True)
-                    os.close(fd)
+                    child = reader.open_directory_at(parent, parts[-1], info)
+                    child.close()
                 except ReaderError as exc:
                     return None, exc.reason
                 return Entry(kind="other"), None
@@ -1632,7 +1621,7 @@ class GitCapture:
                 entry = replace(entry, kind="other")
             return entry, entry.reason if entry.reason in ("unreadable", "changed_during_capture") else None
         finally:
-            os.close(parent)
+            parent.close()
 
     async def capture(self) -> dict:
         if self.error:

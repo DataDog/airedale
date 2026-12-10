@@ -52,6 +52,38 @@ class Entry:
 Hook = Callable[[str, str], None]
 
 
+@dataclass(frozen=True)
+class Meta:
+    kind: str
+    identity: tuple[int, int]
+    size: int
+    mtime_ns: int
+    marker: tuple[int, ...]
+    native: os.stat_result
+
+
+@dataclass(frozen=True)
+class Listed:
+    name: str
+
+
+@dataclass
+class Directory:
+    fd: int
+
+    def close(self) -> None:
+        os.close(self.fd)
+
+
+@dataclass
+class File:
+    fd: int
+    info: os.stat_result
+
+    def close(self) -> None:
+        os.close(self.fd)
+
+
 def _kind(info: os.stat_result) -> str:
     if stat.S_ISREG(info.st_mode):
         return "file"
@@ -66,6 +98,17 @@ def _identity(info: os.stat_result) -> tuple[int, int, str]:
     return info.st_dev, info.st_ino, _kind(info)
 
 
+def _meta(info: os.stat_result) -> Meta:
+    return Meta(
+        kind=_kind(info),
+        identity=(info.st_dev, info.st_ino),
+        size=info.st_size,
+        mtime_ns=info.st_mtime_ns,
+        marker=(info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns),
+        native=info,
+    )
+
+
 def _part(name: str) -> None:
     if not name or name in (".", "..") or "/" in name or "\0" in name:
         raise ReaderError("changed_during_capture")
@@ -75,10 +118,10 @@ class WorkspaceReader:
     def __init__(self, root: str | Path, *, hook: Hook | None = None):
         if not reader_supported():
             raise ReaderError("unsafe_platform")
-        self.root = os.fspath(root)
+        self.root_path = os.fspath(root)
         self.hook = hook
         try:
-            self.fd = os.open(self.root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+            self.fd = os.open(self.root_path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
         except OSError as exc:
             raise ReaderError("baseline_failed") from exc
         try:
@@ -87,13 +130,14 @@ class WorkspaceReader:
             os.close(self.fd)
             raise ReaderError("baseline_failed") from exc
         self.identity = (root_stat.st_dev, root_stat.st_ino)
+        self.root = Directory(self.fd)
 
     def close(self) -> None:
-        os.close(self.fd)
+        self.root.close()
 
     def check_root(self) -> None:
         try:
-            fd = os.open(self.root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+            fd = os.open(self.root_path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
             try:
                 info = os.fstat(fd)
                 if (info.st_dev, info.st_ino) != self.identity:
@@ -139,45 +183,73 @@ class WorkspaceReader:
             os.close(fd)
             raise
 
-    def open_directory(self, parts: tuple[str, ...]) -> int:
-        fd = os.dup(self.fd)
+    def lookup(self, parent: Directory, name: str) -> Meta | None:
+        _part(name)
         try:
-            for name in parts:
-                before = self._stat(fd, name)
-                if _kind(before) != "directory":
-                    raise ReaderError("changed_during_capture")
-                child, _ = self._open(fd, name, before, directory=True)
-                os.close(fd)
-                fd = child
-            return fd
-        except BaseException:
-            os.close(fd)
-            raise
-
-    def names(self, parts: tuple[str, ...] = ()) -> list[str]:
-        fd = self.open_directory(parts)
-        try:
-            with os.scandir(fd) as entries:
-                return [entry.name for entry in entries]
+            return _meta(os.stat(name, dir_fd=parent.fd, follow_symlinks=False))
+        except FileNotFoundError:
+            return None
         except PermissionError as exc:
             raise ReaderError("unreadable") from exc
         except OSError as exc:
             raise ReaderError("changed_during_capture") from exc
-        finally:
-            os.close(fd)
 
-    def read_at(self, parent: int, name: str, *, hash_limit: int | None = None) -> Entry:
-        return self.read_stat(parent, name, self._stat(parent, name), hash_limit=hash_limit)
+    def stat_at(self, parent: Directory, name: str) -> Meta:
+        return _meta(self._stat(parent.fd, name))
 
-    def read_stat(self, parent: int, name: str, before: os.stat_result, *, hash_limit: int | None = None) -> Entry:
-        kind = _kind(before)
-        if kind != "file":
-            return Entry(kind=kind, mtime_ns=before.st_mtime_ns, inode=before.st_ino)
-        fd, opened = self._open(parent, name, before, directory=False)
+    def listing(self, directory: Directory) -> list[Listed]:
         try:
-            return self._read_file(fd, opened, HASH_LIMIT if hash_limit is None else hash_limit)
+            with os.scandir(directory.fd) as entries:
+                return [Listed(entry.name) for entry in entries]
+        except PermissionError as exc:
+            raise ReaderError("unreadable") from exc
+        except OSError as exc:
+            raise ReaderError("changed_during_capture") from exc
+
+    def stat_listed(self, directory: Directory, listed: Listed) -> Meta:
+        return self.stat_at(directory, listed.name)
+
+    def open_directory_at(self, parent: Directory, name: str, before: Meta) -> Directory:
+        fd, _ = self._open(parent.fd, name, before.native, directory=True)
+        return Directory(fd)
+
+    def open_file_at(self, parent: Directory, name: str, before: Meta) -> File:
+        fd, info = self._open(parent.fd, name, before.native, directory=False)
+        return File(fd, info)
+
+    def open_directory(self, parts: tuple[str, ...]) -> Directory:
+        directory = Directory(os.dup(self.root.fd))
+        try:
+            for name in parts:
+                before = self.stat_at(directory, name)
+                if before.kind != "directory":
+                    raise ReaderError("changed_during_capture")
+                child = self.open_directory_at(directory, name, before)
+                directory.close()
+                directory = child
+            return directory
+        except BaseException:
+            directory.close()
+            raise
+
+    def names(self, parts: tuple[str, ...] = ()) -> list[str]:
+        directory = self.open_directory(parts)
+        try:
+            return [item.name for item in self.listing(directory)]
         finally:
-            os.close(fd)
+            directory.close()
+
+    def read_at(self, parent: Directory, name: str, *, hash_limit: int | None = None) -> Entry:
+        return self.read_stat(parent, name, self.stat_at(parent, name), hash_limit=hash_limit)
+
+    def read_stat(self, parent: Directory, name: str, before: Meta, *, hash_limit: int | None = None) -> Entry:
+        if before.kind != "file":
+            return Entry(kind=before.kind, mtime_ns=before.mtime_ns, inode=before.identity[1])
+        file = self.open_file_at(parent, name, before)
+        try:
+            return self._read_file(file.fd, file.info, HASH_LIMIT if hash_limit is None else hash_limit)
+        finally:
+            file.close()
 
     def read(self, parts: tuple[str, ...], *, hash_limit: int | None = None) -> Entry:
         if not parts:
@@ -186,7 +258,7 @@ class WorkspaceReader:
         try:
             return self.read_at(parent, parts[-1], hash_limit=hash_limit)
         finally:
-            os.close(parent)
+            parent.close()
 
     def _read_file(self, fd: int, info: os.stat_result, hash_limit: int) -> Entry:
         digest = hashlib.sha256()
