@@ -267,6 +267,7 @@ list). The `env` table is an exception: each of its keys falls back separately.
 | `codex_sandbox` | string | Default Codex sandbox: `"read-only"` (default), `"workspace-write"` or `"danger-full-access"`. Codex only; see [Codex sandbox](#codex-sandbox) |
 | `codex_network_access` | bool | Default network access of the `workspace-write` Codex sandbox (default `false`); see [Codex sandbox](#codex-sandbox) |
 | `env` | table | Default agent environment rules; see [Agent environment](#agent-environment) |
+| `evaluators` | array of tables | Default checks for tasks that do not set `evaluators`; a task list replaces this list. |
 
 #### Scenario fields (`[scenarios.<name>]`)
 
@@ -453,10 +454,61 @@ forbids duplicate keys, so a repeated id is a parse error.
 | Key | Type | Required | Description |
 |-----|------|----------|-------------|
 | `prompt` | string | yes | User prompt sent to the model |
-| `criteria` | list of strings | yes | Rubric criteria (one judge call each; must be non-empty) |
+| `criteria` | list of strings | no | Rubric criteria (one judge call each). Required unless a scored evaluator is configured. |
 | `description` | string | no | Human-readable task description |
 | `context` | string | no | Extra context appended to the prompt |
-| `latency_threshold_ms` | int | no | Latency threshold (reported in metadata only) |
+| `latency_threshold_ms` | int | no | Latency limit used by an explicit `latency` evaluator when `max_ms` is omitted; otherwise reported only. |
+| `evaluators` | array of tables | no | Deterministic output checks; a task list replaces the default list. |
+
+#### Deterministic evaluators
+
+A task can use deterministic checks next to the judge or without it. At least
+one scored check or a non-empty `criteria` list is required. An empty task list
+`evaluators = []` disables default checks for that task.
+
+```toml
+[tasks.response]
+prompt = "Return a count as JSON."
+evaluators = [
+  { type = "json_match", expected = { count = 12 } },
+  { type = "tool_calls", forbid = ["Write", "write", "apply_patch"] },
+  { type = "latency", max_ms = 30000, report_only = true },
+]
+```
+
+Each entry has `type`, optional `name` (defaults to the type),
+`pass_threshold` (default `1.0`, range 0 to 1), and `report_only` (default
+`false`). Labels must match `[A-Za-z0-9_-]+`, be unique per task, and cannot be
+`rubric_score` or `decisions_rubric_score`. Give each entry a `name` when a
+task has more than one check of the same type.
+
+| Type | Settings | Score |
+|------|----------|-------|
+| `regex` | `pattern`: Python regular expression | 1 when the pattern occurs in the answer; otherwise 0. |
+| `json_match` | `expected`: JSON-compatible TOML value; `mode`: `subset` (default) or `exact` | Fraction of matching leaf paths. Arrays and empty nested objects are leaves. Exact mode also counts extra paths. |
+| `tool_calls` | `forbid`, `require`: lists of tool names; at least one must be non-empty | Fraction of rules that hold. A trailing `*` matches a prefix. |
+| `latency` | `max_ms`: positive integer, or use the task's `latency_threshold_ms` | 1 when agent run time is within the limit; otherwise 0. |
+
+JSON comparison is recursive and type-sensitive: a Boolean does not equal a
+number. An answer can be JSON or contain exactly one fenced JSON block. A
+non-finite number or a TOML date in `expected` is not allowed.
+
+Tool names match exactly and are case-sensitive. Nested and failed calls also
+count. The result metadata lists up to 50 distinct names seen in the run. Check
+the names for each engine before writing a `forbid` rule:
+
+| Engine | Examples |
+|--------|----------|
+| Claude | `Write`, `Bash`, `mcp.<server>.<tool>` |
+| Codex | `apply_patch`, `shell`, `mcp.<server>.<tool>` |
+| Pi | `write`, `bash` |
+
+A latency check adds `checks.run_ms` to task output. It measures the agent run,
+not workspace setup or capture. Each check reports a separate score and
+assessment. The summary uses the lowest scored evaluator value for each run;
+a run passes only when all scored checks pass. `report_only` checks do not
+change the score or gate. `--min-score` checks the mean of these run scores for
+each cell and fails on missing scored results.
 
 ---
 
@@ -823,7 +875,7 @@ uv run --frozen airedale experiment.toml --gateway-config gateway.toml --no-prog
 
 ### Threshold
 
-The rubric marks one run as passing at its `pass_threshold` of `0.8`. `--min-score 0.8` uses the same value for the mean of each cell.
+The rubric marks one run as passing at its `pass_threshold` of `0.8`. With multiple scored evaluators, the run score is their lowest value. `--min-score 0.8` checks the mean run score of each cell.
 
 ### Exit codes
 

@@ -1302,6 +1302,12 @@ class TestCodexSandbox:
 
 
 class TestTaskEvaluators:
+    def test_example_loads_evaluator_labels(self):
+        from pathlib import Path
+
+        task = load_experiment(Path(__file__).resolve().parents[1] / "examples" / "experiment.toml").tasks[0]
+        assert [entry.name for entry in task.evaluators] == ["json_match", "tool_calls"]
+
     def test_no_entries_keeps_task(self, tmp_path):
         from airedale.config.experiment import TaskConfig
 
