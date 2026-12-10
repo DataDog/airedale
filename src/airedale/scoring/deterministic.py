@@ -90,19 +90,22 @@ def _json_equal(left: Any, right: Any) -> bool:
 
 
 def _leaves(value: Any, path: tuple[str, ...] = ()) -> dict[tuple[str, ...], Any]:
-    if isinstance(value, dict) and value:
-        result: dict[tuple[str, ...], Any] = {}
-        for key, child in value.items():
-            result.update(_leaves(child, (*path, key)))
-        return result
-    return {path: value}
+    result: dict[tuple[str, ...], Any] = {}
+    pending = [(path, value)]
+    while pending:
+        current_path, current = pending.pop()
+        if isinstance(current, dict) and current:
+            pending.extend(((*current_path, key), child) for key, child in reversed(list(current.items())))
+        else:
+            result[current_path] = current
+    return result
 
 
 def _parse_answer(answer: str) -> Any:
     try:
         return json.loads(answer.strip())
     except (ValueError, RecursionError):
-        blocks = re.findall(r"```[^\n`]*\n(.*?)```", answer, flags=re.DOTALL)
+        blocks = re.findall(r"^[ \t]*```[^\n`]*\n(.*?)^[ \t]*```[ \t]*\r?$", answer, flags=re.DOTALL | re.MULTILINE)
         if len(blocks) == 1:
             try:
                 return json.loads(blocks[0].strip())
@@ -132,7 +135,7 @@ class JsonMatchEvaluator(_Evaluator):
         ]
         return (
             matched / denominator,
-            f"{matched} of {denominator} expected values match.",
+            f"{matched} of {denominator} {'leaf paths' if self.mode == 'exact' else 'expected values'} match.",
             {
                 "missing": missing,
                 "different": different,

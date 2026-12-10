@@ -297,7 +297,7 @@ def render_summary(summaries: list[ExperimentSummary]) -> list[str]:
     lines.append("Pass: passed runs / all runs. Latency: mean per run. TOTAL: same weight for each cell with a score.")
     if multiple:
         lines.append(
-            "With several evaluators, the score of a run is its lowest evaluator score, and a run passes when all its evaluators pass."
+            "With several evaluators, the score of a run is its lowest scored evaluator score, and a run passes when all scored evaluators pass."
         )
     if count < len(summaries):
         lines.append(f"TOTAL Score covers {count} of {len(summaries)} cells.")

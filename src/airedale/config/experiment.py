@@ -931,7 +931,7 @@ def _parse_evaluators(
                 raise ConfigError(f"{prefix}: pattern must be a string")
             try:
                 re.compile(pattern)
-            except re.error as exc:
+            except (re.error, OverflowError) as exc:
                 raise ConfigError(f"{prefix}: pattern is not a valid regular expression") from exc
             entries.append(RegexEvaluatorConfig(**common, pattern=pattern))
         elif kind == "json_match":

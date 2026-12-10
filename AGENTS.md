@@ -672,9 +672,10 @@ def slugify(value: str) -> str: ...
     `RubricEvaluator`; `"decisions"` selects `DecisionsRubricEvaluator` with
     the configured threshold or `0.5`. The task's deterministic evaluators follow the judge.
   - `project_name` = `project`
-  - `config` carrying `model_name`, `scenario`, `task` id, `judge_model`,
+  - `config` carrying `model_name`, `scenario`, `task` id,
     `mcp_servers` (redacted via `to_safe_dict()`), `gateway_enabled`
-  - For Decisions, `config` and `tags` record `judge_type = "decisions"` and
+  - When the task has criteria, `config` and `tags` include `judge_model`.
+  - For Decisions with criteria, `config` and `tags` record `judge_type = "decisions"` and
     `judge_model = "gpt-6-luna"`; `config` also records `decisions_threshold`.
   - `config["evaluators"]` records task checks when configured; the dataset does not store them.
   - A criteria-free task has no judge. The task output has `checks.run_ms` only when a latency check is configured.

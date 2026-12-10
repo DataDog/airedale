@@ -1366,6 +1366,7 @@ class TestTaskEvaluators:
             ('{type = "unknown"}', "unknown evaluator type"),
             ('{type = "regex", pattern = "x", extra = true}', "unknown keys"),
             ('{type = "regex", pattern = "["}', "pattern"),
+            ('{type = "regex", pattern = "a{99999999999999999999}"}', "pattern"),
             ('{type = "regex", name = "bad.name", pattern = "x"}', "name"),
             ('{type = "regex", name = "rubric_score", pattern = "x"}', "name"),
             ('{type = "regex", pattern = "x", pass_threshold = 1.1}', "pass_threshold"),

@@ -46,12 +46,38 @@ def test_regex(pattern, answer, score):
         (12, "NaN", "subset", 0.0),
         ({"a.b": 1}, '{"a": {"b":1}}', "subset", 0.0),
         ({"a": 1}, 'answer:\n```json\n{"a":1}\n```', "subset", 1.0),
+        ({"text": "before ``` after"}, '```json\n{"text":"before ``` after"}\n```', "subset", 1.0),
         ({"a": 1}, '```json\n{"a":1}\n```\n```\n{}\n```', "subset", 0.0),
     ],
 )
 def test_json_match(expected, answer, mode, score):
     config = JsonMatchEvaluatorConfig(type="json_match", name="json_match", expected=expected, mode=mode)
     assert evaluate(config, {"answer": answer}).value == score
+
+
+def test_deep_json_does_not_raise(monkeypatch):
+    from airedale.scoring import deterministic
+
+    answer = '{"a":' * 1200 + "1" + "}" * 1200
+    config = JsonMatchEvaluatorConfig(type="json_match", name="json_match", expected={"a": 1})
+    assert evaluate(config, {"answer": answer}).value == 0.0
+    value = 1
+    for _ in range(1200):
+        value = {"a": value}
+    monkeypatch.setattr(deterministic, "_parse_answer", lambda answer: value)
+    result = evaluate(config, {"answer": answer})
+    assert result.value == 0.0
+    assert result.metadata == {"missing": [["a"]], "different": [], "unexpected_count": 1}
+
+
+def test_json_metadata_and_exact_reasoning():
+    config = JsonMatchEvaluatorConfig(
+        type="json_match", name="json_match", expected={"missing": 1, "different": {"child": 2}}, mode="exact"
+    )
+    result = evaluate(config, {"answer": '{"different":{"child":3},"extra":{}}'})
+    assert result.value == 0.0
+    assert result.metadata == {"missing": [["missing"]], "different": [["different", "child"]], "unexpected_count": 1}
+    assert result.reasoning == "0 of 3 leaf paths match."
 
 
 def test_tool_rules_and_metadata():
@@ -71,7 +97,9 @@ def test_tool_rules_and_metadata():
 
 def test_latency_and_missing_data():
     config = LatencyEvaluatorConfig(type="latency", name="latency", max_ms=10)
-    assert evaluate(config, {"checks": {"run_ms": 10}}).value == 1.0
+    result = evaluate(config, {"checks": {"run_ms": 10}})
+    assert result.value == 1.0
+    assert result.metadata == {"run_ms": 10, "max_ms": 10}
     assert evaluate(config, {"checks": {"run_ms": 11}}).value == 0.0
     with pytest.raises(DeterministicEvaluatorError, match="checks.run_ms"):
         evaluate(config, {})

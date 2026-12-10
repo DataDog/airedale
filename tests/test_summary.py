@@ -103,7 +103,8 @@ class TestMultipleEvaluators:
         assert summary.scores == [0.9, 0.0]
         assert summary.passes == 1 and summary.errors == 0
         assert "  EVALUATORS" in render_summary([summary])
-        assert any("lowest evaluator score" in line for line in render_summary([summary]))
+        assert any("lowest scored evaluator score" in line for line in render_summary([summary]))
+        assert any("all scored evaluators pass" in line for line in render_summary([summary]))
 
     def test_missing_scored_label_is_error(self):
         summary = cell()

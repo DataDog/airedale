@@ -43,6 +43,13 @@ def test_invalid_criteria_with_evaluator_exits_config_error(tmp_path, capsys):
     assert "criteria must be a list of strings" in capsys.readouterr().err
 
 
+def test_oversized_regex_exits_config_error(tmp_path, capsys):
+    config = write_experiment_toml(tmp_path)
+    config.write_text(config.read_text() + '\nevaluators = [{type = "regex", pattern = "a{99999999999999999999}"}]\n')
+    assert main([str(config), "--dry-run"]) == 2
+    assert "Task 'task1' evaluator 1 ('regex'): pattern is not a valid regular expression" in capsys.readouterr().err
+
+
 @pytest.mark.parametrize("two_labels", [False, True])
 @pytest.mark.parametrize("fail", [False, True])
 def test_cli_deterministic_gate(tmp_path, monkeypatch, capsys, ddtrace_experiment, two_labels, fail):
