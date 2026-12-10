@@ -20,10 +20,10 @@ classifiers = [
 ]
 dependencies = [
     "ddtrace==4.17.2",
-    "anthropic==2.14.0",
-    "openai==3.60.0",
-    "claude-agent-sdk==0.2.189",
-    "openai-codex==0.172.0",
+    "anthropic==2.17.0",
+    "openai==3.65.0",
+    "claude-agent-sdk==0.2.190",
+    "openai-codex==0.174.0",
     "mcp==1.30.0",
     "httpx==0.29.0",
     "rich==15.0.0",
