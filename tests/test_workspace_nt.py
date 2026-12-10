@@ -1,0 +1,257 @@
+# Unless explicitly stated otherwise all files in this repository are licensed under the Apache-2.0 License.
+#
+# This product includes software developed at Datadog (https://www.datadoghq.com/) Copyright 2026-present Datadog, Inc.
+
+from __future__ import annotations
+
+import csv
+import ctypes
+import mmap
+import os
+import struct
+import subprocess
+import sys
+from dataclasses import replace
+from types import SimpleNamespace
+
+import pytest
+
+from airedale import nt_files as nt
+from airedale import workspace_reader as module
+from airedale.workspace_reader import ReaderError, WorkspaceReader
+
+pytestmark = pytest.mark.skipif(os.name != "nt", reason="Windows NT API required")
+
+
+@pytest.fixture
+def root(tmp_path):
+    path = tmp_path / "root"
+    path.mkdir()
+    (path / "sub").mkdir()
+    (path / "sub" / "file").write_bytes(b"original")
+    return path
+
+
+def test_root_probe_plain_directory(root):
+    reader = WorkspaceReader(root)
+    try:
+        facts = module._nt_facts(reader.root.fd)
+        assert facts.kind == "directory"
+        module._nt_case_clear(reader.root.fd)
+        assert reader.read(("sub", "file")).content == b"original"
+    finally:
+        reader.close()
+
+
+def test_change_during_read_writer_opens(root, monkeypatch):
+    original_read = os.read
+    failures = []
+
+    def read(fd, size):
+        try:
+            (root / "sub" / "file").write_bytes(b"different")
+        except PermissionError as exc:
+            failures.append(getattr(exc, "winerror", None))
+        return original_read(fd, size)
+
+    reader = WorkspaceReader(root)
+    try:
+        monkeypatch.setattr(module.os, "read", read)
+        entry = reader.read(("sub", "file"))
+        assert failures and set(failures) == {32}
+        assert entry.content == b"original"
+    finally:
+        reader.close()
+
+
+def test_change_during_read_writer_holds_handle(root):
+    reader = WorkspaceReader(root)
+    try:
+        with (root / "sub" / "file").open("r+b"), pytest.raises(ReaderError, match="changed_during_capture"):
+            reader.read(("sub", "file"))
+    finally:
+        reader.close()
+
+
+def test_change_during_read_mapped_view(root):
+    reader = WorkspaceReader(root)
+    try:
+        with (root / "sub" / "file").open("r+b") as file:
+            view = mmap.mmap(file.fileno(), 0, access=mmap.ACCESS_WRITE)
+        try:
+            with pytest.raises(ReaderError, match="changed_during_capture"):
+                reader.read(("sub", "file"))
+        finally:
+            view.close()
+    finally:
+        reader.close()
+
+
+def test_other_volume_not_entered(root, monkeypatch):
+    reader = WorkspaceReader(root)
+    original = module._nt_facts
+
+    def other_volume(handle):
+        facts = original(handle)
+        return replace(facts, identity=(facts.identity[0] + 1, facts.identity[1]))
+
+    try:
+        monkeypatch.setattr(module, "_nt_facts", other_volume)
+        with pytest.raises(ReaderError, match="changed_during_capture"):
+            reader.read(("sub", "file"))
+    finally:
+        reader.close()
+
+
+def test_offline_file_is_other(root):
+    if sys.platform != "win32":
+        pytest.skip("Windows NT API required")
+    set_attributes = ctypes.WinDLL("kernel32", use_last_error=True).SetFileAttributesW
+    set_attributes.argtypes = [ctypes.c_wchar_p, ctypes.c_uint32]
+    set_attributes.restype = ctypes.c_int
+    path = root / "sub" / "file"
+    assert set_attributes(str(path), 0x1000)
+    try:
+        reader = WorkspaceReader(root)
+        try:
+            entry = reader.read(("sub", "file"))
+            assert entry.kind == "other" and entry.content is None
+        finally:
+            reader.close()
+    finally:
+        assert set_attributes(str(path), 0x80)
+
+
+@pytest.mark.parametrize("location", ["root", "subdirectory"])
+@pytest.mark.parametrize("result", ["case_sensitive", "not_supported"])
+def test_case_flag_forced(root, monkeypatch, location, result):
+    original = nt.query_information
+    active = location == "root"
+
+    def query(handle, information_class, size, *, volume=False):
+        if active and information_class == 71 and not volume:
+            if result == "not_supported":
+                raise nt.NtError(0xC00000BB)
+            return struct.pack("<I", 1)
+        return original(handle, information_class, size, volume=volume)
+
+    monkeypatch.setattr(nt, "query_information", query)
+    if location == "root":
+        with pytest.raises(ReaderError, match="unsafe_platform"):
+            WorkspaceReader(root)
+        return
+    reader = WorkspaceReader(root)
+    active = True
+    opened = []
+    original_open = nt.open_handle
+
+    def open_handle(name, **kwargs):
+        opened.append(name)
+        return original_open(name, **kwargs)
+
+    monkeypatch.setattr(nt, "open_handle", open_handle)
+    try:
+        with pytest.raises(ReaderError, match="changed_during_capture"):
+            reader.read(("sub", "file"))
+        assert "file" not in opened
+    finally:
+        reader.close()
+
+
+@pytest.mark.parametrize("location", ["root", "subdirectory"])
+def test_case_flag_set_with_fsutil(root, location):
+    path = root if location == "root" else root / "sub"
+    result = subprocess.run(["fsutil", "file", "setCaseSensitiveInfo", str(path), "enable"], capture_output=True)
+    if result.returncode:
+        if os.environ.get("GITHUB_ACTIONS") == "true":
+            pytest.fail(f"cannot set case flag: {result.stderr.decode(errors='replace')}")
+        pytest.skip("case-sensitive directory flag not available")
+    try:
+        if location == "root":
+            with pytest.raises(ReaderError, match="unsafe_platform"):
+                WorkspaceReader(root)
+        else:
+            reader = WorkspaceReader(root)
+            try:
+                with pytest.raises(ReaderError, match="changed_during_capture"):
+                    reader.read(("sub", "file"))
+            finally:
+                reader.close()
+    finally:
+        subprocess.run(
+            ["fsutil", "file", "setCaseSensitiveInfo", str(path), "disable"], check=True, capture_output=True
+        )
+
+
+@pytest.mark.parametrize("path", ["C:workspace", "\\workspace", "C:", "\\\\server\\share\\workspace"])
+def test_root_scope_refused_path(path, monkeypatch):
+    def fail(*args, **kwargs):
+        pytest.fail("unsafe root reached an NT open")
+
+    monkeypatch.setattr(nt, "open_handle", fail)
+    with pytest.raises(ReaderError, match="unsafe_platform"):
+        WorkspaceReader(path)
+
+
+@pytest.mark.parametrize("failure", ["access", "unsupported", "filesystem", "remote", "old_build"])
+def test_root_scope_refused(root, monkeypatch, failure):
+    original = nt.query_information
+
+    def query(handle, information_class, size, *, volume=False):
+        if not volume and information_class == 35:
+            if failure == "access":
+                raise nt.NtError(0xC0000022)
+            if failure == "unsupported":
+                raise nt.NtError(0xC0000003)
+        if volume and information_class == 5 and failure == "filesystem":
+            return struct.pack("<III", 0, 255, 8) + "FATX".encode("utf-16-le")
+        if volume and information_class == 4 and failure == "remote":
+            return struct.pack("<II", 7, 0x10)
+        return original(handle, information_class, size, volume=volume)
+
+    monkeypatch.setattr(nt, "query_information", query)
+    monkeypatch.setattr(nt, "list_directory", lambda handle: pytest.fail("unsafe root was listed"))
+    if failure == "old_build":
+        monkeypatch.setattr(sys, "getwindowsversion", lambda: SimpleNamespace(platform_version=(10, 0, 17762)))
+    with pytest.raises(ReaderError, match="unsafe_platform"):
+        WorkspaceReader(root)
+
+
+def test_unreadable_file_with_deny_entry(root):
+    result = subprocess.run(["whoami", "/user", "/fo", "csv", "/nh"], capture_output=True, text=True, check=True)
+    sid = next(csv.reader(result.stdout.splitlines()))[1]
+    path = root / "sub" / "file"
+    target = f"*{sid}"
+    subprocess.run(["icacls", str(path), "/deny", target + ":(R)"], check=True, capture_output=True)
+    try:
+        reader = WorkspaceReader(root)
+        try:
+            with pytest.raises(ReaderError, match="unreadable"):
+                reader.read(("sub", "file"))
+        finally:
+            reader.close()
+    finally:
+        subprocess.run(["icacls", str(path), "/remove:d", target], check=True, capture_output=True)
+
+
+def test_short_and_long_names_unique(root, record_property):
+    if sys.platform != "win32":
+        pytest.skip("Windows NT API required")
+    path = root / "sensitive_data"
+    path.write_bytes(b"x")
+    short_name = ctypes.WinDLL("kernel32", use_last_error=True).GetShortPathNameW
+    short_name.argtypes = [ctypes.c_wchar_p, ctypes.c_wchar_p, ctypes.c_uint32]
+    short_name.restype = ctypes.c_uint32
+    buffer = ctypes.create_unicode_buffer(32768)
+    assert short_name(str(path), buffer, len(buffer))
+    alias = os.path.basename(buffer.value)
+    if alias.casefold() == path.name.casefold():
+        record_property("short_names", "not enabled for this volume")
+        return
+    reader = WorkspaceReader(root)
+    try:
+        with pytest.raises(nt.NtError) as exc:
+            nt.open_handle(alias, parent=reader.root.fd, access=0x100080, share=7, disposition=2, options=0x200060)
+        assert exc.value.category == "name_taken"
+    finally:
+        reader.close()

@@ -11,6 +11,7 @@ from types import SimpleNamespace
 import pytest
 
 from airedale import nt_files as nt
+from airedale import workspace_reader as reader
 
 
 def test_record_layouts():
@@ -111,6 +112,55 @@ def test_root_path_form_refuses(path):
 
 def test_root_path_form_accepts():
     assert nt.valid_root_form("C:\\x\\y")
+
+
+def test_reader_handle_facts(monkeypatch):
+    basic = bytearray(40)
+    struct.pack_into("<qq", basic, 16, 1234, 2345)
+    standard = bytearray(24)
+    struct.pack_into("<q", standard, 8, 7)
+    volume = bytearray(12)
+    struct.pack_into("<I", volume, 8, 42)
+    values = {
+        (35, False): struct.pack("<II", 0x80, 0),
+        (4, False): bytes(basic),
+        (5, False): bytes(standard),
+        (6, False): struct.pack("<q", 101),
+        (1, True): bytes(volume),
+    }
+    monkeypatch.setattr(nt, "query_information", lambda handle, cls, size, *, volume=False: values[(cls, volume)])
+    facts = reader._nt_facts(1)
+    assert facts.kind == "file"
+    assert facts.identity == (42, 101)
+    assert facts.marker == (42, 101, 7, 1234, 2345)
+
+
+def test_reader_open_rejects_changed_volume(monkeypatch):
+    instance = object.__new__(reader.NtWorkspaceReader)
+    instance.identity = (42, 1)
+    instance.hook = None
+    facts = reader.Meta("directory", (43, 2), 0, 0, (43, 2, 0, 0, 0))
+    closed = []
+    monkeypatch.setattr(nt, "open_handle", lambda *args, **kwargs: 99)
+    monkeypatch.setattr(nt, "close_handle", closed.append)
+    monkeypatch.setattr(reader, "_nt_facts", lambda handle: facts)
+    with pytest.raises(reader.ReaderError, match="changed_during_capture"):
+        instance.open_directory_at(reader.Directory(8, windows=True), "entry", facts)
+    assert closed == [99]
+
+
+def test_reader_open_rejects_unsafe_name_before_call(monkeypatch):
+    instance = object.__new__(reader.NtWorkspaceReader)
+    instance.identity = (42, 1)
+    instance.hook = None
+    facts = reader.Meta("directory", (42, 2), 0, 0, (42, 2, 0, 0, 0))
+
+    def fail(*args, **kwargs):
+        pytest.fail("invalid name reached the NT open")
+
+    monkeypatch.setattr(nt, "open_handle", fail)
+    with pytest.raises(reader.ReaderError, match="changed_during_capture"):
+        instance.open_directory_at(reader.Directory(8, windows=True), "a/b", facts)
 
 
 def test_open_rejects_unsafe_names_before_system_call(monkeypatch):
