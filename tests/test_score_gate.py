@@ -18,6 +18,18 @@ def summary(rows, *, expected=3, warning=None):
     return ExperimentRunSummary("exp", "url", "model", "scenario", "task", rows, warning, expected)
 
 
+def test_cross_run_minimum_reports_each_failing_label():
+    rows = [
+        {"evaluations": {"a": {"value": 0.0 if i == 0 else 1.0}, "b": {"value": 0.0 if i == 1 else 1.0}}}
+        for i in range(5)
+    ]
+    source = summary(rows, expected=5)
+    source.scored_labels = ("a", "b")
+    result = check_scores([source], 0.8)
+    assert not result[0].passed
+    assert "below 0.80: a in 1 of 5 runs, b in 1 of 5 runs" in format_report(result, 0.8)[0]
+
+
 class TestCheckScores:
     def test_pass(self):
         result = check_scores([summary([row(0.9), row(0.8), row(0.7)])], 0.8)

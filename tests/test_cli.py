@@ -35,6 +35,59 @@ def write_experiment_toml(tmp_path: Path) -> Path:
     return p
 
 
+@pytest.mark.parametrize("two_labels", [False, True])
+@pytest.mark.parametrize("fail", [False, True])
+def test_cli_deterministic_gate(tmp_path, monkeypatch, capsys, ddtrace_experiment, two_labels, fail):
+    from airedale import experiment as exp
+    from airedale.types import HarnessResult
+
+    class Managed:
+        def __init__(self, specs):
+            pass
+
+        async def __aenter__(self):
+            pass
+
+        async def __aexit__(self, *args):
+            pass
+
+    class Runner:
+        calls = 0
+
+        async def run(self, **kwargs):
+            self.calls += 1
+            return HarnessResult(answer="no" if fail and self.calls == 2 else "ok")
+
+    runner = Runner()
+    ddtrace_experiment.use_cell_evaluators = True
+    ddtrace_experiment.max_retries = 0
+    monkeypatch.setattr(exp, "enable_llmobs", lambda *args, **kwargs: None)
+    monkeypatch.setattr(exp.dataset_module, "get_or_create_dataset", lambda *args, **kwargs: ddtrace_experiment.dataset)
+    monkeypatch.setattr(exp, "find_launcher", lambda: "launcher")
+    monkeypatch.setattr(exp, "managed_servers", Managed)
+    monkeypatch.setattr(exp, "create_runner", lambda *args, **kwargs: runner)
+    checks = '{type = "regex", pattern = "ok"}'
+    if two_labels:
+        checks += ', {type = "tool_calls", forbid = ["Write"]}'
+    config = tmp_path / "experiment.toml"
+    config.write_text(
+        'project = "p"\nmodels = ["anthropic/claude-3-haiku-20240307"]\nruns = 2\n'
+        '[scenarios.s]\n[tasks.t]\nprompt = "Q"\n'
+        f"evaluators = [{checks}]\n"
+    )
+    code = main([str(config), "--min-score", "0.8", "--no-progress"])
+    stderr = capsys.readouterr().err
+    assert code == (3 if fail else 0)
+    if fail:
+        line = next(line for line in stderr.splitlines() if line.startswith("score gate: FAIL"))
+        assert "mean 0.50 < 0.80 (2 scored)" in line
+        if two_labels:
+            assert "below 0.80: regex in 1 of 2 runs" in line
+            assert "tool_calls" not in line
+        else:
+            assert line == "score gate: FAIL anthropic/claude-3-haiku-20240307 / s / t: mean 0.50 < 0.80 (2 scored)"
+
+
 # ---------------------------------------------------------------------------
 # build_arg_parser
 # ---------------------------------------------------------------------------

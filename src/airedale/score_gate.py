@@ -6,7 +6,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from statistics import fmean
 from typing import TYPE_CHECKING
 
@@ -32,6 +32,7 @@ class CellScore:
     expected: int
     warning: str | None
     passed: bool
+    evaluator_values: dict[str, list[float | None]] = field(default_factory=dict)
 
 
 def check_scores(summaries: Sequence[ExperimentRunSummary], min_score: float) -> list[CellScore]:
@@ -59,6 +60,11 @@ def check_scores(summaries: Sequence[ExperimentRunSummary], min_score: float) ->
                 expected=source.expected_rows,
                 warning=cell.warning,
                 passed=passed,
+                evaluator_values={
+                    label: cell.evaluator_summaries[label].values
+                    for label in (cell.scored_labels or ())
+                    if label in cell.evaluator_summaries
+                },
             )
         )
     return results
@@ -83,6 +89,21 @@ def format_report(results: Sequence[CellScore], min_score: float) -> list[str]:
             reasons.append("no scored repetitions")
         if cell.mean is not None and cell.mean < min_score - 1e-9:
             reasons.append(f"mean {cell.mean:.2f} < {min_score:.2f} ({cell.scored} scored)")
+        if len(cell.evaluator_values) > 1:
+            errors = [
+                f"{label} in {sum(value is None for value in values)} of {len(values)} runs"
+                for label, values in cell.evaluator_values.items()
+                if any(value is None for value in values)
+            ]
+            below = [
+                f"{label} in {sum(value is not None and value < min_score - 1e-9 for value in values)} of {len(values)} runs"
+                for label, values in cell.evaluator_values.items()
+                if any(value is not None and value < min_score - 1e-9 for value in values)
+            ]
+            if errors:
+                reasons.append(f"evaluator errors: {', '.join(errors)}")
+            if below:
+                reasons.append(f"below {min_score:.2f}: {', '.join(below)}")
         lines.append(f"score gate: FAIL {cell.model} / {cell.scenario} / {cell.task}: {'; '.join(reasons)}")
     failed = sum(not cell.passed for cell in results)
     if failed:
