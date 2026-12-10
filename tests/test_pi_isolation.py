@@ -729,7 +729,11 @@ def _run_environment_test(tmp_path, monkeypatch, *, before_record: str, before_r
                         connected = True
                         process.send_signal(signal.SIGSTOP)
                         break
-                    if response is not None and (not response.get("success") or _last_record(record) is not None):
+                    if (
+                        not forced
+                        and response is not None
+                        and (not response.get("success") or _last_record(record) is not None)
+                    ):
                         break
                     if process.poll() is not None:
                         reason = "pi exited before the response and record were ready"
@@ -807,9 +811,15 @@ def test_shell_and_mcp_receive_filtered_environment(tmp_path, monkeypatch, befor
 
 @needs_pi
 @pytest.mark.skipif(os.name == "nt", reason="SIGSTOP is not available on Windows")
-@pytest.mark.parametrize("before_ready", ["0", "1"], ids=["ready-now", "ready-late"])
-def test_forced_shutdown_stops_the_stub(tmp_path, monkeypatch, before_ready):
+@pytest.mark.parametrize(
+    ("before_ready", "failed_response"), [("0", False), ("1", True)], ids=["ready-now", "ready-late-failed-response"]
+)
+def test_forced_shutdown_stops_the_stub(tmp_path, monkeypatch, before_ready, failed_response):
     monkeypatch.setattr(sys.modules[__name__], "EXIT_TIMEOUT", 1)
+    if failed_response:
+        monkeypatch.setattr(
+            sys.modules[__name__], "_stdout_records", lambda _: [{"type": "response", "id": "env", "success": False}]
+        )
     _, mcp_record, diagnostics, stub_state, killed, connected, _, _ = _run_environment_test(
         tmp_path, monkeypatch, before_record="30", before_ready=before_ready, forced=True
     )
