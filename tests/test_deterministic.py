@@ -9,7 +9,7 @@ from __future__ import annotations
 import json
 
 import pytest
-from ddtrace.llmobs import EvaluatorContext
+from ddtrace.llmobs import EvaluatorContext, EvaluatorResult
 
 from airedale.config.experiment import (
     JsonMatchEvaluatorConfig,
@@ -20,8 +20,10 @@ from airedale.config.experiment import (
 from airedale.scoring.deterministic import DeterministicEvaluatorError, build_evaluator
 
 
-def evaluate(config, output):
-    return build_evaluator(config).evaluate(EvaluatorContext(input_data={}, output_data=output))
+def evaluate(config, output) -> EvaluatorResult:
+    result = build_evaluator(config).evaluate(EvaluatorContext(input_data={}, output_data=output))
+    assert isinstance(result, EvaluatorResult)
+    return result
 
 
 @pytest.mark.parametrize(
@@ -63,7 +65,10 @@ def test_tool_rules_and_metadata():
     assert result.value == 0.5
     assert result.metadata == {"failed_forbid": ["Write"], "failed_require": [], "tool_names": ["Write", "mcp.x"]}
     result = evaluate(config, {"tool_calls": [{"name": str(i)} for i in range(60)]})
-    assert len(result.metadata["tool_names"]) == 50
+    assert result.metadata is not None
+    names = result.metadata["tool_names"]
+    assert isinstance(names, list)
+    assert len(names) == 50
 
 
 def test_latency_and_missing_data():
