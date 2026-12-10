@@ -370,9 +370,11 @@ class CopyGuard:
                 if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
                     leaf_is_link = index == len(parts) - 1
                     try:
-                        os.stat(original)
+                        target_info = os.stat(original)
                     except FileNotFoundError as exc:
                         raise CaptureError("guard_incomplete") from exc
+                    if index < len(parts) - 1 and not stat.S_ISDIR(target_info.st_mode):
+                        raise CaptureError("guard_incomplete")
                 elif stat.S_ISREG(info.st_mode) and index < len(parts) - 1:
                     break
             target = (workspace / path).resolve().relative_to(workspace.resolve())

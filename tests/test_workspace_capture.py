@@ -3462,6 +3462,21 @@ class TestCopyGuardRules:
         finally:
             reader.close()
 
+    def test_file_link_parent_is_rejected_before_resolve(self, tmp_path, monkeypatch):
+        (tmp_path / "file").write_text("x")
+        _make_test_link(tmp_path / "target", tmp_path / "file")
+        reader = WorkspaceReader(tmp_path)
+        try:
+
+            def fail_resolve(*args, **kwargs):
+                pytest.fail("resolved a path with a file-link parent")
+
+            monkeypatch.setattr(capture.Path, "resolve", fail_resolve)
+            with pytest.raises(capture.CaptureError, match="guard_incomplete"):
+                capture.CopyGuard(set(), set()).remember_write_target(reader, tmp_path, "target/child")
+        finally:
+            reader.close()
+
     @pytest.mark.parametrize("path", ["directory", "file/child"])
     def test_replacement_reader_error_guard_incomplete(self, tmp_path, monkeypatch, path):
         (tmp_path / "directory").mkdir()

@@ -540,6 +540,10 @@ def test_case_flag_set_with_fsutil(root, location):
     if result.returncode:
         pytest.skip("fsutil cannot set the case flag on this runner")
     try:
+        query = subprocess.run(["fsutil", "file", "queryCaseSensitiveInfo", str(path)], capture_output=True)
+        print(f"fsutil set: {result.stdout!r} {result.stderr!r}")
+        print(f"fsutil query ({query.returncode}): {query.stdout!r} {query.stderr!r}")
+        assert query.returncode == 0
         if location == "root":
             with pytest.raises(ReaderError, match="unsafe_platform"):
                 WorkspaceReader(root)
