@@ -105,10 +105,16 @@ def _parse_answer(answer: str) -> Any:
     try:
         return json.loads(answer.strip())
     except (ValueError, RecursionError):
-        blocks = re.findall(r"^[ \t]*```[^\n`]*\n(.*?)^[ \t]*```[ \t]*\r?$", answer, flags=re.DOTALL | re.MULTILINE)
+        blocks = list(
+            re.finditer(
+                r"^[ \t]*(?P<fence>`{3,})[^\n`]*\n(?P<content>.*?)^[ \t]*(?P=fence)`*[ \t]*\r?$",
+                answer,
+                flags=re.DOTALL | re.MULTILINE,
+            )
+        )
         if len(blocks) == 1:
             try:
-                return json.loads(blocks[0].strip())
+                return json.loads(blocks[0].group("content").strip())
             except (ValueError, RecursionError):
                 pass
         return _INVALID

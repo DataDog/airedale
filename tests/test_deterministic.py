@@ -47,7 +47,12 @@ def test_regex(pattern, answer, score):
         ({"a.b": 1}, '{"a": {"b":1}}', "subset", 0.0),
         ({"a": 1}, 'answer:\n```json\n{"a":1}\n```', "subset", 1.0),
         ({"text": "before ``` after"}, '```json\n{"text":"before ``` after"}\n```', "subset", 1.0),
+        ({"text": "before ``` after"}, '````json\n{"text":"before ``` after"}\n````', "subset", 1.0),
+        ({"a": 1}, '`````json\n{"a":1}\n`````', "subset", 1.0),
+        ({"a": 1}, '````json\r\n{"a":1}\r\n`````', "subset", 1.0),
+        ({"a": 1}, '````json\n{"a":1}\n```', "subset", 0.0),
         ({"a": 1}, '```json\n{"a":1}\n```\n```\n{}\n```', "subset", 0.0),
+        ({"a": 1}, '````json\n{"a":1}\n````\n```\n{}\n```', "subset", 0.0),
     ],
 )
 def test_json_match(expected, answer, mode, score):
