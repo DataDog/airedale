@@ -39,9 +39,9 @@ only; stdio servers cannot receive per-request headers).
 
 Failed runs
 -----------
-Raw Codex, provider and gateway errors go to one private report
-(``codex-run-<time>-<id>.log``), not to errors, logs or spans. A fixed log line
-names the report. Failed turns, SDK stream errors and cleanup failures retain the
+Raw run-failure diagnostics from Codex, the provider and the gateway go to one
+private report (``codex-run-<time>-<id>.log``), not to errors, logs or spans. A
+fixed log line names the report. Failed turns, SDK stream errors and cleanup failures retain the
 partial transcript in ``AgentRunResult`` alongside its ``error``. Cancellation
 keeps its identity, without raw chains.
 
