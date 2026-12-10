@@ -25,13 +25,33 @@ import zlib
 from typing import cast
 
 import pytest
+from support.fake_exe import fake_exe
+from support.processes import assert_reaped
+from support.windows_links import make_symlink, retry_windows_access
 
 from airedale import workspace_capture as capture
 from airedale.config.experiment import WorkdirCaptureConfig
-from airedale.workspace_reader import WorkspaceReader
+from airedale.workspace_reader import ReaderError, WorkspaceReader
 
 _REAL_REFUSED_STORAGE_ROOTS = capture.refused_storage_roots
 _REAL_TEMPDIR = tempfile.tempdir
+
+
+def _make_test_link(path, target, *, directory=False):
+    if os.name == "nt":
+        target = capture.Path(target)
+        if not target.is_absolute():
+            target = path.parent / target
+        make_symlink(path, target, directory=directory)
+    else:
+        path.symlink_to(target, target_is_directory=directory)
+
+
+def _remove_test_link(path, *, directory=False):
+    if os.name == "nt" and directory:
+        os.rmdir(path)
+    else:
+        path.unlink()
 
 
 @pytest.fixture(autouse=True)
@@ -49,6 +69,21 @@ def isolated_environment(tmp_path, monkeypatch):
         "refused_storage_roots",
         lambda workspace, cache: tuple(map(os.path.realpath, (temp, workspace, cache))),
     )
+
+
+@pytest.fixture(autouse=True)
+def launch_fake_git_without_batch_parsing(monkeypatch):
+    if os.name != "nt":
+        return
+    original = capture.run_git_process
+
+    async def launch(executable, args, **kwargs):
+        script = capture.Path(executable).with_suffix(".py")
+        if executable.lower().endswith(".cmd") and script.is_file():
+            return await original(sys.executable, (str(script), *args), **kwargs)
+        return await original(executable, args, **kwargs)
+
+    monkeypatch.setattr(capture, "run_git_process", launch)
 
 
 @pytest.fixture
@@ -76,7 +111,138 @@ def locations(tmp_path, monkeypatch):
     return tmp_path, workspace, clone, cache, tmp
 
 
-@pytest.mark.skipif(os.name == "nt", reason="POSIX descriptor operations required")
+def test_fake_executable(tmp_path):
+    executable = fake_exe(tmp_path / "fake", "print('fake')\n")
+    result = subprocess.run([str(executable)], check=True, capture_output=True, text=True)
+    assert result.stdout.strip() == "fake"
+
+
+async def test_fake_git_preserves_arguments(tmp_path):
+    executable = fake_exe(tmp_path / "fake-git", "import json,sys\nprint(json.dumps(sys.argv[1:]))\n")
+    args = ("HEAD^{tree}", "path with spaces", "literal&value", ":(exclude,literal)dir")
+    code, output = await capture.run_git_process(str(executable), args, cwd=str(tmp_path), env=dict(os.environ))
+    assert code == 0 and json.loads(output) == list(args)
+
+
+class TestWindowsChildStop:
+    @pytest.mark.parametrize("cancel", [False, True])
+    async def test_taskkill_timeout_or_cancellation(self, monkeypatch, cancel):
+        class Process:
+            def __init__(self):
+                self.stopped = asyncio.Event()
+                self.started = asyncio.Event()
+                self.killed = False
+                self.returncode = None
+
+            async def wait(self):
+                self.started.set()
+                await self.stopped.wait()
+                return self.returncode
+
+            def kill(self):
+                self.killed = True
+                self.returncode = -1
+                self.stopped.set()
+
+        class Transport:
+            def __init__(self):
+                self.killed = False
+
+            def get_pid(self):
+                return 123
+
+            def get_returncode(self):
+                return None
+
+            def kill(self):
+                self.killed = True
+
+        process = Process()
+        transport = Transport()
+        calls = []
+
+        async def spawn(*args, **kwargs):
+            calls.append(args)
+            return process
+
+        monkeypatch.setenv("SYSTEMROOT", "windows")
+        monkeypatch.setattr(capture, "CHILD_STOP_LIMIT_SECONDS", 0.01)
+        monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+        task = asyncio.create_task(capture._stop_windows_child(cast("asyncio.SubprocessTransport", transport), None))
+        if cancel:
+            await process.started.wait()
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        else:
+            await task
+        assert calls == [(os.path.join("windows", "System32", "taskkill.exe"), "/PID", "123", "/T", "/F")]
+        assert process.killed and process.returncode == -1 and transport.killed
+
+
+class TestPatchWorkerEnvironment:
+    def test_windows_environment_keeps_required_names(self):
+        environ = {"SYSTEMROOT": "C:\\Windows", "windir": "C:\\Windows", "SECRET": "secret"}
+        assert capture.patch_worker_environment(environ, windows=True) == {
+            "SYSTEMROOT": "C:\\Windows",
+            "windir": "C:\\Windows",
+        }
+        assert capture.patch_worker_environment(environ, windows=False) == {}
+
+
+def test_inside_handles_different_drives(tmp_path, monkeypatch):
+    def different_drives(paths):
+        raise ValueError("different drives")
+
+    monkeypatch.setattr(capture.os.path, "commonpath", different_drives)
+    assert not capture._inside(str(tmp_path / "one"), (str(tmp_path / "two"),))
+
+
+class TestBaselineProvenance:
+    def test_provenance_check_rules(self):
+        class FakeReader:
+            def __init__(self):
+                self.calls = []
+                self.result: str | Exception = "a" * 40
+
+            def git_blob_id(self, parts, algorithm):
+                self.calls.append((parts, algorithm))
+                if isinstance(self.result, Exception):
+                    raise self.result
+                return self.result
+
+        reader = FakeReader()
+
+        def check(records):
+            capture.check_baseline_provenance(cast("WorkspaceReader", reader), records)
+
+        def make(status, mode, oid="a" * 40):
+            return capture.GitRecord("dir/file", "dir/file", status, mode, oid)
+
+        check([make("A", "100644"), make("M", "100644"), make("T", "100755")])
+        assert reader.calls == [(("dir", "file"), "sha1")] * 3
+        reader.calls.clear()
+        check([make("A", "120000"), make("M", "160000"), make("D", "000000")])
+        assert not reader.calls
+        reader.result = "b" * 64
+        check([make("A", "100644", "b" * 64)])
+        assert reader.calls == [(("dir", "file"), "sha256")]
+        reader.result = "different"
+        with pytest.raises(capture.CaptureError, match="git_unsafe"):
+            check([make("M", "100644")])
+        for failure in (
+            ReaderError("changed_during_capture"),
+            ReaderError("unreadable"),
+            ReaderError("unsafe_platform"),
+            FileNotFoundError(),
+        ):
+            reader.result = failure
+            with pytest.raises(capture.CaptureError, match="git_unsafe"):
+                check([make("A", "100644")])
+        with pytest.raises(capture.CaptureError, match="git_unsafe"):
+            check([capture.GitRecord("../file", "../file", "A", "100644", "a" * 40)])
+
+
 class TestFilesMode:
     async def test_files_mode_added_modified_deleted(self, tmp_path):
         (tmp_path / "modified").write_text("old")
@@ -144,11 +310,12 @@ class TestFilesMode:
             (tmp_path / "a" / ".git").mkdir()
             (tmp_path / "a" / ".git" / "secret").write_text("hidden")
             (tmp_path / "b" / ".git").write_text("hidden")
-            (tmp_path / "c" / ".git").symlink_to(tmp_path / "a")
+            _make_test_link(tmp_path / "c" / ".git", tmp_path / "a", directory=True)
             assert (await recorder.capture())["files"] == []
         finally:
             recorder.close()
 
+    @pytest.mark.skipif(os.name == "nt", reason="POSIX only: FIFO; Windows: test_offline_file_is_other_in_capture")
     async def test_files_mode_fifo_is_other(self, tmp_path):
         recorder = capture.FilesCapture(tmp_path, WorkdirCaptureConfig(), capture.CopyGuard(set(), set()), ())
         try:
@@ -163,7 +330,7 @@ class TestFilesMode:
         recorder = capture.FilesCapture(tmp_path, WorkdirCaptureConfig(), capture.CopyGuard(set(), set()), ())
         try:
             await recorder.baseline()
-            (tmp_path / "link").symlink_to("target")
+            _make_test_link(tmp_path / "link", "target")
             (entry,) = (await recorder.capture())["files"]
             assert entry["kind"] == "symlink" and entry["text_omitted"] == "not_a_file"
         finally:
@@ -171,12 +338,12 @@ class TestFilesMode:
 
     async def test_files_mode_link_to_link_modified(self, tmp_path):
         path = tmp_path / "link"
-        path.symlink_to("old")
+        _make_test_link(path, "old")
         recorder = capture.FilesCapture(tmp_path, WorkdirCaptureConfig(), capture.CopyGuard(set(), set()), ())
         try:
             await recorder.baseline()
             path.unlink()
-            path.symlink_to("new")
+            _make_test_link(path, "new")
             (entry,) = (await recorder.capture())["files"]
             assert entry["change"] == "modified" and entry["kind"] == "symlink"
             assert entry["text_omitted"] == "not_a_file"
@@ -185,7 +352,7 @@ class TestFilesMode:
 
     async def test_files_mode_type_changed_has_no_text(self, tmp_path):
         path = tmp_path / "entry"
-        path.symlink_to("missing")
+        _make_test_link(path, "missing")
         recorder = capture.FilesCapture(tmp_path, WorkdirCaptureConfig(), capture.CopyGuard(set(), set()), ())
         try:
             await recorder.baseline()
@@ -261,7 +428,6 @@ class TestFilesMode:
         assert result["status"] == "error" and result["reason"] == "unsafe_platform" and result["files"] == []
 
 
-@pytest.mark.skipif(os.name == "nt", reason="POSIX descriptor operations required")
 class TestExclusions:
     async def test_files_mode_exclusions(self, tmp_path):
         exclusions = capture.exclusion_entries("claude", ("/skills/staged",), ("private", "café"))
@@ -326,7 +492,6 @@ class TestExclusions:
             recorder.close()
 
 
-@pytest.mark.skipif(os.name == "nt", reason="POSIX descriptor operations required")
 class TestCopyGuard:
     async def test_files_mode_copy_guard(self, tmp_path, monkeypatch):
         import hashlib
@@ -392,14 +557,13 @@ class TestCopyGuard:
             await recorder.baseline()
             home = tmp_path / ".dd-ai-devx-codex-home"
             home.mkdir()
-            (home / "auth.json").symlink_to("missing")
+            _make_test_link(home / "auth.json", "missing")
             result = await recorder.capture()
             assert result["status"] == "error" and result["reason"] == "guard_incomplete" and not result["files"]
         finally:
             recorder.close()
 
 
-@pytest.mark.skipif(os.name == "nt", reason="POSIX descriptor operations required")
 class TestCaptureSwap:
     @pytest.mark.parametrize(
         "stage,replacement",
@@ -431,7 +595,7 @@ class TestCaptureSwap:
                     done = True
                     (root / "d").rename(root / "moved")
                     if replacement == "link":
-                        (root / "d").symlink_to(outside, target_is_directory=True)
+                        _make_test_link(root / "d", outside, directory=True)
                     else:
                         outside.rename(root / "d")
 
@@ -440,7 +604,7 @@ class TestCaptureSwap:
             result = await recorder.capture()
             assert done
             assert "outside marker" not in str(result) and "outside-name" not in str(result)
-            if stage == "before_open":
+            if stage == "before_open" or (os.name == "nt" and stage == "before_stat"):
                 assert result["status"] == "partial" and result["reason"] == "changed_during_capture"
                 assert result["omitted_files"] >= 1
             elif stage == "after_open":
@@ -451,7 +615,6 @@ class TestCaptureSwap:
             recorder.close()
 
 
-@pytest.mark.skipif(os.name == "nt", reason="POSIX descriptor operations required")
 class TestSwapUnderLoad:
     async def test_files_mode_under_load(self, tmp_path):
         root, outside = tmp_path / "workspace", tmp_path / "outside"
@@ -468,10 +631,10 @@ class TestSwapUnderLoad:
         def swap():
             while not stop.is_set():
                 try:
-                    (root / "d").rename(root / "moved")
-                    (root / "d").symlink_to(outside, target_is_directory=True)
-                    (root / "d").unlink()
-                    (root / "moved").rename(root / "d")
+                    retry_windows_access(lambda: (root / "d").rename(root / "moved"))
+                    _make_test_link(root / "d", outside, directory=True)
+                    retry_windows_access(lambda: _remove_test_link(root / "d", directory=True))
+                    retry_windows_access(lambda: (root / "moved").rename(root / "d"))
                 except OSError as exc:
                     failures.append(exc)
                     break
@@ -490,7 +653,6 @@ class TestSwapUnderLoad:
         assert not failures
 
 
-@pytest.mark.skipif(os.name == "nt", reason="POSIX descriptor operations required")
 class TestRootIdentity:
     @pytest.mark.parametrize("removed", [False, True], ids=["replaced", "removed"])
     async def test_files_mode_root_replaced_or_removed(self, tmp_path, monkeypatch, removed):
@@ -569,13 +731,14 @@ def git_repository(locations, real_git):
     git("init", "-q")
     git("config", "user.name", "Test")
     git("config", "user.email", "test@example.invalid")
-    (workspace / "file").write_text("baseline\n")
+    if os.name == "nt":
+        git("config", "core.symlinks", "true")
+    (workspace / "file").write_text("baseline\n", newline="\n")
     git("add", "file")
     git("commit", "-qm", "baseline")
     return workspace, git
 
 
-@pytest.mark.skipif(os.name == "nt", reason="POSIX process groups required")
 class TestPrivateGitDirectory:
     async def test_snapshot_keys_only(self, locations, git_repository):
         _, workspace, clone, _, _ = locations
@@ -589,6 +752,7 @@ class TestPrivateGitDirectory:
                 "core.attributesfile",
                 "core.splitindex",
                 "core.untrackedcache",
+                "core.longpaths",
                 "gc.auto",
                 "advice.addembeddedrepo",
             }
@@ -620,7 +784,9 @@ class TestPrivateGitDirectory:
         finally:
             private.close()
 
-    async def test_private_attributes_neutralize_conversions(self, locations, git_repository):
+    async def test_private_attributes_neutralize_conversions(self, locations, git_repository, monkeypatch):
+        if os.name == "nt":
+            monkeypatch.setattr(capture, "capture_supported", lambda: True)
         _, workspace, clone, _, _ = locations
         _, git = git_repository
         git("config", "core.autocrlf", "true")
@@ -645,7 +811,8 @@ class TestPrivateGitDirectory:
             assert recorder.error is None and recorder.private is not None
             private = recorder.private
             info = capture.Path(private.storage.path) / "git" / "info"
-            assert stat.S_IMODE(info.stat().st_mode) == 0o700
+            if os.name != "nt":
+                assert stat.S_IMODE(info.stat().st_mode) == 0o700
             assert (info / "attributes").read_bytes() == b"* -text -eol -crlf -working-tree-encoding -ident -filter\n"
             for name, data in files.items():
                 attrs = await private.command(("check-attr", "-z", *capture._CONVERSION_ATTRIBUTES, "--", name))
@@ -659,7 +826,9 @@ class TestPrivateGitDirectory:
         finally:
             recorder.close()
 
-    async def test_objects_are_written_only_to_private_storage(self, locations, git_repository, real_git):
+    async def test_objects_are_written_only_to_private_storage(self, locations, git_repository, real_git, monkeypatch):
+        if os.name == "nt":
+            monkeypatch.setattr(capture, "capture_supported", lambda: True)
         _, workspace, clone, _, _ = locations
         _, git = git_repository
         data = b"private baseline object\n"
@@ -684,7 +853,7 @@ class TestPrivateGitDirectory:
         _, workspace, clone, _, _ = locations
         private = await capture.PrivateGitDirectory.create(workspace, clone)
         objects = capture.Path(private.objects)
-        alternate = objects.with_name('objects: "quoted"')
+        alternate = objects.with_name("objects;separator" if os.name == "nt" else 'objects: "quoted"')
         try:
             objects.rename(alternate)
             private.objects = str(alternate)
@@ -702,13 +871,20 @@ class TestPrivateGitDirectory:
         saved = objects.with_name("saved-objects")
         try:
             objects.rename(saved)
-            objects.symlink_to(saved, target_is_directory=True)
+            if os.name == "nt":
+                make_symlink(objects, saved, directory=True)
+            else:
+                objects.symlink_to(saved, target_is_directory=True)
             commands.clear()
             with pytest.raises(capture.CaptureError, match="git_failed"):
                 await private.command(("ls-files", "-z"))
             assert not commands
         finally:
-            objects.unlink(missing_ok=True)
+            if os.name == "nt":
+                if objects.exists() or objects.is_symlink():
+                    os.rmdir(objects)
+            else:
+                objects.unlink(missing_ok=True)
             saved.rename(objects)
             private.close()
 
@@ -716,13 +892,16 @@ class TestPrivateGitDirectory:
         _, workspace, clone, _, _ = locations
         commands = []
         private = await capture.PrivateGitDirectory.create(workspace, clone, hook=commands.append)
+        objects = capture.Path(private.objects)
+        saved = objects.with_name("saved-objects")
         try:
             commands.clear()
-            shutil.rmtree(private.objects)
+            objects.rename(saved)
             with pytest.raises(capture.CaptureError, match="git_failed"):
                 await private.command(("ls-files", "-z"))
             assert not commands
         finally:
+            saved.rename(objects)
             private.close()
 
     async def test_no_template_hooks(self, locations, git_repository, monkeypatch):
@@ -731,7 +910,7 @@ class TestPrivateGitDirectory:
         (template / "hooks").mkdir(parents=True)
         (template / "hooks" / "post-index-change").write_text("planted")
         config = capture.Path(os.environ["HOME"]) / ".gitconfig"
-        config.write_text(f"[init]\n templateDir = {template}\n")
+        config.write_text(f"[init]\n templateDir = {template.as_posix()}\n")
         private = await capture.PrivateGitDirectory.create(workspace, clone)
         try:
             assert not list((capture.Path(private.storage.path) / "hooks").iterdir())
@@ -740,8 +919,25 @@ class TestPrivateGitDirectory:
             private.close()
 
 
-@pytest.mark.skipif(os.name == "nt", reason="POSIX process groups required")
 class TestGitBaseline:
+    async def test_baseline_provenance_with_real_git(self, locations, git_repository):
+        _, workspace, clone, _, _ = locations
+        (workspace / "file").write_bytes(b"modified")
+        (workspace / "added").write_bytes(b"added")
+        recorder = capture.GitCapture(workspace, clone, WorkdirCaptureConfig(), capture.CopyGuard(set(), set()), ())
+        try:
+            await recorder.baseline()
+            assert recorder.error is None
+            await recorder._check_baseline_provenance()
+            (workspace / "added").write_bytes(b"replaced")
+            with pytest.raises(capture.CaptureError, match="git_unsafe"):
+                await recorder._check_baseline_provenance()
+        finally:
+            recorder.close()
+
+    @pytest.mark.skipif(
+        os.name == "nt", reason="POSIX only: descriptors; Windows: test_private_storage_removal_failure_closes_handles"
+    )
     async def test_close_releases_descriptors_when_private_removal_fails(self, locations, git_repository, monkeypatch):
         _, workspace, clone, _, _ = locations
         recorder = capture.GitCapture(workspace, clone, WorkdirCaptureConfig(), capture.CopyGuard(set(), set()), ())
@@ -783,7 +979,7 @@ class TestGitBaseline:
             copied = (capture.Path(storage.path) / "capture.index").stat()
             assert copied.st_mtime_ns == before.st_mtime_ns
             original = (workspace / "file").stat()
-            (workspace / "file").write_text("changed!\n")
+            (workspace / "file").write_text("changed!\n", newline="\n")
             os.utime(workspace / "file", ns=(original.st_atime_ns, original.st_mtime_ns))
             os.utime(baseline, ns=(original.st_mtime_ns, original.st_mtime_ns))
             result = await recorder.capture()
@@ -843,12 +1039,12 @@ class TestGitBaseline:
 
         _, workspace, clone, _, _ = locations
         _, git = git_repository
-        (workspace / "restored").write_text("old\n")
-        (workspace / "removed").write_text("remove\n")
+        (workspace / "restored").write_text("old\n", newline="\n")
+        (workspace / "removed").write_text("remove\n", newline="\n")
         git("add", "restored", "removed")
         git("commit", "-qm", "old files")
         old = git("rev-parse", "HEAD").stdout.decode().strip()
-        (workspace / "restored").write_text("new\n")
+        (workspace / "restored").write_text("new\n", newline="\n")
         git("add", "restored")
         git("commit", "-qm", "new file")
         manager = WorkspaceManager(config_dir=workspace.parent)
@@ -859,9 +1055,9 @@ class TestGitBaseline:
         try:
             await recorder.baseline()
             assert not (await recorder.capture())["files"]
-            (workspace / "restored").write_text("agent\n")
-            (workspace / "removed").write_text("back\n")
-            (workspace / "written").write_text("agent\n")
+            (workspace / "restored").write_text("agent\n", newline="\n")
+            (workspace / "removed").write_text("back\n", newline="\n")
+            (workspace / "written").write_text("agent\n", newline="\n")
             result = await recorder.capture()
             entries = {entry["path"]: entry for entry in result["files"]}
             assert set(entries) == {"restored", "removed", "written"}
@@ -874,7 +1070,7 @@ class TestGitBaseline:
     async def test_git_mode_baseline_keeps_setup_and_real_index(self, locations, git_repository):
         _, workspace, clone, _, _ = locations
         _, git = git_repository
-        (workspace / "file").write_text("setup\n")
+        (workspace / "file").write_text("setup\n", newline="\n")
         status = git("status", "--porcelain").stdout
         index_before = (workspace / ".git" / "index").read_bytes()
         recorder = capture.GitCapture(workspace, clone, WorkdirCaptureConfig(), capture.CopyGuard(set(), set()), ())
@@ -885,8 +1081,8 @@ class TestGitBaseline:
             assert git("status", "--porcelain").stdout == status
             result = await recorder.private.command(("ls-files", "-s", "-z"))
             assert b"\tfile\0" in result
-            (workspace / "file").write_text("agent\n")
-            (workspace / "added").write_text("added\n")
+            (workspace / "file").write_text("agent\n", newline="\n")
+            (workspace / "added").write_text("added\n", newline="\n")
             records, total = await recorder._list_changes(recorder.clock() + 60)
             assert total == 2 and [(r.path, r.status) for r in records] == [("added", "A"), ("file", "M")]
             old = await recorder._old_blobs(records, recorder.clock() + 60)
@@ -897,12 +1093,11 @@ class TestGitBaseline:
             recorder.close()
 
 
-@pytest.mark.skipif(os.name == "nt", reason="POSIX process groups required")
 class TestAgentView:
     async def test_git_mode_real_index_head_exclude_unchanged(self, locations, git_repository):
         _, workspace, clone, _, _ = locations
         _, git = git_repository
-        (workspace / "file").write_text("setup\n")
+        (workspace / "file").write_text("setup\n", newline="\n")
         git_dir = workspace / ".git"
         paths = [git_dir / "index", git_dir / "HEAD", git_dir / "info" / "exclude"]
         status = git("status", "--porcelain").stdout
@@ -912,28 +1107,27 @@ class TestAgentView:
             await recorder.baseline()
             assert [path.read_bytes() for path in paths] == before
             assert git("status", "--porcelain").stdout == status
-            (workspace / "file").write_text("agent\n")
+            (workspace / "file").write_text("agent\n", newline="\n")
             assert (await recorder.capture())["status"] == "ok"
             assert [path.read_bytes() for path in paths] == before
         finally:
             recorder.close()
 
 
-@pytest.mark.skipif(os.name == "nt", reason="POSIX process groups required")
 class TestGitCapture:
     async def test_git_mode_added_modified_deleted(self, locations, git_repository):
         _, workspace, clone, _, _ = locations
         _, git = git_repository
-        (workspace / "deleted").write_text("delete me\n")
+        (workspace / "deleted").write_text("delete me\n", newline="\n")
         git("add", "deleted")
         git("commit", "-qm", "second")
-        (workspace / "file").write_text("setup\n")
+        (workspace / "file").write_text("setup\n", newline="\n")
         recorder = capture.GitCapture(workspace, clone, WorkdirCaptureConfig(), capture.CopyGuard(set(), set()), ())
         try:
             await recorder.baseline()
             assert recorder.error is None
-            (workspace / "file").write_text("agent\n")
-            (workspace / "added").write_text("added\n")
+            (workspace / "file").write_text("agent\n", newline="\n")
+            (workspace / "added").write_text("added\n", newline="\n")
             (workspace / "deleted").unlink()
             result = await recorder.capture()
             assert result["status"] == "ok", result
@@ -956,9 +1150,11 @@ class TestGitCapture:
 
         def command(name, *, content="cat"):
             script = workspace.parent / f"command-{name}"
-            script.write_text(f"#!/bin/sh\nprintf x > {shlex.quote(str(markers[name]))}\n{content}\n")
+            script.write_text(
+                f"#!/bin/sh\nprintf x > {shlex.quote(markers[name].as_posix())}\n{content}\n", newline="\n"
+            )
             script.chmod(0o700)
-            return str(script)
+            return f"sh {shlex.quote(script.as_posix())}"
 
         clean = command("clean")
         process = command("process", content="exit 1")
@@ -966,13 +1162,13 @@ class TestGitCapture:
         hooks = workspace.parent / "planted-hooks"
         hooks.mkdir()
         hook = hooks / "post-index-change"
-        hook.write_text(f"#!/bin/sh\nprintf x > {shlex.quote(str(markers['hook']))}\n")
+        hook.write_text(f"#!/bin/sh\nprintf x > {shlex.quote(markers['hook'].as_posix())}\n", newline="\n")
         hook.chmod(0o700)
         git("config", "filter.evil.clean", clean)
         git("config", "filter.Ev.il.process", process)
         git("config", "core.fsmonitor", monitor)
         git("config", "core.hooksPath", str(hooks))
-        (workspace / ".gitattributes").write_text("one filter=evil\ntwo filter=Ev.il\n")
+        (workspace / ".gitattributes").write_text("one filter=evil\ntwo filter=Ev.il\n", newline="\n")
         (workspace / "one").write_text("one")
         (workspace / "two").write_text("two")
         git("add", "one")
@@ -985,7 +1181,7 @@ class TestGitCapture:
         try:
             await recorder.baseline()
             assert recorder.error is None
-            (workspace / "file").write_text("agent\n")
+            (workspace / "file").write_text("agent\n", newline="\n")
             result = await recorder.capture()
             assert result["status"] == "ok", result
             assert not any(path.exists() for path in markers.values())
@@ -997,18 +1193,19 @@ class TestGitCapture:
         _, git = git_repository
         marker = workspace.parent / "injected-marker"
         script = workspace.parent / "injected-filter"
-        script.write_text(f"#!/bin/sh\nprintf x > {shlex.quote(str(marker))}\ncat\n")
+        script.write_text(f"#!/bin/sh\nprintf x > {shlex.quote(marker.as_posix())}\ncat\n", newline="\n")
         script.chmod(0o700)
-        git("config", "filter.injected.clean", str(script))
-        (workspace / ".gitattributes").write_text("* filter=injected\n")
+        filter_command = f"sh {shlex.quote(script.as_posix())}"
+        git("config", "filter.injected.clean", filter_command)
+        (workspace / ".gitattributes").write_text("* filter=injected\n", newline="\n")
         (workspace / "positive").write_text("control")
         git("add", "positive")
         assert marker.exists()
         marker.unlink()
 
         def inject(args):
-            git("config", "filter.injected.clean", str(script))
-            (workspace / ".gitattributes").write_text("* filter=injected\n")
+            git("config", "filter.injected.clean", filter_command)
+            (workspace / ".gitattributes").write_text("* filter=injected\n", newline="\n")
 
         recorder = capture.GitCapture(
             workspace, clone, WorkdirCaptureConfig(), capture.CopyGuard(set(), set()), (), command_hook=inject
@@ -1016,7 +1213,7 @@ class TestGitCapture:
         try:
             await recorder.baseline()
             assert recorder.error is None
-            (workspace / "file").write_text("agent\n")
+            (workspace / "file").write_text("agent\n", newline="\n")
             assert (await recorder.capture())["status"] == "ok"
             assert not marker.exists()
         finally:
@@ -1043,9 +1240,9 @@ class TestGitCapture:
         git("commit", "-qm", "submodule")
         marker = workspace.parent / "submodule-marker"
         script = workspace.parent / "submodule-monitor"
-        script.write_text(f"#!/bin/sh\nprintf x > {shlex.quote(str(marker))}\n")
+        script.write_text(f"#!/bin/sh\nprintf x > {shlex.quote(marker.as_posix())}\n", newline="\n")
         script.chmod(0o700)
-        subgit(workspace / "sub", "config", "core.fsmonitor", str(script))
+        subgit(workspace / "sub", "config", "core.fsmonitor", f"sh {shlex.quote(script.as_posix())}")
         (workspace / "sub" / "inner").write_text("modified")
         git("add", "-A")
         assert marker.exists()
@@ -1084,22 +1281,23 @@ class TestGitCapture:
     ):
         _, workspace, clone, _, _ = locations
         _, git = git_repository
-        (workspace / ".gitignore").write_text("d/link\n")
+        (workspace / ".gitignore").write_text("d/link\n", newline="\n")
         git("add", ".gitignore")
         git("commit", "-qm", "ignore link")
         (workspace / "d").mkdir()
         outside = workspace.parent / "outside"
         outside.mkdir()
         (outside / "marker").write_text("outside marker")
-        (workspace / "d" / "link").symlink_to(outside, target_is_directory=True)
-        wrapper = workspace.parent / "git-wrapper"
-        wrapper.write_text(
-            f'#!/bin/sh\ncase " $* " in\n'
-            f"*' ls-files -z --others '*) {shlex.quote(real_git)} \"$@\"; "
-            "printf 'd/outside-name\\0d/outside-repo/\\0d/link/\\0';;\n"
-            f'*) exec {shlex.quote(real_git)} "$@";;\nesac\n'
+        _make_test_link(workspace / "d" / "link", outside, directory=True)
+        wrapper = fake_exe(
+            workspace.parent / "git-wrapper",
+            "import subprocess,sys\n"
+            f"result = subprocess.run([{real_git!r}, *sys.argv[1:]], stdout=subprocess.PIPE)\n"
+            "sys.stdout.buffer.write(result.stdout)\n"
+            "if 'ls-files' in sys.argv and '--others' in sys.argv:\n"
+            " sys.stdout.buffer.write(b'd/outside-name\\0d/outside-repo/\\0d/link/\\0')\n"
+            "sys.exit(result.returncode)\n",
         )
-        wrapper.chmod(0o700)
         monkeypatch.setattr(capture.shutil, "which", lambda name: str(wrapper) if name == "git" else None)
         config = WorkdirCaptureConfig(max_bytes=4096, max_file_bytes=4096) if budget else WorkdirCaptureConfig()
         recorder = capture.GitCapture(workspace, clone, config, capture.CopyGuard(set(), set()), ())
@@ -1116,11 +1314,15 @@ class TestGitCapture:
             assert result["omitted_files"] == 3
             serialized = json.dumps(result)
             assert "outside-name" not in serialized and "outside-repo" not in serialized and "d/link" not in serialized
-            assert capture.write_failed_run_report(result) == "written"
-            report_dir = capture.Path(os.environ["AIREDALE_OUTPUT_DIR"])
-            (report,) = list(report_dir.iterdir())
-            assert "outside-name" not in report.read_text() and "outside-repo" not in report.read_text()
-            assert "d/link" not in report.read_text()
+            report_status = capture.write_failed_run_report(result)
+            if os.name == "nt":
+                assert report_status == "not_written"
+            else:
+                assert report_status == "written"
+                report_dir = capture.Path(os.environ["AIREDALE_OUTPUT_DIR"])
+                (report,) = list(report_dir.iterdir())
+                assert "outside-name" not in report.read_text() and "outside-repo" not in report.read_text()
+                assert "d/link" not in report.read_text()
             if budget:
                 entries = {entry["path"]: entry for entry in result["files"]}
                 assert "patch" in entries["a1.txt"] and entries["a2.txt"]["text_omitted"] == "budget"
@@ -1202,10 +1404,10 @@ class TestGitCapture:
         git("add", relative)
         git("commit", "-qm", "credential copy")
         if scenario == "nested_macro":
-            (workspace / ".gitattributes").write_text("[attr]enc text working-tree-encoding=UTF-16LE\n")
-            (copy.parent / ".gitattributes").write_text("copy enc\n")
+            (workspace / ".gitattributes").write_text("[attr]enc text working-tree-encoding=UTF-16LE\n", newline="\n")
+            (copy.parent / ".gitattributes").write_text("copy enc\n", newline="\n")
         elif scenario != "attributes_after_baseline":
-            (workspace / ".gitattributes").write_text("copy text working-tree-encoding=UTF-16LE\n")
+            (workspace / ".gitattributes").write_text("copy text working-tree-encoding=UTF-16LE\n", newline="\n")
         reports = root / "reports"
         monkeypatch.setenv("AIREDALE_OUTPUT_DIR", str(reports))
         commands = []
@@ -1215,7 +1417,7 @@ class TestGitCapture:
             await recorder.baseline()
             assert recorder.error is None
             if scenario == "attributes_after_baseline":
-                (workspace / ".gitattributes").write_text("copy text working-tree-encoding=UTF-16LE\n")
+                (workspace / ".gitattributes").write_text("copy text working-tree-encoding=UTF-16LE\n", newline="\n")
             if scenario == "modified":
                 copy.write_bytes(b"ordinary text\n")
             else:
@@ -1227,9 +1429,15 @@ class TestGitCapture:
             assert entry["size"] is entry["sha256"] is entry["binary"] is None
             assert "patch" not in entry
             assert any(command[:3] == ("--no-pager", "add", "--refresh") for command in commands)
-            assert capture.write_failed_run_report(result) == "written"
-            (report,) = reports.iterdir()
-            for output in (json.dumps(result, ensure_ascii=False).encode(), report.read_bytes()):
+            report_status = capture.write_failed_run_report(result)
+            outputs = [json.dumps(result, ensure_ascii=False).encode()]
+            if os.name == "nt":
+                assert report_status == "not_written"
+            else:
+                assert report_status == "written"
+                (report,) = reports.iterdir()
+                outputs.append(report.read_bytes())
+            for output in outputs:
                 for value in (
                     secret,
                     converted,
@@ -1273,9 +1481,9 @@ class TestGitCapture:
         source = workspace.parent / "auth.json"
         source.write_bytes(b"credential\r\n")
         alias = workspace.parent / "auth-alias"
-        alias.symlink_to(source)
+        _make_test_link(alias, source)
         (workspace / "real").mkdir()
-        (workspace / "alias").symlink_to(workspace / "real", target_is_directory=True)
+        _make_test_link(workspace / "alias", workspace / "real", directory=True)
         WorkspaceManager(config_dir=workspace.parent)._apply_write(
             workspace, WriteStep(path="alias/copy", source_path=str(alias))
         )
@@ -1301,17 +1509,16 @@ class TestGitCapture:
             recorder.close()
 
 
-@pytest.mark.skipif(os.name == "nt", reason="POSIX process groups required")
 class TestChangesAndTexts:
     async def test_git_mode_one_line_change_in_large_file(self, locations, git_repository):
         _, workspace, clone, _, _ = locations
         lines = [f"line {i:05}\n" for i in range(10000)]
-        (workspace / "file").write_text("".join(lines))
+        (workspace / "file").write_text("".join(lines), newline="\n")
         recorder = capture.GitCapture(workspace, clone, WorkdirCaptureConfig(), capture.CopyGuard(set(), set()), ())
         try:
             await recorder.baseline()
             lines[5000] = "changed\n"
-            (workspace / "file").write_text("".join(lines))
+            (workspace / "file").write_text("".join(lines), newline="\n")
             result = await recorder.capture()
             (entry,) = result["files"]
             assert result["status"] == "ok" and "-line 05000\n+changed" in entry["patch"]
@@ -1322,21 +1529,21 @@ class TestChangesAndTexts:
     async def test_git_mode_file_and_directory_replacements(self, locations, git_repository, replacement):
         _, workspace, clone, _, _ = locations
         if replacement == "directory":
-            (workspace / "item").write_text("old\n")
+            (workspace / "item").write_text("old\n", newline="\n")
         else:
             (workspace / "item").mkdir()
-            (workspace / "item" / "child").write_text("old\n")
+            (workspace / "item" / "child").write_text("old\n", newline="\n")
         recorder = capture.GitCapture(workspace, clone, WorkdirCaptureConfig(), capture.CopyGuard(set(), set()), ())
         try:
             await recorder.baseline()
             if replacement == "directory":
                 (workspace / "item").unlink()
                 (workspace / "item").mkdir()
-                (workspace / "item" / "child").write_text("new\n")
+                (workspace / "item" / "child").write_text("new\n", newline="\n")
             else:
                 (workspace / "item" / "child").unlink()
                 (workspace / "item").rmdir()
-                (workspace / "item").write_text("new\n")
+                (workspace / "item").write_text("new\n", newline="\n")
             result = await recorder.capture()
             assert result["status"] == "ok", result
             entries = {e["path"]: e for e in result["files"]}
@@ -1350,7 +1557,7 @@ class TestChangesAndTexts:
         _, workspace, clone, _, _ = locations
         (workspace / "dir").mkdir()
         for name in ("one", "two"):
-            (workspace / "dir" / name).write_text(name + "\n")
+            (workspace / "dir" / name).write_text(name + "\n", newline="\n")
         recorder = capture.GitCapture(workspace, clone, WorkdirCaptureConfig(), capture.CopyGuard(set(), set()), ())
         try:
             await recorder.baseline()
@@ -1366,7 +1573,7 @@ class TestChangesAndTexts:
     async def test_git_mode_link_replacement(self, locations, git_repository, replace_with_file):
         _, workspace, clone, _, _ = locations
         link = workspace / "link"
-        link.symlink_to("old")
+        _make_test_link(link, "old")
         recorder = capture.GitCapture(workspace, clone, WorkdirCaptureConfig(), capture.CopyGuard(set(), set()), ())
         try:
             await recorder.baseline()
@@ -1374,7 +1581,7 @@ class TestChangesAndTexts:
             if replace_with_file:
                 link.write_text("new")
             else:
-                link.symlink_to("new")
+                _make_test_link(link, "new")
             result = await recorder.capture()
             (entry,) = result["files"]
             assert entry["change"] == ("type_changed" if replace_with_file else "modified")
@@ -1393,7 +1600,7 @@ class TestChangesAndTexts:
         git("init", "-q", "--object-format=sha256")
         git("config", "user.name", "Test")
         git("config", "user.email", "test@example.invalid")
-        (workspace / "file").write_text("old\n")
+        (workspace / "file").write_text("old\n", newline="\n")
         git("add", "file")
         git("commit", "-qm", "baseline")
         recorder = capture.GitCapture(workspace, clone, WorkdirCaptureConfig(), capture.CopyGuard(set(), set()), ())
@@ -1401,12 +1608,15 @@ class TestChangesAndTexts:
             await recorder.baseline()
             assert recorder.error is None and recorder.private is not None
             assert recorder.private.snapshot["extensions.objectformat"] == "sha256"
-            (workspace / "file").write_text("new\n")
+            (workspace / "file").write_text("new\n", newline="\n")
             result = await recorder.capture()
             assert result["status"] == "ok" and "-old\n+new" in result["files"][0]["patch"]
         finally:
             recorder.close()
 
+    @pytest.mark.skipif(
+        os.name == "nt", reason="POSIX only: executable mode bits; Windows: not applicable, core.filemode is false"
+    )
     async def test_git_mode_mode_only(self, locations, git_repository):
         _, workspace, clone, _, _ = locations
         (workspace / "file").chmod(0o644)
@@ -1440,11 +1650,11 @@ class TestChangesAndTexts:
     async def test_git_mode_split_index_in_user_config(self, locations, git_repository):
         _, workspace, clone, _, _ = locations
         global_config = capture.Path(os.environ["HOME"]) / ".gitconfig"
-        global_config.write_text("[core]\n splitIndex = true\n")
+        global_config.write_text("[core]\n splitIndex = true\n", newline="\n")
         recorder = capture.GitCapture(workspace, clone, WorkdirCaptureConfig(), capture.CopyGuard(set(), set()), ())
         try:
             await recorder.baseline()
-            (workspace / "file").write_text("agent\n")
+            (workspace / "file").write_text("agent\n", newline="\n")
             result = await recorder.capture()
             assert result["status"] == "ok" and result["files"][0]["change"] == "modified"
         finally:
@@ -1455,17 +1665,19 @@ class TestChangesAndTexts:
         home = capture.Path(os.environ["HOME"])
         default_ignore = capture.Path(os.environ["XDG_CONFIG_HOME"]) / "git" / "ignore"
         default_ignore.parent.mkdir(parents=True, exist_ok=True)
-        default_ignore.write_text("default-ignore.txt\n")
+        default_ignore.write_text("default-ignore.txt\n", newline="\n")
         custom_ignore = home / "global-ignore"
-        custom_ignore.write_text("custom-ignore.txt\n")
-        (default_ignore.parent / "attributes").write_text("*.txt -text\n")
-        (home / ".gitconfig").write_text(f"[core]\n excludesFile = {custom_ignore}\n autocrlf = true\n")
+        custom_ignore.write_text("custom-ignore.txt\n", newline="\n")
+        (default_ignore.parent / "attributes").write_text("*.txt -text\n", newline="\n")
+        (home / ".gitconfig").write_text(
+            f"[core]\n excludesFile = {custom_ignore.as_posix()}\n autocrlf = true\n", newline="\n"
+        )
         (workspace / "tracked.txt").write_bytes(b"before\r\n")
         recorder = capture.GitCapture(workspace, clone, WorkdirCaptureConfig(), capture.CopyGuard(set(), set()), ())
         try:
             await recorder.baseline()
-            (workspace / "default-ignore.txt").write_text("one\n")
-            (workspace / "custom-ignore.txt").write_text("two\n")
+            (workspace / "default-ignore.txt").write_text("one\n", newline="\n")
+            (workspace / "custom-ignore.txt").write_text("two\n", newline="\n")
             (workspace / "tracked.txt").write_bytes(b"after\r\n")
             records, _ = await recorder._list_changes(recorder.clock() + 60)
             tracked = next(record for record in records if record.path == "tracked.txt")
@@ -1488,7 +1700,7 @@ class TestChangesAndTexts:
         recorder = capture.GitCapture(workspace, clone, WorkdirCaptureConfig(), capture.CopyGuard(set(), set()), ())
         try:
             await recorder.baseline()
-            (workspace / "file").write_text("agent\n")
+            (workspace / "file").write_text("agent\n", newline="\n")
             result = await recorder.capture()
             assert result["status"] == "ok" and result["files"][0]["change"] == "modified"
             assert not marker.exists()
@@ -1531,6 +1743,7 @@ class TestChangesAndTexts:
         finally:
             recorder.close()
 
+    @pytest.mark.skipif(os.name == "nt", reason="POSIX only: newline in file name; Windows: test_unsafe_names_refused")
     async def test_git_mode_control_name(self, locations, git_repository):
         _, workspace, clone, _, _ = locations
         recorder = capture.GitCapture(workspace, clone, WorkdirCaptureConfig(), capture.CopyGuard(set(), set()), ())
@@ -1544,7 +1757,6 @@ class TestChangesAndTexts:
             recorder.close()
 
 
-@pytest.mark.skipif(os.name == "nt", reason="POSIX process groups required")
 class TestGitExclusions:
     async def test_git_mode_exclusions(self, locations, git_repository, monkeypatch):
         _, workspace, clone, _, _ = locations
@@ -1612,7 +1824,7 @@ class TestGitExclusions:
         )
         try:
             await recorder.baseline()
-            (workspace / ".gitignore").write_text("hidden\n")
+            (workspace / ".gitignore").write_text("hidden\n", newline="\n")
             (workspace / "hidden").write_text("secret")
             (workspace / "visible").write_text("yes")
             result = await recorder.capture()
@@ -1700,7 +1912,6 @@ class TestGitExclusions:
             recorder.close()
 
 
-@pytest.mark.skipif(os.name == "nt", reason="POSIX process groups required")
 class TestGitCaptureSwap:
     @pytest.mark.parametrize(
         "stage,replacement",
@@ -1731,7 +1942,7 @@ class TestGitCaptureSwap:
                     done = True
                     (workspace / "d").rename(workspace / "moved")
                     if replacement == "link":
-                        (workspace / "d").symlink_to(outside, target_is_directory=True)
+                        _make_test_link(workspace / "d", outside, directory=True)
                     else:
                         outside.rename(workspace / "d")
 
@@ -1765,10 +1976,10 @@ class TestGitCaptureSwap:
         def swap():
             while not stop.is_set():
                 try:
-                    (workspace / "d").rename(workspace / "moved")
-                    (workspace / "d").symlink_to(outside, target_is_directory=True)
-                    (workspace / "d").unlink()
-                    (workspace / "moved").rename(workspace / "d")
+                    retry_windows_access(lambda: (workspace / "d").rename(workspace / "moved"))
+                    _make_test_link(workspace / "d", outside, directory=True)
+                    retry_windows_access(lambda: _remove_test_link(workspace / "d", directory=True))
+                    retry_windows_access(lambda: (workspace / "moved").rename(workspace / "d"))
                 except OSError as exc:
                     failures.append(exc)
                     break
@@ -1804,7 +2015,6 @@ class TestGitCaptureSwap:
             recorder.close()
 
 
-@pytest.mark.skipif(os.name == "nt", reason="POSIX descriptor operations required")
 class TestLimits:
     @pytest.mark.parametrize("mode", ["files", "git"])
     async def test_max_files_through_capture(self, locations, git_repository, mode):
@@ -1848,7 +2058,6 @@ class TestLimits:
             recorder.close()
 
 
-@pytest.mark.skipif(os.name == "nt", reason="POSIX process groups required")
 class TestGitCaptureTime:
     async def test_git_mode_timeout_keeps_final_results(self, locations, git_repository):
         _, workspace, clone, _, _ = locations
@@ -1874,7 +2083,7 @@ class TestGitCaptureTime:
         try:
             await recorder.baseline()
             (workspace / "a").write_text("secret")
-            (workspace / "b").symlink_to("missing")
+            _make_test_link(workspace / "b", "missing")
             (workspace / "c").write_text("ordinary")
             result = await recorder.capture()
             entries = {e["path"]: e for e in result["files"]}
@@ -2017,8 +2226,8 @@ class TestGitCaptureTime:
 
         monkeypatch.setattr(capture.PatchWorker, "_start", spy)
         lines = [f"line {i:05}\n" for i in range(20000)]
-        (workspace / "file").write_text("".join(lines))
-        (workspace / "z").write_text("old\n")
+        (workspace / "file").write_text("".join(lines), newline="\n")
+        (workspace / "z").write_text("old\n", newline="\n")
         recorder = capture.GitCapture(
             workspace,
             clone,
@@ -2030,8 +2239,8 @@ class TestGitCaptureTime:
             await recorder.baseline()
             for i in range(0, len(lines), 2):
                 lines[i], lines[i + 1] = lines[i + 1], lines[i]
-            (workspace / "file").write_text("".join(lines))
-            (workspace / "z").write_text("new\n")
+            (workspace / "file").write_text("".join(lines), newline="\n")
+            (workspace / "z").write_text("new\n", newline="\n")
             start = time.monotonic()
             result = await recorder.capture()
             assert time.monotonic() - start < 3.0
@@ -2041,15 +2250,14 @@ class TestGitCaptureTime:
             assert len(pids) == 2 and pids[0] != pids[1]
             for pid in pids:
                 assert pid is not None
-                with pytest.raises(ChildProcessError):
-                    os.waitpid(pid, os.WNOHANG)
+                assert_reaped(pid)
         finally:
             recorder.close()
 
     async def test_git_mode_capture_deadline_during_patch(self, locations, git_repository):
         _, workspace, clone, _, _ = locations
         lines = [f"line {i:05}\n" for i in range(20000)]
-        (workspace / "file").write_text("".join(lines))
+        (workspace / "file").write_text("".join(lines), newline="\n")
         anchor: list[float | None] = [None]
 
         def clock():
@@ -2072,7 +2280,7 @@ class TestGitCaptureTime:
             await recorder.baseline()
             for i in range(0, len(lines), 2):
                 lines[i], lines[i + 1] = lines[i + 1], lines[i]
-            (workspace / "file").write_text("".join(lines))
+            (workspace / "file").write_text("".join(lines), newline="\n")
             result = await recorder.capture()
             (entry,) = result["files"]
             assert result["status"] == "partial" and result["reason"] == "timeout"
@@ -2081,7 +2289,6 @@ class TestGitCaptureTime:
             recorder.close()
 
 
-@pytest.mark.skipif(os.name == "nt", reason="POSIX process groups required")
 class TestVerifiedBytes:
     async def test_git_mode_change_between_listing_and_read(self, locations, git_repository):
         import hashlib
@@ -2090,11 +2297,11 @@ class TestVerifiedBytes:
         recorder = capture.GitCapture(workspace, clone, WorkdirCaptureConfig(), capture.CopyGuard(set(), set()), ())
         try:
             await recorder.baseline()
-            (workspace / "file").write_text("first\n")
+            (workspace / "file").write_text("first\n", newline="\n")
 
             def hook(phase, name):
                 if phase == "before_read" and name == "file":
-                    (workspace / "file").write_text("second\n")
+                    (workspace / "file").write_text("second\n", newline="\n")
 
             recorder.hook = hook
             result = await recorder.capture()
@@ -2104,13 +2311,16 @@ class TestVerifiedBytes:
         finally:
             recorder.close()
 
+    @pytest.mark.skipif(
+        os.name == "nt", reason="POSIX only: write during the read; Windows: test_change_during_read_writer_opens"
+    )
     async def test_git_mode_file_changes_during_read(self, locations, git_repository, monkeypatch):
         _, workspace, clone, _, _ = locations
         path = workspace / "file"
         recorder = capture.GitCapture(workspace, clone, WorkdirCaptureConfig(), capture.CopyGuard(set(), set()), ())
         try:
             await recorder.baseline()
-            path.write_text("first\n")
+            path.write_text("first\n", newline="\n")
             identity = (path.stat().st_dev, path.stat().st_ino)
             original = os.read
             done = False
@@ -2141,10 +2351,10 @@ class TestVerifiedBytes:
         try:
             await recorder.baseline()
             assert recorder.private is not None
-            wrapper = workspace.parent / "git-wrapper"
-            wrapper.write_text(
-                f"#!{sys.executable}\nimport os,sys\nargs=sys.argv[1:]\n"
-                f"if args[-2:]==['cat-file','--batch']:\n"
+            wrapper = fake_exe(
+                workspace.parent / "git-wrapper",
+                "import subprocess,sys\nargs=sys.argv[1:]\n"
+                "if args[-2:]==['cat-file','--batch']:\n"
                 " oid=sys.stdin.readline().strip()\n"
                 f" variant={variant!r}\n"
                 " outid=('0'*len(oid)) if variant=='wrong_id' else oid\n"
@@ -2154,9 +2364,8 @@ class TestVerifiedBytes:
                 " sys.stdout.buffer.write(b'ba' if variant=='short' else b'baseline\\n\\n')\n"
                 " sys.stdout.flush()\n"
                 " sys.exit(1 if variant=='nonzero' else 0)\n"
-                f"os.execv({real_git!r}, [{real_git!r}, *args])\n"
+                f"sys.exit(subprocess.call([{real_git!r}, *args]))\n",
             )
-            wrapper.chmod(0o700)
             recorder.private.executable = str(wrapper)
             (workspace / "file").write_text("changed")
             result = await recorder.capture()
@@ -2171,7 +2380,7 @@ class TestVerifiedBytes:
         try:
             await recorder.baseline()
             assert recorder.private is not None
-            (workspace / "file").write_text("agent\n")
+            (workspace / "file").write_text("agent\n", newline="\n")
             records, _ = await recorder._list_changes(recorder.clock() + 60)
             (record,) = records
             assert record.oid is not None
@@ -2182,6 +2391,7 @@ class TestVerifiedBytes:
                 nonlocal changed
                 if not changed and "--batch-check" in args:
                     changed = True
+                    object_file.chmod(stat.S_IREAD | stat.S_IWRITE)
                     object_file.unlink()
                     if not missing:
                         object_file.write_bytes(zlib.compress(b"blob 9\0tampering"))
@@ -2201,11 +2411,12 @@ class TestVerifiedBytes:
         recorder = capture.GitCapture(workspace, clone, WorkdirCaptureConfig(), capture.CopyGuard(set(), set()), ())
         try:
             await recorder.baseline()
-            (workspace / "file").write_text("agent\n")
+            (workspace / "file").write_text("agent\n", newline="\n")
             records, _ = await recorder._list_changes(recorder.clock() + 60)
             (record,) = records
             assert record.oid is not None and recorder.private is not None
             object_file = capture.Path(recorder.private.objects) / record.oid[:2] / record.oid[2:]
+            object_file.chmod(stat.S_IREAD | stat.S_IWRITE)
             if missing:
                 object_file.unlink()
             else:
@@ -2217,7 +2428,6 @@ class TestVerifiedBytes:
             recorder.close()
 
 
-@pytest.mark.skipif(os.name == "nt", reason="POSIX process groups required")
 class TestConfigurationCheck:
     @pytest.mark.parametrize("kind", ["drops_global", "sets_system", "adds_parameters"])
     async def test_wrapper_is_refused(self, locations, git_repository, kind):
@@ -2225,21 +2435,22 @@ class TestConfigurationCheck:
         real_git = shutil.which("git")
         assert real_git is not None
         home = capture.Path(os.environ["HOME"])
-        (home / ".gitconfig").write_text("[marker]\n value = user\n")
+        (home / ".gitconfig").write_text("[marker]\n value = user\n", newline="\n")
         system = workspace.parent / "system.gitconfig"
-        system.write_text("[marker]\n value = system\n")
+        system.write_text("[marker]\n value = system\n", newline="\n")
         log = workspace.parent / "commands.log"
-        wrapper = workspace.parent / "wrapper"
         changes = {
-            "drops_global": "unset GIT_CONFIG_GLOBAL",
-            "sets_system": f"unset GIT_CONFIG_NOSYSTEM; export GIT_CONFIG_SYSTEM={shlex.quote(str(system))}",
-            "adds_parameters": "export GIT_CONFIG_PARAMETERS=\"'marker.value=parameter'\"",
+            "drops_global": "env.pop('GIT_CONFIG_GLOBAL', None)",
+            "sets_system": f"env.pop('GIT_CONFIG_NOSYSTEM', None); env['GIT_CONFIG_SYSTEM'] = {str(system)!r}",
+            "adds_parameters": "env['GIT_CONFIG_PARAMETERS'] = \"'marker.value=parameter'\"",
         }
-        wrapper.write_text(
-            f"#!/bin/sh\nprintf '%s\\n' \"$*\" >> {shlex.quote(str(log))}\n"
-            f'{changes[kind]}\nexec {shlex.quote(real_git)} "$@"\n'
+        wrapper = fake_exe(
+            workspace.parent / "wrapper",
+            "import os,subprocess,sys\n"
+            f"with open({str(log)!r}, 'a', encoding='utf-8') as f: f.write(' '.join(sys.argv[1:]) + '\\n')\n"
+            f"env = dict(os.environ)\n{changes[kind]}\n"
+            f"sys.exit(subprocess.call([{real_git!r}, *sys.argv[1:]], env=env))\n",
         )
-        wrapper.chmod(0o700)
         with pytest.raises(capture.CaptureError, match="git_unsafe"):
             await capture.PrivateGitDirectory.create(workspace, clone, executable=str(wrapper))
         lines = log.read_text().splitlines()
@@ -2250,23 +2461,20 @@ class TestConfigurationCheck:
         root, workspace, clone, _, _ = locations
         real_git = shutil.which("git")
         assert real_git is not None
-        wrapper = root / "git-wrapper"
         log = root / "commands.log"
-        response = {
-            "set": "printf 'airedale-attribute-probe\\0text\\0set\\0'"
-            + "".join(
-                f"; printf 'airedale-attribute-probe\\0{attr}\\0unset\\0'"
-                for attr in capture._CONVERSION_ATTRIBUTES[1:]
-            ),
-            "malformed": "printf 'malformed'",
-            "nonzero": "exit 1",
-        }[reply]
-        wrapper.write_text(
-            f"#!/bin/sh\nprintf '%s\\n' \"$*\" >> {shlex.quote(str(log))}\n"
-            f'case " $* " in *" check-attr "*) {response}; exit $?;; esac\n'
-            f'exec {shlex.quote(real_git)} "$@"\n'
+        values = b"".join(
+            b"airedale-attribute-probe\0" + attr.encode() + (b"\0set\0" if i == 0 else b"\0unset\0")
+            for i, attr in enumerate(capture._CONVERSION_ATTRIBUTES)
         )
-        wrapper.chmod(0o700)
+        response = {"set": values, "malformed": b"malformed", "nonzero": b""}[reply]
+        wrapper = fake_exe(
+            root / "git-wrapper",
+            "import subprocess,sys\n"
+            f"with open({str(log)!r}, 'a', encoding='utf-8') as f: f.write(' '.join(sys.argv[1:]) + '\\n')\n"
+            "if 'check-attr' in sys.argv:\n"
+            f" sys.stdout.buffer.write({response!r}); sys.exit({int(reply == 'nonzero')})\n"
+            f"sys.exit(subprocess.call([{real_git!r}, *sys.argv[1:]]))\n",
+        )
         monkeypatch.setattr(capture.shutil, "which", lambda name: str(wrapper) if name == "git" else None)
         recorder = capture.GitCapture(workspace, clone, WorkdirCaptureConfig(), capture.CopyGuard(set(), set()), ())
         try:
@@ -2281,15 +2489,13 @@ class TestConfigurationCheck:
 
     async def test_old_git_version(self, locations, git_repository):
         _, workspace, clone, _, _ = locations
-        fake = workspace.parent / "old-git"
-        fake.write_text("#!/bin/sh\nprintf 'git version 2.31.0\\n'\n")
-        fake.chmod(0o700)
+        fake = fake_exe(workspace.parent / "old-git", "print('git version 2.31.0')\n")
         with pytest.raises(capture.CaptureError, match="git_unsafe"):
             await capture.PrivateGitDirectory.create(workspace, clone, executable=str(fake))
 
 
-@pytest.mark.skipif(os.name == "nt", reason="POSIX process groups required")
 class TestGitRunnerStop:
+    @pytest.mark.skipif(os.name == "nt", reason="POSIX only: process groups; Windows: test_git_runner_stop_windows")
     async def test_runner_timeout_after_stdout_closed(self, tmp_path, monkeypatch, caplog):
         script = tmp_path / "fake-git"
         script.write_text(f"#!{sys.executable}\nimport os,time\nos.close(1)\ntime.sleep(60)\n")
@@ -2314,6 +2520,7 @@ class TestGitRunnerStop:
         with pytest.raises(ChildProcessError):
             os.waitpid(transport.get_pid(), os.WNOHANG)
 
+    @pytest.mark.skipif(os.name == "nt", reason="POSIX only: process groups; Windows: test_git_runner_stop_windows")
     async def test_runner_stop_with_paused_stdout(self, tmp_path, monkeypatch, caplog):
         script = tmp_path / "fake-git"
         script.write_text(f"#!{sys.executable}\nimport os,time\nos.write(1,b'x'*1048576)\ntime.sleep(60)\n")
@@ -2343,6 +2550,9 @@ class TestGitRunnerStop:
         with pytest.raises(ChildProcessError):
             os.waitpid(transport.get_pid(), os.WNOHANG)
 
+    @pytest.mark.skipif(
+        os.name == "nt", reason="POSIX only: fork; Windows: test_git_runner_exited_parent_with_open_stdout"
+    )
     async def test_runner_stop_leader_exited_helper_holds_stdout(self, tmp_path, monkeypatch, caplog):
         script = tmp_path / "fake-git"
         pidfile = tmp_path / "helper.pid"
@@ -2394,7 +2604,7 @@ class TestPrivateReport:
 
     def test_report_written_0600(self, report_dir):
         if os.name == "nt":
-            pytest.skip("POSIX report operations required")
+            pytest.skip("private reports are not written on Windows")
         result = {"files": [{"path": "file", "content": "text"}]}
         assert capture.write_failed_run_report(result) == "written"
         (path,) = list(report_dir.iterdir())
@@ -2404,7 +2614,7 @@ class TestPrivateReport:
 
     async def test_report_has_no_credential(self, report_dir, tmp_path):
         if os.name == "nt":
-            pytest.skip("POSIX report operations required")
+            pytest.skip("private reports are not written on Windows")
         root = tmp_path / "workspace"
         root.mkdir()
         credential = tmp_path / "auth.json"
@@ -2475,7 +2685,6 @@ class TestPrivateReport:
         assert "private" not in str(summary)
 
 
-@pytest.mark.skipif(os.name == "nt", reason="POSIX descriptor operations required")
 class TestCaptureTime:
     async def test_files_timeout_in_text_step(self, tmp_path):
         clock = [0.0]
@@ -2496,7 +2705,7 @@ class TestCaptureTime:
         try:
             await recorder.baseline()
             (root / "a").write_text("secret")
-            (root / "b").symlink_to("missing")
+            _make_test_link(root / "b", "missing")
             (root / "c").write_text("ordinary")
             result = await recorder.capture()
             assert result["status"] == "partial" and result["reason"] == "timeout"
@@ -2592,11 +2801,18 @@ class TestCaptureTime:
 
 
 class TestPlatform:
-    def test_windows_refused(self):
+    @pytest.mark.skipif(
+        os.name == "nt", reason="POSIX only: NT capability on another platform; Windows: test_nt_capability_on_windows"
+    )
+    def test_nt_capability_on_linux(self):
         assert not capture.capture_supported("nt")
 
+    @pytest.mark.skipif(os.name != "nt", reason="Windows NT API required")
+    def test_nt_capability_on_windows(self):
+        assert capture.capture_supported()
+
     def test_reader_capability_missing(self, monkeypatch):
-        monkeypatch.setattr(capture, "reader_supported", lambda: False)
+        monkeypatch.setattr(capture, "reader_supported", lambda _name: False)
         assert not capture.capture_supported("posix")
 
 
@@ -2728,7 +2944,6 @@ class TestFill:
         assert fill.output["reason"] == "changed_during_capture"
 
 
-@pytest.mark.skipif(os.name == "nt", reason="POSIX process groups required")
 class TestPatchWorker:
     async def test_worker_matches_in_process(self, tmp_path):
         from airedale.patch_worker import build_patch
@@ -2770,8 +2985,7 @@ class TestPatchWorker:
             assert time.monotonic() - start < 3
             assert worker.transport is None
             assert worker.last_pid is not None
-            with pytest.raises(ChildProcessError):
-                os.waitpid(worker.last_pid, os.WNOHANG)
+            assert_reaped(worker.last_pid)
             assert (await worker.request(b"a", b"b", "f", 1000, asyncio.get_running_loop().time() + 5))[0] == "patch"
         finally:
             await worker.close()
@@ -2789,8 +3003,7 @@ class TestPatchWorker:
             )
             assert time.monotonic() - start < 1.0
             assert worker.last_pid is not None
-            with pytest.raises(ChildProcessError):
-                os.waitpid(worker.last_pid, os.WNOHANG)
+            assert_reaped(worker.last_pid)
         finally:
             await worker.close()
 
@@ -2817,8 +3030,7 @@ class TestPatchWorker:
             assert "did not stop" not in caplog.text
             assert protocols[0] is not None and protocols[0].eof and not protocols[0].buffer
             assert worker.last_pid is not None
-            with pytest.raises(ChildProcessError):
-                os.waitpid(worker.last_pid, os.WNOHANG)
+            assert_reaped(worker.last_pid)
         finally:
             await worker.close()
 
@@ -2845,8 +3057,7 @@ class TestPatchWorker:
             with pytest.raises(asyncio.CancelledError):
                 await task
             assert ticks >= 15 and worker.transport is None and worker.last_pid is not None
-            with pytest.raises(ChildProcessError):
-                os.waitpid(worker.last_pid, os.WNOHANG)
+            assert_reaped(worker.last_pid)
         finally:
             stop.set()
             await sibling
@@ -2880,8 +3091,7 @@ class TestPatchWorker:
         try:
             assert await worker.request(old, "".join(lines).encode(), "f", 1000000, 60.0) == ("timeout", None)
             assert clock[0] == 59.5 and worker.transport is None and worker.last_pid is not None
-            with pytest.raises(ChildProcessError):
-                os.waitpid(worker.last_pid, os.WNOHANG)
+            assert_reaped(worker.last_pid)
         finally:
             await worker.close()
 
@@ -2902,8 +3112,7 @@ class TestPatchWorker:
         with pytest.raises(capture.CaptureError, match="internal_error"):
             await worker.request(b"a", b"b", "f", 1000, asyncio.get_running_loop().time() + 5)
         assert worker.transport is None and worker.last_pid is not None
-        with pytest.raises(ChildProcessError):
-            os.waitpid(worker.last_pid, os.WNOHANG)
+        assert_reaped(worker.last_pid)
 
     async def test_worker_isolation(self, tmp_path, monkeypatch):
         loop = asyncio.get_running_loop()
@@ -2920,7 +3129,10 @@ class TestPatchWorker:
             await worker.request(b"a", b"b", "f", 1000, loop.time() + 5)
             factory, args, kwargs = seen[0]
             assert factory is capture.ChildProtocol and args[0] == sys.executable and args[1] == "-I"
-            assert kwargs["env"] == {} and kwargs["cwd"] == str(tmp_path)
+            assert kwargs["env"] == capture.patch_worker_environment(os.environ, windows=os.name == "nt")
+            assert kwargs["cwd"] == str(tmp_path)
+            if os.name == "nt":
+                assert "SYSTEMROOT" in kwargs["env"]
             assert kwargs["stderr"] == asyncio.subprocess.DEVNULL and kwargs["start_new_session"] is True
         finally:
             await worker.close()
@@ -2969,8 +3181,7 @@ class TestPatchWorker:
                 await task
             assert worker.transport is None and worker.protocol is None and transport.is_closing()
             assert protocol.exited.done() and not protocol.exited.cancelled()
-            with pytest.raises(ChildProcessError):
-                os.waitpid(pid, os.WNOHANG)
+            assert_reaped(pid)
         finally:
             if not task.done():
                 task.cancel()
@@ -2989,8 +3200,7 @@ class TestPatchWorker:
         try:
             await worker.close()
             assert worker.transport is None and protocol.exited.done() and not protocol.exited.cancelled()
-            with pytest.raises(ChildProcessError):
-                os.waitpid(pid, os.WNOHANG)
+            assert_reaped(pid)
         finally:
             await worker.stop()
 
@@ -3001,9 +3211,9 @@ class TestPatchWorker:
         assert pid is not None
         await worker.close()
         assert worker.transport is None
-        with pytest.raises(ChildProcessError):
-            os.waitpid(pid, os.WNOHANG)
+        assert_reaped(pid)
 
+    @pytest.mark.skipif(os.name == "nt", reason="POSIX only: process groups; Windows: test_stop_child_order_windows")
     @pytest.mark.parametrize("returncode", [None, 0])
     async def test_stop_child_order(self, monkeypatch, returncode):
         events = []
@@ -3045,6 +3255,7 @@ class TestPatchWorker:
             ["stdin", "kill", "drain", "exit", "close"] if returncode is None else ["stdin", "drain", "exit", "close"]
         )
 
+    @pytest.mark.skipif(os.name == "nt", reason="POSIX only: process groups; Windows: test_stop_child_order_windows")
     async def test_stop_child_signal_permission_error_still_drains(self, monkeypatch, caplog):
         events = []
 
@@ -3094,20 +3305,24 @@ class TestPatchWorker:
         with pytest.raises(capture.CaptureError, match="internal_error"):
             await worker.request(b"a", b"b", "f", 1000, asyncio.get_running_loop().time() + 5)
         assert worker.transport is None and worker.last_pid is not None
-        with pytest.raises(ChildProcessError):
-            os.waitpid(worker.last_pid, os.WNOHANG)
+        assert_reaped(worker.last_pid)
 
 
-@pytest.mark.skipif(os.name == "nt", reason="POSIX descriptor operations required")
 class TestCopyGuardRules:
     def test_unreadable_operator_file_guard_incomplete(self, tmp_path, monkeypatch):
         def fail(*args, **kwargs):
+            if os.name == "nt":
+                raise capture.nt.NtError(0xC0000022)
             raise PermissionError("refused")
 
-        monkeypatch.setattr(capture.os, "open", fail)
+        if os.name == "nt":
+            monkeypatch.setattr(capture.nt, "open_handle", fail)
+        else:
+            monkeypatch.setattr(capture.os, "open", fail)
         with pytest.raises(capture.CaptureError, match="guard_incomplete"):
             capture.operator_fingerprint(tmp_path / "auth.json")
 
+    @pytest.mark.skipif(os.name == "nt", reason="POSIX only: FIFO; Windows: test_operator_link_to_directory")
     def test_operator_fifo_refused_without_blocking(self, tmp_path):
         path = tmp_path / "auth.json"
         os.mkfifo(path)
@@ -3116,7 +3331,10 @@ class TestCopyGuardRules:
 
     def test_dangling_operator_link_guard_incomplete(self, tmp_path):
         path = tmp_path / "auth.json"
-        path.symlink_to("missing")
+        if os.name == "nt":
+            make_symlink(path, tmp_path / "missing")
+        else:
+            path.symlink_to("missing")
         with pytest.raises(capture.CaptureError, match="guard_incomplete"):
             capture.operator_fingerprint(path)
 
@@ -3132,7 +3350,10 @@ class TestCopyGuardRules:
         home.mkdir()
         auth = home / "auth.json"
         if kind == "link":
-            auth.symlink_to(tmp_path / "target")
+            if os.name == "nt":
+                make_symlink(auth, tmp_path / "target")
+            else:
+                auth.symlink_to(tmp_path / "target")
         else:
             auth.write_bytes(b"x" * (capture.FINGERPRINT_LIMIT + 1 if kind == "large" else 1))
         reader = WorkspaceReader(tmp_path)
@@ -3194,11 +3415,15 @@ class TestCopyGuardRules:
         root = tmp_path / "workspace"
         root.mkdir()
         (root / "d").mkdir()
-        (root / "alias").symlink_to(root / "d", target_is_directory=True)
         source = tmp_path / "auth.json"
         source.write_bytes(b"synthetic credential")
         source_alias = tmp_path / "source-alias"
-        source_alias.symlink_to(source)
+        if os.name == "nt":
+            make_symlink(root / "alias", root / "d", directory=True)
+            make_symlink(source_alias, source)
+        else:
+            (root / "alias").symlink_to(root / "d", target_is_directory=True)
+            source_alias.symlink_to(source)
         fp = capture.operator_fingerprint(source)
         assert fp is not None
         WorkspaceManager(config_dir=tmp_path)._apply_write(
@@ -3224,7 +3449,10 @@ class TestCopyGuardRules:
             reader.close()
 
     def test_dangling_write_target_guard_incomplete(self, tmp_path):
-        (tmp_path / "target").symlink_to("missing")
+        if os.name == "nt":
+            make_symlink(tmp_path / "target", tmp_path / "missing")
+        else:
+            (tmp_path / "target").symlink_to("missing")
         reader = WorkspaceReader(tmp_path)
         try:
             with pytest.raises(capture.CaptureError, match="guard_incomplete"):
@@ -3236,19 +3464,42 @@ class TestCopyGuardRules:
     def test_unsafe_replaced_write_target_guard_incomplete(self, tmp_path, kind):
         if kind == "directory-link":
             (tmp_path / "dir").mkdir()
-            (tmp_path / "target").symlink_to("dir", target_is_directory=True)
+            if os.name == "nt":
+                make_symlink(tmp_path / "target", tmp_path / "dir", directory=True)
+            else:
+                (tmp_path / "target").symlink_to("dir", target_is_directory=True)
             path = "target"
         elif kind == "file-link-parent":
             (tmp_path / "file").write_text("x")
-            (tmp_path / "target").symlink_to("file")
+            if os.name == "nt":
+                make_symlink(tmp_path / "target", tmp_path / "file")
+            else:
+                (tmp_path / "target").symlink_to("file")
             path = "target/child"
         else:
+            if os.name == "nt":
+                pytest.skip("POSIX only: FIFO; Windows: test_offline_file_is_other")
             os.mkfifo(tmp_path / "target")
             path = "target/child" if kind == "fifo-parent" else "target"
         reader = WorkspaceReader(tmp_path)
         try:
             with pytest.raises(capture.CaptureError, match="guard_incomplete"):
                 capture.CopyGuard(set(), set()).remember_write_target(reader, tmp_path, path)
+        finally:
+            reader.close()
+
+    def test_file_link_parent_is_rejected_before_resolve(self, tmp_path, monkeypatch):
+        (tmp_path / "file").write_text("x")
+        _make_test_link(tmp_path / "target", tmp_path / "file")
+        reader = WorkspaceReader(tmp_path)
+        try:
+
+            def fail_resolve(*args, **kwargs):
+                pytest.fail("resolved a path with a file-link parent")
+
+            monkeypatch.setattr(capture.Path, "resolve", fail_resolve)
+            with pytest.raises(capture.CaptureError, match="guard_incomplete"):
+                capture.CopyGuard(set(), set()).remember_write_target(reader, tmp_path, "target/child")
         finally:
             reader.close()
 
@@ -3262,7 +3513,7 @@ class TestCopyGuardRules:
             def fail(*args, **kwargs):
                 raise capture.ReaderError("changed_during_capture")
 
-            monkeypatch.setattr(reader, "_open", fail)
+            monkeypatch.setattr(reader, "_open_checked" if os.name == "nt" else "_open", fail)
             with pytest.raises(capture.CaptureError, match="guard_incomplete"):
                 capture.CopyGuard(set(), set()).remember_write_target(reader, tmp_path, path)
         finally:
@@ -3329,7 +3580,6 @@ class TestCopyGuardRules:
             reader.close()
 
 
-@pytest.mark.skipif(os.name == "nt", reason="POSIX descriptor operations required")
 class TestStorageLocation:
     async def test_git_mode_unsafe_storage_no_git_command(self, locations, git_repository, unsafe_storage):
         _, workspace, clone, _, _ = locations
@@ -3352,7 +3602,9 @@ class TestStorageLocation:
 
     def test_home_in_temp_refused(self, tmp_path, monkeypatch, unsafe_storage):
         monkeypatch.delenv("XDG_CACHE_HOME", raising=False)
+        monkeypatch.delenv("LOCALAPPDATA", raising=False)
         monkeypatch.setenv("HOME", str(tmp_path / "home"))
+        monkeypatch.setenv("USERPROFILE", str(tmp_path / "home"))
         with pytest.raises(capture.CaptureError, match="unsafe_storage"):
             capture.prepare_private_storage(tmp_path / "workspace", tmp_path / "clone")
         assert not (tmp_path / "home").exists()
@@ -3361,7 +3613,10 @@ class TestStorageLocation:
         target = tmp_path / "target"
         target.mkdir()
         alias = tmp_path / "alias"
-        alias.symlink_to(target, target_is_directory=True)
+        if os.name == "nt":
+            make_symlink(alias, target, directory=True)
+        else:
+            alias.symlink_to(target, target_is_directory=True)
         monkeypatch.setenv("XDG_CACHE_HOME", str(alias))
         with pytest.raises(capture.CaptureError, match="unsafe_storage"):
             capture.prepare_private_storage(tmp_path / "workspace", tmp_path / "clone")
@@ -3381,7 +3636,7 @@ class TestStorageLocation:
         _, workspace, clone, cache, _ = locations
         storage = capture.prepare_private_storage(workspace, clone)
         path = storage.path
-        assert path.startswith(str(cache / "airedale") + "/")
+        assert path.startswith(str(cache / "airedale") + os.sep)
         assert os.path.isdir(path)
         storage.close()
         assert not os.path.exists(path)
@@ -3392,7 +3647,10 @@ class TestStorageLocation:
         storage = capture.prepare_private_storage(workspace, clone)
         storage.close()
         (cache / "airedale").rmdir()
-        (cache / "airedale").symlink_to(tmp, target_is_directory=True)
+        if os.name == "nt":
+            make_symlink(cache / "airedale", tmp, directory=True)
+        else:
+            (cache / "airedale").symlink_to(tmp, target_is_directory=True)
         with pytest.raises(capture.CaptureError, match="unsafe_storage"):
             capture.prepare_private_storage(workspace, clone)
         assert not list(tmp.iterdir())
@@ -3403,18 +3661,25 @@ class TestStorageLocation:
         if exists:
             cache.mkdir()
         alias = tmp / "alias"
-        alias.symlink_to(cache, target_is_directory=True)
+        if os.name == "nt":
+            make_symlink(alias, cache, directory=True)
+        else:
+            alias.symlink_to(cache, target_is_directory=True)
         target = tmp / "target"
         target.mkdir()
         monkeypatch.setenv("XDG_CACHE_HOME", str(alias))
 
         def swap():
-            alias.unlink()
-            alias.symlink_to(target, target_is_directory=True)
+            if os.name == "nt":
+                os.rmdir(alias)
+                make_symlink(alias, target, directory=True)
+            else:
+                alias.unlink()
+                alias.symlink_to(target, target_is_directory=True)
 
         storage = capture.prepare_private_storage(workspace, clone, hook=swap)
         try:
-            assert storage.path.startswith(str(cache / "airedale") + "/")
+            assert storage.path.startswith(str(cache / "airedale") + os.sep)
             assert not list(target.iterdir())
         finally:
             storage.close()
@@ -3422,11 +3687,14 @@ class TestStorageLocation:
     def test_alias_base_uses_canonical_paths(self, locations, monkeypatch):
         _, workspace, clone, cache, tmp = locations
         alias = tmp / "alias"
-        alias.symlink_to(cache, target_is_directory=True)
+        if os.name == "nt":
+            make_symlink(alias, cache, directory=True)
+        else:
+            alias.symlink_to(cache, target_is_directory=True)
         monkeypatch.setenv("XDG_CACHE_HOME", str(alias))
         storage = capture.prepare_private_storage(workspace, clone)
         try:
-            assert storage.path.startswith(str(cache) + "/")
+            assert storage.path.startswith(str(cache) + os.sep)
         finally:
             storage.close()
 
@@ -3440,12 +3708,16 @@ class TestStorageLocation:
 
         def swap():
             parent.rmdir()
-            parent.symlink_to(target, target_is_directory=True)
+            if os.name == "nt":
+                make_symlink(parent, target, directory=True)
+            else:
+                parent.symlink_to(target, target_is_directory=True)
 
         with pytest.raises(capture.CaptureError, match="unsafe_storage"):
             capture.prepare_private_storage(workspace, clone, hook=swap)
         assert not list(target.iterdir())
 
+    @pytest.mark.skipif(os.name == "nt", reason="POSIX only: mode bits; Windows: test_private_storage_refusals")
     def test_airedale_child_bad_mode_refused(self, locations):
         _, workspace, clone, cache, _ = locations
         cache.mkdir()
@@ -3454,6 +3726,7 @@ class TestStorageLocation:
         with pytest.raises(capture.CaptureError, match="unsafe_storage"):
             capture.prepare_private_storage(workspace, clone)
 
+    @pytest.mark.skipif(os.name == "nt", reason="POSIX only: UID; Windows: test_private_storage_acl")
     def test_airedale_child_other_owner_refused(self, locations, monkeypatch):
         _, workspace, clone, _, _ = locations
         monkeypatch.setattr(capture.os, "getuid", lambda: -1)

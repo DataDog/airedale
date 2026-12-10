@@ -496,8 +496,7 @@ class TestCaptureFailure:
 class TestWindowsRefusal:
     @pytest.fixture(autouse=True)
     def refuse(self, monkeypatch):
-        if os.name != "nt":
-            monkeypatch.setattr(capture, "capture_supported", lambda: False)
+        monkeypatch.setattr(capture, "capture_supported", lambda: False)
 
         def no_reader(*args, **kwargs):
             raise AssertionError("workspace reader was called")

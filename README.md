@@ -96,10 +96,9 @@ of that file.
 - **When:** only for a failed run with raw text or captured workspace entries.
   A run timeout or a cancellation alone writes no raw-text report.
   Airedale does not delete the file. Remove it yourself when you no longer need it.
-- **Windows:** raw-text reports are not written, and Airedale logs a fixed
-  warning. A Codex error then ends with `; no private file was written`.
-  Workspace capture is refused with no entries, so it does not try to
-  write a workspace report.
+- **Windows:** raw-text and workspace reports are not written. Airedale logs a
+  fixed warning. A Codex error then ends with `; no private file was written`.
+  A failed run with captured entries reports `not_written`.
 - **Claude runs:** the error that the run raises in the process still has raw
   text, and so do the native `ddtrace` Claude spans (child spans). Romain
   accepted this. The `ddtrace` experiment records (the experiment span, the row,
@@ -115,19 +114,16 @@ of that file.
 ### Windows support
 
 Windows is **not a supported platform yet**. Some code is written for it: the
-lookup of the `pi` program, the start of pi, and a Windows Job Object that stops
-the whole process tree of a run. The required CI checks run on Linux only, so
-the tests of these three parts use a fake Windows API: they only simulate the
-real behavior.
+lookup and start of pi, the Windows Job Object that stops a run's process tree,
+and workspace capture. Workspace capture uses the real Windows API.
 
 A separate CI job, `test-windows (py3.13)`, runs the test suite on
-`windows-latest`. It is not a required check and does not run in the merge
-queue, but a failed run is a regression. The
-tests that need POSIX (shell scripts, file modes, process groups) are skipped on
+`windows-latest`. The `main` ruleset requires this check, and it runs in the
+merge queue. The tests that need POSIX (shell scripts, file modes, process groups) are skipped on
 Windows, and so are the tests of the private report, which Windows does not
 write. The stderr reader of the MCP probe (it stops when a child process keeps
-stderr open, and leaves no thread or file descriptor behind) is tested on Windows
-by this job, with no skip.
+stderr open, and leaves no thread or file descriptor behind) and workspace
+capture are tested on Windows by this job.
 
 ---
 
@@ -617,25 +613,41 @@ not start a capture. With LLM Observability enabled, the
 truncation and counts, `run_failed`, and, for a failed run, whether the report
 was `written`, `not_written`, or `none`. It contains no file names or text.
 
-Capture runs on Linux and macOS with the required POSIX operations. On Windows
-or a platform without them, it returns `error` / `unsafe_platform`, with no
-entries and no workspace read. Git mode requires Git 2.32 or later and creates
-a private git directory in the user cache directory (`$XDG_CACHE_HOME`, or
-`~/.cache` on Linux and `~/Library/Caches` on macOS). The private directory must
-be owned by the user and have mode
-`0700`; the cache must not be inside a workspace, the clone cache, or a
-temporary directory. An unsafe
-location gives `unsafe_storage`; an unsafe Git version or configuration gives
-`git_unsafe`. The private git directory unsets `text`, `eol`, `crlf`,
-`working-tree-encoding`, `ident` and `filter`, so the old side of each entry is
-the raw workspace bytes after setup. A changed root gives `changed_during_capture`. Other fixed reasons
-include `baseline_failed`, `guard_incomplete`, `git_failed`, `unreadable_paths`,
-`timeout`, and `internal_error`; raw Git errors are not included.
+Capture runs on Linux and macOS with the required POSIX operations, and on
+Windows build 17763 or later with a local NTFS workspace. Unsupported platforms,
+remote volumes, other file systems, and failed root volume or case-sensitivity
+checks give `error` / `unsafe_platform`, without a workspace read.
 
-The safe reader opens directories and files by descriptor, does not follow links
-or cross mounts, and checks that the workspace root has not changed. Git can
-still read workspace `.gitignore` and `.gitattributes` files, even below an
-exclusion, to decide which paths changed. Such a file can hide a change, but
+Git mode requires Git 2.32 or later and creates a private git directory in the
+user cache. It uses an absolute `$XDG_CACHE_HOME` when set; otherwise it uses
+`~/.cache` on Linux, `~/Library/Caches` on macOS, or `%LOCALAPPDATA%` on Windows
+(falling back to `~/AppData/Local`). On POSIX the directory must belong to the
+user and have mode `0700`. On Windows it must belong to the user and have a
+protected access list that permits only the user, SYSTEM and Administrators.
+The cache must be outside the workspace, clone cache and temporary directories.
+An unsafe location gives `unsafe_storage`; an unsafe Git version or configuration
+gives `git_unsafe`. The private git directory unsets `text`, `eol`, `crlf`,
+`working-tree-encoding`, `ident` and `filter`, so the old side of each entry is
+the raw workspace bytes after setup. A changed root gives `changed_during_capture`.
+Other fixed reasons include `baseline_failed`, `guard_incomplete`, `git_failed`,
+`unreadable_paths`, `timeout`, and `internal_error`; raw Git errors are not included.
+
+The safe reader opens directories and files by descriptor or handle, does not
+follow links or cross mounts, and checks that the workspace root has not changed.
+On Windows it denies write sharing while it reads a file. It refuses unsafe names
+and case-sensitive subdirectories; it does not capture alternate data streams.
+An exclusion matches names: a tracked 8.3 alias of an excluded path is not
+excluded by the long name.
+
+On Windows, git mode checks each file that Git staged with bytes different from
+`HEAD`. If the reader cannot read the same bytes, the baseline fails with
+`git_unsafe`. This includes files staged through a junction, a mount point or a
+case-sensitive directory, and offline files. If a junction appears after the
+baseline, paths below it are refused with `partial` / `changed_during_capture`.
+A junction to a large tree can make capture reach its 60-second limit.
+
+Git can still read workspace `.gitignore` and `.gitattributes` files, even below
+an exclusion, to decide which paths changed. Such a file can hide a change, but
 its contents do not supply output bytes. Use a trusted Git executable and
 trusted repositories.
 
