@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import locale
 import logging
@@ -71,8 +72,11 @@ def fake_codex(monkeypatch):
         def __init__(self, handle):
             self.handle = handle
             self.turn_kwargs = None
+            self.turn_start_error = None
 
         async def turn(self, prompt, **kwargs):
+            if self.turn_start_error:
+                raise self.turn_start_error
             self.turn_kwargs = kwargs
             return self.handle
 
@@ -85,18 +89,32 @@ def fake_codex(monkeypatch):
             self.thread = FakeThread(self.handle)
             self.config = None
             self.start_kwargs = None
+            self.start_error = None
+            self.thread_error = None
+            self.stop_wait = None
+            self.stop_error = None
+            self.stopping = asyncio.Event()
 
         def factory(self, config):
             self.config = config
             return self
 
         async def __aenter__(self):
+            if self.start_error:
+                raise self.start_error
             return self
 
         async def __aexit__(self, *args):
+            self.stopping.set()
+            if self.stop_wait:
+                await self.stop_wait.wait()
+            if self.stop_error:
+                raise self.stop_error
             return False
 
         async def thread_start(self, **kwargs):
+            if self.thread_error:
+                raise self.thread_error
             self.start_kwargs = kwargs
             return self.thread
 
