@@ -91,7 +91,7 @@ def fake_codex(monkeypatch):
             self.start_kwargs = None
             self.start_error = None
             self.thread_error = None
-            self.stop_wait = None
+            self.stop_wait: asyncio.Event | None = None
             self.stop_error = None
             self.stopping = asyncio.Event()
 

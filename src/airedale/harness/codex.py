@@ -37,6 +37,13 @@ Distributed-tracing headers from
 override so MCP-side spans link back to the experiment span (HTTP transport
 only; stdio servers cannot receive per-request headers).
 
+Failed runs
+-----------
+Raw Codex, provider and gateway errors go to one private report
+(``codex-run-<time>-<id>.log``), not to errors, logs or spans. A fixed log line
+names the report. Failures after the stream starts retain the partial transcript
+in ``AgentRunResult.error``. Cancellation keeps its identity, without raw chains.
+
 Skills limitation
 -----------------
 Codex has no per-thread skills allow-list. Skill packages are staged into
@@ -62,6 +69,9 @@ import importlib.metadata
 import logging
 import os
 import shutil
+import time
+import traceback
+import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -86,7 +96,11 @@ from airedale.harness.base import (
     DecoratorSpanAgentRunner,
     ProgressCallback,
     _notify,
+    json_dumps_compact,
+    json_safe,
 )
+from airedale.private_report import open_private_report
+from airedale.safe_log import exception_summary, safe_error
 from airedale.skills import exclude_paths_from_git, stage_skills_for_codex
 from airedale.types import ModelSpec, UsageMetrics
 
@@ -133,6 +147,7 @@ CODEX_TOOL_ALIASES: dict[str, str] = {
 # Per-run isolated CODEX_HOME directory name (staged under the run cwd).
 ISOLATED_CODEX_HOME_DIRNAME = ".dd-ai-devx-codex-home"
 INTERRUPT_DRAIN_SECONDS = 30.0
+CODEX_REPORT_VALUE_MAX_CHARS = 20_000
 
 
 def codex_effort(effort: str | None) -> ReasoningEffort | None:
@@ -237,10 +252,16 @@ class CodexTurnOutcome:
     error_message: str | None = None
     model_requests: int = 0
     cap_exceeded: bool = False
+    stream_error: CodexError | None = None
+    kept_errors: list[CodexError] = field(default_factory=list)
+    turn_error: Any = None
 
 
-async def read_codex_turn(handle: Any, *, max_turns: int | None, drain_seconds: float) -> CodexTurnOutcome:
-    outcome = CodexTurnOutcome()
+async def read_codex_turn(
+    handle: Any, *, max_turns: int | None, drain_seconds: float, outcome: CodexTurnOutcome | None = None
+) -> CodexTurnOutcome:
+    if outcome is None:
+        outcome = CodexTurnOutcome()
     stream = handle.stream()
     last_total = 0
     deadline = None
@@ -254,9 +275,11 @@ async def read_codex_turn(handle: Any, *, max_turns: int | None, drain_seconds: 
                     event = await asyncio.wait_for(anext(stream), timeout=remaining)
             except (StopAsyncIteration, TimeoutError):
                 break
-            except CodexError:
-                if not outcome.cap_exceeded:
-                    raise
+            except CodexError as exc:
+                if outcome.cap_exceeded:
+                    outcome.kept_errors.append(exc)
+                else:
+                    outcome.stream_error = exc
                 break
             payload = event.payload
             if event.method == "item/completed" and getattr(payload, "turn_id", None) == handle.id:
@@ -279,17 +302,28 @@ async def read_codex_turn(handle: Any, *, max_turns: int | None, drain_seconds: 
                     except TimeoutError:
                         break
                     except CodexError as exc:
-                        logger.warning("Codex interrupt failed: %s", exc)
+                        logger.warning("Codex interrupt failed (%s)", exception_summary(exc))
+                        outcome.kept_errors.append(exc)
                         break
             elif event.method == "turn/completed" and getattr(payload.turn, "id", None) == handle.id:
                 outcome.status = _enum_value(payload.turn.status)
                 error = getattr(payload.turn, "error", None)
                 outcome.error_message = getattr(error, "message", None)
+                outcome.turn_error = error
     finally:
         await stream.aclose()
-    if outcome.status is None and not outcome.cap_exceeded:
-        raise RuntimeError("turn completed event not received")
     return outcome
+
+
+def _exception_contexts(error: BaseException) -> list[BaseException]:
+    chain: list[BaseException] = []
+    seen: set[int] = set()
+    current: BaseException | None = error
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        chain.append(current)
+        current = current.__context__
+    return chain
 
 
 def _codex_final_answer(items: list[Any]) -> str | None:
@@ -393,42 +427,161 @@ class CodexRunner(DecoratorSpanAgentRunner):
             config_overrides=tuple(overrides), cwd=self.cwd, codex_bin=str(launcher[0]), env=self._codex_env()
         )
         thread_config: JsonObject | None = {"skill_approval": True} if skill_names else None
-        async with self._codex_factory(config) as codex:
-            thread = await codex.thread_start(
-                approval_mode=plan.approval_mode,
-                config=thread_config,
-                cwd=self.cwd,
-                developer_instructions=system_prompt,
-                ephemeral=True,
-                model=model.name,
-                sandbox=sandbox.thread_sandbox,
-            )
-            await _notify(progress, f"{SDK_NAME}/{model.label}: thread {getattr(thread, 'id', '<unknown>')}")
-            effort = codex_effort(self.effort)
-            turn_kwargs: dict[str, Any] = {"effort": effort} if effort is not None else {}
-            if sandbox.turn_sandbox is not None:
-                turn_kwargs["sandbox"] = sandbox.turn_sandbox
-            handle = await thread.turn(
-                user_prompt,
-                approval_mode=plan.approval_mode,
-                cwd=self.cwd,
-                model=model.name,
-                **turn_kwargs,
-            )
-            result = await read_codex_turn(handle, max_turns=self.max_turns, drain_seconds=INTERRUPT_DRAIN_SECONDS)
+        result = CodexTurnOutcome()
+        caught: BaseException | None = None
+        thread_id = None
+        turn_id = None
+        step = "codex could not start"
+        try:
+            async with self._codex_factory(config) as codex:
+                step = "codex could not create the thread"
+                thread = await codex.thread_start(
+                    approval_mode=plan.approval_mode,
+                    config=thread_config,
+                    cwd=self.cwd,
+                    developer_instructions=system_prompt,
+                    ephemeral=True,
+                    model=model.name,
+                    sandbox=sandbox.thread_sandbox,
+                )
+                thread_id = getattr(thread, "id", None)
+                await _notify(progress, f"{SDK_NAME}/{model.label}: thread {getattr(thread, 'id', '<unknown>')}")
+                effort = codex_effort(self.effort)
+                turn_kwargs: dict[str, Any] = {"effort": effort} if effort is not None else {}
+                if sandbox.turn_sandbox is not None:
+                    turn_kwargs["sandbox"] = sandbox.turn_sandbox
+                step = "codex could not start the turn"
+                handle = await thread.turn(
+                    user_prompt,
+                    approval_mode=plan.approval_mode,
+                    cwd=self.cwd,
+                    model=model.name,
+                    **turn_kwargs,
+                )
+                turn_id = getattr(handle, "id", None)
+                step = "codex turn stream failed"
+                await read_codex_turn(
+                    handle, max_turns=self.max_turns, drain_seconds=INTERRUPT_DRAIN_SECONDS, outcome=result
+                )
+                step = "codex could not stop"
+        except BaseException as exc:
+            caught = exc
+
+        if caught is not None:
+            chain = _exception_contexts(caught)
+            failure = next((item for item in chain if isinstance(item, Exception)), None)
+            if failure is not None:
+                text = f"{step} ({exception_summary(failure)})"
+                clause = self._report_codex_failure(model, text, result, thread_id, turn_id, failure)
+            else:
+                clause = ""
+            if not isinstance(caught, Exception):
+                raise safe_error(caught, RuntimeError)
+            task = asyncio.current_task()
+            if task is not None and task.cancelling():
+                cancellation = next((item for item in chain if isinstance(item, asyncio.CancelledError)), None)
+                raise safe_error(cancellation or asyncio.CancelledError(), RuntimeError)
+            raise RuntimeError(f"{step} ({exception_summary(caught)}){clause}")
+
+        text = None
         if result.cap_exceeded:
-            error = RuntimeError(f"codex exceeded max_turns={self.max_turns}")
+            text = f"codex exceeded max_turns={self.max_turns}"
+        elif result.stream_error is not None:
+            text = f"codex turn stream failed ({exception_summary(result.stream_error)})"
+        elif result.status is None:
+            text = "turn completed event not received"
         elif result.status == "failed":
-            raise RuntimeError(result.error_message or "turn failed with status failed")
+            text = "codex turn failed with status failed"
         elif result.status == "interrupted":
-            error = RuntimeError("codex turn interrupted")
-        else:
-            error = None
+            text = "codex turn interrupted"
+        error = None
+        if text is not None:
+            clause = self._report_codex_failure(model, text, result, thread_id, turn_id, None)
+            error = RuntimeError(text + clause)
         answer = str(_codex_final_answer(result.items) or "Codex did not produce a final response.")
         usage = UsageMetrics.from_codex(result.usage)
         segments = _codex_output_segments(result.items)
         tool_calls = [segment for segment in segments if isinstance(segment, AgentToolCall)]
         return AgentRunResult(answer=answer, usage=usage, tool_calls=tool_calls, segments=segments, error=error)
+
+    def _report_codex_failure(
+        self,
+        model: ModelSpec,
+        text: str,
+        outcome: CodexTurnOutcome,
+        thread_id: str | None,
+        turn_id: str | None,
+        failure: Exception | None,
+    ) -> str:
+        turn_error = outcome.turn_error
+        fields = [
+            (label, getattr(turn_error, name, None))
+            for label, name in (
+                ("message", "message"),
+                ("additional details", "additional_details"),
+                ("codex error info", "codex_error_info"),
+                ("misalignment", "misalignment"),
+            )
+        ]
+        fields = [(label, value) for label, value in fields if value is not None and value != ""]
+        if not (failure or outcome.stream_error or outcome.kept_errors or fields or self._mcp_probe_notes):
+            return ""
+        path = self._write_codex_private_report(model, text, outcome, thread_id, turn_id, failure, fields)
+        clause = f"; raw diagnostics in the private file {path}" if path else "; no private file was written"
+        logger.error("Codex eval run failed: %s", text + clause)
+        return clause
+
+    def _write_codex_private_report(
+        self,
+        model: ModelSpec,
+        text: str,
+        outcome: CodexTurnOutcome,
+        thread_id: str | None,
+        turn_id: str | None,
+        failure: Exception | None,
+        fields: list[tuple[str, Any]],
+    ) -> Path | None:
+        try:
+            name = f"codex-run-{time.strftime('%Y%m%dT%H%M%S', time.gmtime())}-{uuid.uuid4().hex[:8]}.log"
+            lines = [
+                "Raw diagnostics of a failed Codex run. They can hold credentials: keep this file private.",
+                f"model: {model.label}",
+                f"failed step: {text}",
+                f"thread: {thread_id or 'none'}",
+                f"turn: {turn_id or 'none'}",
+                f"turn status: {outcome.status or 'none'}",
+                f"model requests: {outcome.model_requests}",
+            ]
+            primary = failure or outcome.stream_error
+            if primary is not None:
+                lines.extend(
+                    [
+                        "",
+                        "== error (type, message, traceback and cause chain) ==",
+                        "".join(traceback.format_exception(primary))[:CODEX_REPORT_VALUE_MAX_CHARS],
+                    ]
+                )
+            if fields:
+                lines.extend(["", "== provider message of the failed turn =="])
+                for label, value in fields:
+                    rendered = value if isinstance(value, str) else json_dumps_compact(json_safe(value))
+                    lines.append(f"{label}: {rendered[:CODEX_REPORT_VALUE_MAX_CHARS]}")
+            others = list(outcome.kept_errors)
+            if outcome.stream_error is not None and outcome.stream_error is not primary:
+                others.insert(0, outcome.stream_error)
+            if others or self._mcp_probe_notes:
+                lines.extend(["", "== other values kept out of the error, the logs and the spans =="])
+                lines.extend(
+                    "".join(traceback.format_exception(item))[:CODEX_REPORT_VALUE_MAX_CHARS] for item in others
+                )
+                lines.extend(note[:CODEX_REPORT_VALUE_MAX_CHARS] for note in self._mcp_probe_notes)
+            fd, path = open_private_report(name)
+            with os.fdopen(fd, "w", encoding="utf-8", errors="backslashreplace") as handle:
+                handle.write("\n".join(lines) + "\n")
+            return path
+        except Exception:  # noqa: BLE001 - report failures must not hide the run failure
+            logger.warning("Unable to write the private report of the failed Codex run", exc_info=False)
+            return None
 
     def _codex_env(self) -> dict[str, str]:
         """Build the Codex subprocess env (gateway wiring + CODEX_HOME isolation).
