@@ -118,9 +118,8 @@ lookup and start of pi, the Windows Job Object that stops a run's process tree,
 and workspace capture. Workspace capture uses the real Windows API.
 
 A separate CI job, `test-windows (py3.13)`, runs the test suite on
-`windows-latest`. It is not a required check and does not run in the merge
-queue, but a failed run is a regression. The
-tests that need POSIX (shell scripts, file modes, process groups) are skipped on
+`windows-latest`. The `main` ruleset requires this check, and it runs in the
+merge queue. The tests that need POSIX (shell scripts, file modes, process groups) are skipped on
 Windows, and so are the tests of the private report, which Windows does not
 write. The stderr reader of the MCP probe (it stops when a child process keeps
 stderr open, and leaves no thread or file descriptor behind) and workspace

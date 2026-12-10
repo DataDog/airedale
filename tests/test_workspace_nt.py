@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import csv
 import ctypes
 import hashlib
@@ -232,34 +233,105 @@ async def test_worker_isolation_windows(root, monkeypatch):
     assert_reaped(pid)
 
 
-@pytest.mark.parametrize("paused", [False, True])
-async def test_git_runner_stop_windows(root, paused, caplog):
+async def check_git_runner_stop(root, monkeypatch, caplog, *, paused=False, without_job=False):
     pidfile = root / "processes.txt"
-    script = (
-        "import os,subprocess,sys,time,pathlib; "
-        "child=subprocess.Popen([sys.executable,'-c','import time; time.sleep(60)']); "
-        f"pathlib.Path({str(pidfile)!r}).write_text(str(os.getpid())+' '+str(child.pid)); "
-        + ("os.write(1,b'x'*1048576); " if paused else "os.close(1); ")
-        + "time.sleep(60)"
-    )
+    startfile = root / "start.txt"
+    child_ready = root / "child-ready.txt"
+    child_script = f"import pathlib,time; pathlib.Path({str(child_ready)!r}).touch(); time.sleep(60)"
+    script = f"""
+import os, pathlib, subprocess, sys, time
+start = pathlib.Path({str(startfile)!r})
+while not start.exists():
+    time.sleep(0.01)
+child = subprocess.Popen([sys.executable, '-c', {child_script!r}])
+ready = pathlib.Path({str(child_ready)!r})
+while not ready.exists():
+    time.sleep(0.01)
+pidfile = pathlib.Path({str(pidfile)!r})
+tmp = pidfile.with_suffix('.tmp')
+tmp.write_text(str(os.getpid()) + ' ' + str(child.pid))
+tmp.replace(pidfile)
+{("os.write(1, b'x' * 1048576)" if paused else "os.close(1)")}
+time.sleep(60)
+"""
+    loop = asyncio.get_running_loop()
+    attached = asyncio.Event()
+    pipe_paused = asyncio.Event()
+    jobs = []
+    calls = []
+    timeouts = []
+    original_attach = capture.WindowsJob.attach
+    original_spawn = asyncio.create_subprocess_exec
+    original_timeout_at = asyncio.timeout_at
+
+    def attach(*args, **kwargs):
+        job = None if without_job else original_attach(*args, **kwargs)
+        jobs.append(job)
+        attached.set()
+        return job
+
+    async def spawn(*args, **kwargs):
+        calls.append(args)
+        return await original_spawn(*args, **kwargs)
+
+    def timeout_at(deadline):
+        timeout = original_timeout_at(deadline)
+        timeouts.append(timeout)
+        return timeout
 
     async def no_read(child):
+        while not child.paused:
+            await asyncio.sleep(0.01)
+        pipe_paused.set()
         await asyncio.sleep(60)
         return b""
 
-    with pytest.raises(capture.CaptureError, match="timeout"):
-        await capture.run_git_process(
+    monkeypatch.setattr(capture.WindowsJob, "attach", attach)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+    monkeypatch.setattr(asyncio, "timeout_at", timeout_at)
+    task = asyncio.create_task(
+        capture.run_git_process(
             sys.executable,
             ("-c", script),
             cwd=str(root),
-            env=dict(os.environ),
-            deadline=asyncio.get_running_loop().time() + 3,
+            env=capture.patch_worker_environment(os.environ, windows=True),
+            deadline=loop.time() + 30,
             consume=no_read if paused else None,
         )
-    parent_pid, child_pid = (int(value) for value in pidfile.read_text().split())
-    assert_reaped(parent_pid)
-    assert_reaped(child_pid)
+    )
+    try:
+        async with asyncio.timeout(15):
+            await attached.wait()
+            startfile.touch()
+            while not pidfile.exists():
+                await asyncio.sleep(0.01)
+            if paused:
+                await pipe_paused.wait()
+        parent_pid, child_pid = (int(value) for value in pidfile.read_text().split())
+        started = loop.time()
+        timeouts[0].reschedule(started)
+        with pytest.raises(capture.CaptureError, match="timeout"):
+            await task
+        assert_reaped(parent_pid)
+        assert_reaped(child_pid)
+        assert loop.time() - started <= capture.CHILD_STOP_LIMIT_SECONDS
+    finally:
+        if not task.done():
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+    if without_job:
+        assert jobs == [None]
+        assert calls and calls[0][0] == os.path.join(os.environ["SYSTEMROOT"], "System32", "taskkill.exe")
+    else:
+        assert len(jobs) == 1 and jobs[0] is not None
+        assert not calls
     assert "did not stop" not in caplog.text
+
+
+@pytest.mark.parametrize("paused", [False, True])
+async def test_git_runner_stop_windows(root, monkeypatch, paused, caplog):
+    await check_git_runner_stop(root, monkeypatch, caplog, paused=paused)
 
 
 @pytest.mark.parametrize("running", [True, False])
@@ -311,33 +383,7 @@ async def test_stop_child_order_windows(running):
 
 
 async def test_git_runner_stop_without_job(root, monkeypatch, caplog):
-    pidfile = root / "child.txt"
-    script = (
-        "import subprocess,sys,time,pathlib; "
-        "child=subprocess.Popen([sys.executable,'-c','import time; time.sleep(60)']); "
-        f"pathlib.Path({str(pidfile)!r}).write_text(str(child.pid)); "
-        "time.sleep(60)"
-    )
-    calls = []
-    original = asyncio.create_subprocess_exec
-
-    async def spy(*args, **kwargs):
-        calls.append(args)
-        return await original(*args, **kwargs)
-
-    monkeypatch.setattr(capture.WindowsJob, "attach", lambda *args, **kwargs: None)
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", spy)
-    with pytest.raises(capture.CaptureError, match="timeout"):
-        await capture.run_git_process(
-            sys.executable,
-            ("-c", script),
-            cwd=str(root),
-            env=dict(os.environ),
-            deadline=asyncio.get_running_loop().time() + 3,
-        )
-    assert_reaped(int(pidfile.read_text()))
-    assert calls and calls[0][0] == os.path.join(os.environ["SYSTEMROOT"], "System32", "taskkill.exe")
-    assert "did not stop" not in caplog.text
+    await check_git_runner_stop(root, monkeypatch, caplog, without_job=True)
 
 
 async def test_git_runner_exited_parent_with_open_stdout(root, caplog):
