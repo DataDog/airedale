@@ -6,6 +6,7 @@
 
 import ctypes
 import struct
+from types import SimpleNamespace
 
 import pytest
 
@@ -59,12 +60,27 @@ def test_listing_page_parser():
     [
         (0, "success"),
         (0xC0000034, "missing"),
+        (0xC000003A, "missing"),
+        (0xC000000F, "missing"),
+        (0xC0000056, "missing"),
+        (0xC0000123, "missing"),
         (0xC0000022, "denied"),
+        (0xC0000061, "denied"),
         (0xC0000043, "in_use"),
         (0xC0000103, "wrong_kind"),
+        (0xC00000BA, "wrong_kind"),
         (0x8000002D, "link_or_recall"),
+        (0xC000050B, "link_or_recall"),
+        (0xC0000279, "link_or_recall"),
+        (0xC0000267, "link_or_recall"),
         (0xC0000003, "not_supported"),
+        (0xC0000002, "not_supported"),
+        (0xC00000BB, "not_supported"),
+        (0xC0000010, "not_supported"),
+        (0xC000000D, "not_supported"),
         (0x80000005, "size"),
+        (0xC0000023, "size"),
+        (0xC0000004, "size"),
         (0x80000006, "end"),
         (0xC0000035, "name_taken"),
         (0x103, "pending"),
@@ -95,6 +111,70 @@ def test_root_path_form_refuses(path):
 
 def test_root_path_form_accepts():
     assert nt.valid_root_form("C:\\x\\y")
+
+
+def test_open_rejects_unsafe_names_before_system_call(monkeypatch):
+    def fail():
+        pytest.fail("system call reached")
+
+    monkeypatch.setattr(nt, "_library", fail)
+    for name in ("CON", "nul.txt", "COM¹", "CONIN$", "a:b", "a\\b", "x.", "x ", "a" * 256):
+        with pytest.raises(nt.NtError):
+            nt.open_handle(name, parent=1, access=0, share=0, disposition=1, options=0)
+
+
+def test_pending_status_keeps_call_buffers():
+    marker = object()
+    before = len(nt._pending_calls)
+    with pytest.raises(nt.NtError, match="pending"):
+        nt._check(0x103, marker)
+    assert len(nt._pending_calls) == before + 1
+    assert nt._pending_calls[-1] == (marker,)
+
+
+def test_open_uses_relative_unicode_name(monkeypatch):
+    def create(output, access, attributes, io, allocation, file_attributes, share, disposition, options, ea, ea_size):
+        attrs = ctypes.cast(attributes, ctypes.POINTER(nt.ObjectAttributes)).contents
+        assert attrs.RootDirectory == 123
+        name = attrs.ObjectName.contents
+        assert ctypes.string_at(name.Buffer, name.Length).decode("utf-16-le") == "entry"
+        assert attrs.Attributes == 0x40
+        ctypes.cast(output, ctypes.POINTER(ctypes.c_void_p)).contents.value = 456
+        return 0
+
+    monkeypatch.setattr(nt, "_library", lambda: SimpleNamespace(NtCreateFile=create))
+    assert nt.open_handle("entry", parent=123, access=1, share=7, disposition=1, options=0) == 456
+
+
+def test_listing_rejects_empty_success_page(monkeypatch):
+    monkeypatch.setattr(nt, "_library", lambda: SimpleNamespace(NtQueryDirectoryFile=lambda *args: 0))
+    with pytest.raises(nt.NtError, match="size"):
+        nt.list_directory(123)
+
+
+def test_variable_query_retries_with_bounded_size():
+    calls = []
+
+    def query(buffer, size, length):
+        calls.append(size)
+        ctypes.cast(length, ctypes.POINTER(ctypes.c_uint32)).contents.value = 4
+        if buffer is None:
+            return ctypes.c_int32(0xC0000023).value
+        ctypes.memmove(buffer, b"data", 4)
+        return 0
+
+    buffer, length = nt._variable_query(query)
+    assert buffer.raw[:length] == b"data"
+    assert calls == [0, 4]
+
+
+def test_variable_query_rejects_oversized_result():
+    def query(buffer, size, length):
+        ctypes.cast(length, ctypes.POINTER(ctypes.c_uint32)).contents.value = 65537
+        return ctypes.c_int32(0xC0000023).value
+
+    with pytest.raises(nt.NtError):
+        nt._variable_query(query)
 
 
 def test_security_descriptor_policy():

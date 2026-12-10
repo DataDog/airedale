@@ -2,14 +2,20 @@
 #
 # This product includes software developed at Datadog (https://www.datadoghq.com/) Copyright 2026-present Datadog, Inc.
 
-"""Pure NT file record and name helpers."""
+"""NT file records and handle-relative operations."""
 
 from __future__ import annotations
 
+import contextlib
 import ctypes
 import ntpath
 import struct
+import sys
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 
 class UnicodeString(ctypes.Structure):
@@ -254,3 +260,211 @@ def parse_directory_page(data: bytes, information: int) -> list[DirectoryRecord]
         if not next_offset:
             return records
         offset = record_end
+
+
+class NtError(Exception):
+    def __init__(self, status: int):
+        self.status = status & 0xFFFFFFFF
+        self.category = status_class(status)
+        super().__init__(self.category)
+
+
+_pending_calls: list[tuple[object, ...]] = []
+
+
+def _check(status: int, *keepalive: object) -> None:
+    if status & 0xFFFFFFFF == 0x103:
+        _pending_calls.append(keepalive)
+    if status != 0:
+        raise NtError(status)
+
+
+_ntdll: ctypes.CDLL | None = None
+if sys.platform == "win32":
+    with contextlib.suppress(OSError):
+        _ntdll = ctypes.WinDLL("ntdll")
+
+if _ntdll is not None:
+    _p = ctypes.c_void_p
+    _u = ctypes.c_uint32
+    _c = ctypes.c_int
+    _b = ctypes.c_ubyte
+    _ntdll.NtCreateFile.argtypes = [_p, _u, _p, _p, _p, _u, _u, _u, _u, _p, _u]
+    _ntdll.NtQueryDirectoryFile.argtypes = [_p, _p, _p, _p, _p, _p, _u, _c, _b, _p, _b]
+    _ntdll.NtQueryInformationFile.argtypes = [_p, _p, _p, _u, _c]
+    _ntdll.NtSetInformationFile.argtypes = [_p, _p, _p, _u, _c]
+    _ntdll.NtQueryVolumeInformationFile.argtypes = [_p, _p, _p, _u, _c]
+    _ntdll.NtQuerySecurityObject.argtypes = [_p, _u, _p, _u, _p]
+    _ntdll.NtOpenProcessTokenEx.argtypes = [_p, _u, _u, _p]
+    _ntdll.NtQueryInformationToken.argtypes = [_p, _c, _p, _u, _p]
+    _ntdll.NtClose.argtypes = [_p]
+    for _name in (
+        "NtCreateFile",
+        "NtQueryDirectoryFile",
+        "NtQueryInformationFile",
+        "NtSetInformationFile",
+        "NtQueryVolumeInformationFile",
+        "NtQuerySecurityObject",
+        "NtOpenProcessTokenEx",
+        "NtQueryInformationToken",
+        "NtClose",
+    ):
+        getattr(_ntdll, _name).restype = ctypes.c_int32
+
+
+def available() -> bool:
+    return _ntdll is not None
+
+
+def _library() -> ctypes.CDLL:
+    if _ntdll is None:
+        raise NtError(0xC00000BB)
+    return _ntdll
+
+
+def close_handle(handle: int) -> None:
+    _check(_library().NtClose(ctypes.c_void_p(handle)))
+
+
+def open_handle(
+    name: str,
+    *,
+    parent: int | None,
+    access: int,
+    share: int,
+    disposition: int,
+    options: int,
+    security: bytes | None = None,
+) -> int:
+    if parent is not None and not valid_name(name):
+        raise NtError(0xC000000D)
+    encoded = name.encode("utf-16-le", "surrogatepass")
+    if not encoded or len(encoded) > 65534:
+        raise NtError(0xC000000D)
+    name_buffer = ctypes.create_string_buffer(encoded)
+    unicode_name = UnicodeString(len(encoded), len(encoded), ctypes.addressof(name_buffer))
+    descriptor = ctypes.create_string_buffer(security) if security is not None else None
+    attributes = ObjectAttributes(
+        ctypes.sizeof(ObjectAttributes),
+        parent,
+        ctypes.pointer(unicode_name),
+        0x40,
+        ctypes.addressof(descriptor) if descriptor is not None else None,
+        None,
+    )
+    output = ctypes.c_void_p()
+    io = IoStatusBlock()
+    status = _library().NtCreateFile(
+        ctypes.byref(output),
+        access,
+        ctypes.byref(attributes),
+        ctypes.byref(io),
+        None,
+        0,
+        share,
+        disposition,
+        options,
+        None,
+        0,
+    )
+    try:
+        _check(status, output, io, attributes, unicode_name, name_buffer, descriptor)
+    except NtError:
+        if status & 0xFFFFFFFF == 0x103 and output.value is not None:
+            with contextlib.suppress(NtError):
+                close_handle(output.value)
+        raise
+    if output.value is None:
+        raise NtError(0xC000000D)
+    return output.value
+
+
+def query_information(handle: int, information_class: int, size: int, *, volume: bool = False) -> bytes:
+    if size <= 0 or size > 65536:
+        raise ValueError("invalid buffer size")
+    buffer = ctypes.create_string_buffer(size)
+    io = IoStatusBlock()
+    library = _library()
+    query = library.NtQueryVolumeInformationFile if volume else library.NtQueryInformationFile
+    status = query(ctypes.c_void_p(handle), ctypes.byref(io), buffer, size, information_class)
+    _check(status, buffer, io)
+    if io.Information > size:
+        raise NtError(0xC0000004)
+    return buffer.raw[: io.Information]
+
+
+def set_information(handle: int, information_class: int, data: bytes) -> None:
+    buffer = ctypes.create_string_buffer(data)
+    io = IoStatusBlock()
+    status = _library().NtSetInformationFile(
+        ctypes.c_void_p(handle), ctypes.byref(io), buffer, len(data), information_class
+    )
+    _check(status, buffer, io)
+
+
+def delete_handle(handle: int) -> None:
+    set_information(handle, 64, struct.pack("<I", 0x13))
+
+
+def _variable_query(query: Callable[..., int]) -> tuple[ctypes.Array[ctypes.c_char], int]:
+    length = ctypes.c_uint32()
+    status = query(None, 0, ctypes.byref(length))
+    if status & 0xFFFFFFFF not in (0xC0000023, 0x80000005):
+        _check(status, length)
+    if length.value == 0 or length.value > 65536:
+        raise NtError(0xC0000004)
+    buffer = ctypes.create_string_buffer(length.value)
+    status = query(buffer, len(buffer), ctypes.byref(length))
+    _check(status, buffer, length)
+    if length.value == 0 or length.value > len(buffer):
+        raise NtError(0xC0000004)
+    return buffer, length.value
+
+
+def query_security(handle: int) -> bytes:
+    query = _library().NtQuerySecurityObject
+    buffer, length = _variable_query(lambda data, size, out: query(ctypes.c_void_p(handle), 5, data, size, out))
+    return buffer.raw[:length]
+
+
+def current_user_sid() -> bytes:
+    library = _library()
+    token = ctypes.c_void_p()
+    _check(library.NtOpenProcessTokenEx(ctypes.c_void_p(-1), 8, 0, ctypes.byref(token)), token)
+    if token.value is None:
+        raise NtError(0xC000000D)
+    try:
+        query = library.NtQueryInformationToken
+        buffer, length = _variable_query(lambda data, size, out: query(token, 1, data, size, out))
+        if length < ctypes.sizeof(ctypes.c_void_p):
+            raise NtError(0xC0000004)
+        pointer = ctypes.c_void_p.from_buffer(buffer).value
+        start = ctypes.addressof(buffer)
+        if pointer is None or pointer < start or pointer >= start + length:
+            raise NtError(0xC0000004)
+        try:
+            return _read_sid(buffer.raw, pointer - start, length)
+        except ValueError as exc:
+            raise NtError(0xC0000004) from exc
+    finally:
+        close_handle(token.value)
+
+
+def list_directory(handle: int) -> list[DirectoryRecord]:
+    buffer = ctypes.create_string_buffer(65536)
+    records: list[DirectoryRecord] = []
+    first = True
+    while True:
+        io = IoStatusBlock()
+        status = _library().NtQueryDirectoryFile(
+            ctypes.c_void_p(handle), None, None, None, ctypes.byref(io), buffer, len(buffer), 37, 0, None, int(first)
+        )
+        code = status & 0xFFFFFFFF
+        if code == 0x80000006 or (first and code == 0xC000000F):
+            return records
+        _check(status, buffer, io)
+        try:
+            records.extend(parse_directory_page(buffer.raw, io.Information))
+        except ValueError as exc:
+            raise NtError(0xC0000004) from exc
+        first = False

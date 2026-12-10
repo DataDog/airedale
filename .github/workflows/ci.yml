@@ -46,6 +46,9 @@ jobs:
       - name: Type check
         run: uv run pyright
 
+      - name: Type check Windows NT helpers
+        run: uv run pyright --pythonplatform Windows src/airedale/nt_files.py
+
   test:
     name: test (py${{ matrix.python-version }})
     runs-on: ubuntu-latest
