@@ -246,7 +246,7 @@ async def run_experiments(
                 check_cell_for_codex(model, scenario)
 
     if dry_run:
-        _print_matrix(matrix, run_timeout)
+        _print_matrix(matrix, run_timeout, judge_type=config.judge_type)
         return []
 
     if not matrix:
@@ -743,14 +743,22 @@ def _to_experiment_summaries(summaries: list[ExperimentRunSummary]) -> list[Expe
     return rendered
 
 
-def _print_matrix(matrix: list[tuple[ModelSpec, ScenarioConfig, TaskConfig]], run_timeout: float | None = None) -> None:
+def _print_matrix(
+    matrix: list[tuple[ModelSpec, ScenarioConfig, TaskConfig]],
+    run_timeout: float | None = None,
+    *,
+    judge_type: str = "rubric",
+) -> None:
     """Print the resolved matrix for a dry run."""
     print(f"Matrix: {len(matrix)} cell(s)")
     for model, scenario, task in matrix:
         harness = "" if scenario.harness == HARNESS_NATIVE else f" [harness={scenario.harness}]"
         limit = _effective_timeout(scenario, run_timeout)
         timeout = "" if limit is None else f" [timeout={limit:g}s]"
-        print(f"  {model.label} | {scenario.name}{harness}{timeout} | {task.id}")
+        labels = ["decisions_rubric_score" if judge_type == "decisions" else "rubric_score"] if task.criteria else []
+        labels.extend(entry.name for entry in task.evaluators)
+        checks = f" [evaluators={','.join(labels)}]" if task.evaluators or not task.criteria else ""
+        print(f"  {model.label} | {scenario.name}{harness}{timeout} | {task.id}{checks}")
 
 
 def _experiment_name(scenario: ScenarioConfig, model: ModelSpec, task: TaskConfig) -> str:
