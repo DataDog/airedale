@@ -17,6 +17,7 @@ from env_markers import MARKER_PREFIX
 parser = argparse.ArgumentParser()
 parser.add_argument("record", type=Path)
 parser.add_argument("--control")
+parser.add_argument("--alive-file", type=Path)
 parser.add_argument("--sleep-before-ready", type=float, default=0)
 parser.add_argument("--sleep-before-record", type=float, default=0)
 args = parser.parse_args()
@@ -24,6 +25,20 @@ record_lock = threading.Lock()
 
 if args.control:
     time.sleep(args.sleep_before_ready)
+    if args.alive_file is None:
+        os._exit(0)
+    try:
+        alive_fd = os.open(args.alive_file, os.O_RDWR | os.O_CREAT, 0o600)
+        if os.name == "nt":
+            import msvcrt
+
+            msvcrt.locking(alive_fd, msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(alive_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        os._exit(0)
     host, port, token, reply = args.control.split(":")
     try:
         control = socket.create_connection((host, int(port)), timeout=5)
