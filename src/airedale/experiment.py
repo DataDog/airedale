@@ -31,7 +31,7 @@ from ddtrace.llmobs import LLMObs
 from airedale import dataset as dataset_module
 from airedale.agent_env import find_launcher
 from airedale.config import ConfigError
-from airedale.config.experiment import HARNESS_NATIVE, WriteStep
+from airedale.config.experiment import HARNESS_NATIVE, LatencyEvaluatorConfig, WriteStep
 from airedale.harness import (
     check_cell_for_codex,
     check_scenario_for_pi,
@@ -466,6 +466,8 @@ async def _run_cell(
                                 harness=scenario.name,
                                 progress=progress.message,
                             )
+                            if any(isinstance(entry, LatencyEvaluatorConfig) for entry in task.evaluators):
+                                result.checks = {"run_ms": (time.monotonic() - started) * 1000}
                     except Exception as error:
                         if not deadline.expired():
                             run_error = error

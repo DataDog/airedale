@@ -286,6 +286,8 @@ class FakeExperimentService:
 
         self.max_retries = max_retries  #: Retries of ``Experiment.run`` (the airedale code never sets it).
         self.evaluators = evaluators  #: The evaluators that replace the real judge of the cell.
+        self.use_cell_evaluators = False
+        self.experiment_kwargs: dict[str, Any] = {}
         self.spans: list[Any] = []
         self.annotations: list[dict[str, Any]] = []
         self._dne_client = MagicMock(name="dne_client")
@@ -358,7 +360,9 @@ def ddtrace_experiment(monkeypatch, caplog) -> FakeExperimentService:
 
         @staticmethod
         def async_experiment(*, evaluators: Any, **kwargs: Any) -> Experiment:
-            return RetryingExperiment(**kwargs, evaluators=service.evaluators, _llmobs_instance=service)
+            service.experiment_kwargs = {**kwargs, "evaluators": evaluators}
+            selected = evaluators if service.use_cell_evaluators else service.evaluators
+            return RetryingExperiment(**kwargs, evaluators=selected, _llmobs_instance=service)
 
         @staticmethod
         def flush() -> None:
@@ -395,14 +399,16 @@ def run_cell(ddtrace_experiment, monkeypatch, tmp_path):
         runs: int = 1,
         timeout_seconds: float | None = None,
         scenario: ScenarioConfig | None = None,
+        task: TaskConfig | None = None,
+        config: ExperimentConfig | None = None,
     ) -> Any:
         monkeypatch.setattr(
             experiment_module, "create_runner", lambda model, *, scenario, gateway, cwd: make_runner(Path(cwd))
         )
         model = ModelSpec.parse("anthropic/claude-3-haiku-20240307")
         scenario = scenario or ScenarioConfig(name="s1")
-        task = TaskConfig(id="t1", prompt="Q", criteria=("c",))
-        config = ExperimentConfig(project="p", models=(model.label,), scenarios=(scenario,), tasks=(task,))
+        task = task or TaskConfig(id="t1", prompt="Q", criteria=("c",))
+        config = config or ExperimentConfig(project="p", models=(model.label,), scenarios=(scenario,), tasks=(task,))
         async with WorkspaceManager(config_dir=tmp_path) as workspace_manager:
             return await experiment_module._run_cell(
                 (model, scenario, task),
