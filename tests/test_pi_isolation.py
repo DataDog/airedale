@@ -161,7 +161,10 @@ class _StubControl:
                 if value == (self.token + "\n").encode() and self.connection is None:
                     self.connection = conn
                     if reply:
-                        conn.sendall((self.reply + "\n").encode())
+                        try:
+                            conn.sendall((self.reply + "\n").encode())
+                        except OSError as error:
+                            self._socket_error("reply send", error)
                 else:
                     self._close(conn, "pending close")
             else:
@@ -332,6 +335,41 @@ def test_stub_control_reports_socket_errors(tmp_path, stage, lock_state):
     finally:
         if fd is not None:
             os.close(fd)
+
+
+@pytest.mark.parametrize("lock_held", [False, True], ids=["free", "held"])
+def test_stub_control_reply_send_error(tmp_path, lock_held):
+    class ProbeResetError(ConnectionResetError):
+        winerror = 10054
+
+    path = tmp_path / "alive"
+    fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+    control = _StubControl(path)
+    control.listener.close()
+    listener = Mock(spec=socket.socket)
+    conn = Mock(spec=socket.socket)
+    control.listener = listener
+    listener.accept.side_effect = [(conn, ("127.0.0.1", 1)), BlockingIOError(), BlockingIOError()]
+    conn.recv.return_value = (control.token + "\n").encode()
+    conn.sendall.side_effect = ProbeResetError(54, "injected")
+    try:
+        if lock_held:
+            if os.name == "nt":
+                import msvcrt
+
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        control.poll()
+        conn.sendall.assert_called_once_with((control.reply + "\n").encode())
+        assert control.connection is conn
+        assert control.socket_errors == ["reply send: ProbeResetError; errno=54; winerror=10054"]
+        assert control.stop(timeout=0.1) == ("still running" if lock_held else "exited with pi")
+        conn.close.assert_called_once()
+    finally:
+        os.close(fd)
 
 
 def test_stub_control_connection_end_is_not_proof(tmp_path):
