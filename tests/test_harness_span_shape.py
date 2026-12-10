@@ -348,7 +348,195 @@ def span_tree(monkeypatch, llmobs):
     return events
 
 
+@pytest.fixture
+def real_spans(monkeypatch, llmobs):
+    from ddtrace.trace import Span
+
+    spans = {}
+
+    def decorator(kind):
+        def factory(**kwargs):
+            def wrap(func):
+                async def inner(*args, **kw):
+                    with Span(kind) as span:
+                        spans[kind] = span
+                        return await func(*args, **kw)
+
+                return inner
+
+            return wrap
+
+        return factory
+
+    async def no_catalog(servers, headers, notes=None, cwd=None):
+        return {}
+
+    monkeypatch.setattr(base, "agent", decorator("agent"))
+    monkeypatch.setattr(base, "llm", decorator("llm"))
+    monkeypatch.setattr(base, "_mcp_tool_metadata_catalog", no_catalog)
+    return spans
+
+
 class TestCodexRunSpans:
+    def test_thread_start_error_leaves_fixed_text_on_the_spans(self, real_spans, fake_codex, tmp_path):
+        import asyncio
+
+        from openai_codex.errors import InternalRpcError
+
+        from airedale.harness.codex import CodexRunner
+
+        marker = "sk-CODEX-MARKER"
+        fake_codex.thread_error = InternalRpcError(-32603, marker)
+        runner = CodexRunner(cwd=tmp_path, codex_factory=fake_codex.factory)
+        with pytest.raises(RuntimeError) as raised:
+            asyncio.run(runner.run(model=MODEL, system_prompt="S", user_prompt="Q", prompt_version="v", harness="h"))
+        for span in real_spans.values():
+            assert marker not in (span.get_tag("error.message") or "")
+            assert marker not in (span.get_tag("error.stack") or "")
+            assert span.get_tag("error.message") == str(raised.value)
+        assert len(real_spans) == 2
+
+    def test_failed_turn_leaves_fixed_text_and_the_transcript_on_the_spans(
+        self, real_spans, llmobs, fake_codex, tmp_path
+    ):
+        import asyncio
+        from types import SimpleNamespace
+
+        from openai_codex.types import TurnError
+
+        from airedale.harness.codex import CodexRunner
+
+        marker = "sk-CODEX-MARKER"
+        item = SimpleNamespace(
+            type="commandExecution",
+            id="cmd",
+            command="ls",
+            cwd="/w",
+            aggregated_output="ok",
+            exit_code=0,
+            status="completed",
+        )
+        fake_codex.handle.events = [
+            SimpleNamespace(method="item/completed", payload=SimpleNamespace(turn_id="turn-1", item=item)),
+            SimpleNamespace(
+                method="turn/completed",
+                payload=SimpleNamespace(
+                    turn=SimpleNamespace(id="turn-1", status="failed", error=TurnError(message=marker))
+                ),
+            ),
+        ]
+        runner = CodexRunner(cwd=tmp_path, codex_factory=fake_codex.factory)
+        with pytest.raises(RuntimeError):
+            asyncio.run(runner.run(model=MODEL, system_prompt="S", user_prompt="Q", prompt_version="v", harness="h"))
+        assert marker not in repr(real_spans["agent"].get_tags())
+        assert real_spans["agent"].get_tag("error.message").startswith("codex turn failed with status failed")
+        assert real_spans["llm"].get_tag("error.message") is None
+        assert any("ls" in str(annotation) for annotation in llmobs.annotations)
+        assert llmobs.tool_spans == ["shell"]
+
+    @pytest.mark.parametrize("where", ["read", "event"])
+    def test_unexpected_stream_error_does_not_annotate_transcript(
+        self, where, real_spans, llmobs, fake_codex, tmp_path
+    ):
+        import asyncio
+        from types import SimpleNamespace
+
+        from airedale.harness.codex import CodexRunner
+
+        marker = "sk-CODEX-MARKER"
+        item = SimpleNamespace(
+            type="commandExecution",
+            id="cmd",
+            command="transcript-command",
+            cwd="/w",
+            aggregated_output="ok",
+            exit_code=0,
+            status="completed",
+        )
+
+        class BadPayload:
+            @property
+            def turn(self):
+                raise ValueError(marker)
+
+        async def stream():
+            yield SimpleNamespace(method="item/completed", payload=SimpleNamespace(turn_id="turn-1", item=item))
+            if where == "event":
+                yield SimpleNamespace(method="turn/completed", payload=BadPayload())
+            raise ValueError(marker)
+
+        fake_codex.handle.stream = stream
+        runner = CodexRunner(cwd=tmp_path, codex_factory=fake_codex.factory)
+        with pytest.raises(RuntimeError) as raised:
+            asyncio.run(runner.run(model=MODEL, system_prompt="S", user_prompt="Q", prompt_version="v", harness="h"))
+        assert str(raised.value).startswith("codex turn stream failed (ValueError at ")
+        for span in real_spans.values():
+            assert marker not in (span.get_tag("error.stack") or "")
+            assert span.get_tag("error.message") == str(raised.value)
+        assert len(real_spans) == 2
+        assert not any("transcript-command" in str(annotation) for annotation in llmobs.annotations)
+        assert llmobs.tool_spans == []
+
+    def test_client_cleanup_failure_keeps_transcript_on_spans(self, real_spans, llmobs, fake_codex, tmp_path):
+        import asyncio
+        from types import SimpleNamespace
+
+        from openai_codex.errors import CodexError
+
+        from airedale.harness.codex import CodexRunner
+
+        marker = "sk-CODEX-MARKER"
+        item = SimpleNamespace(
+            type="commandExecution",
+            id="cmd",
+            command="ls",
+            cwd="/w",
+            aggregated_output="ok",
+            exit_code=0,
+            status="completed",
+        )
+        fake_codex.handle.events = [
+            SimpleNamespace(method="item/completed", payload=SimpleNamespace(turn_id="turn-1", item=item)),
+            SimpleNamespace(
+                method="turn/completed", payload=SimpleNamespace(turn=SimpleNamespace(id="turn-1", status="completed"))
+            ),
+        ]
+        fake_codex.stop_error = CodexError(marker)
+        runner = CodexRunner(cwd=tmp_path, codex_factory=fake_codex.factory)
+        with pytest.raises(RuntimeError) as raised:
+            asyncio.run(runner.run(model=MODEL, system_prompt="S", user_prompt="Q", prompt_version="v", harness="h"))
+        assert str(raised.value).startswith("codex could not stop (CodexError at ")
+        assert marker not in repr(real_spans["agent"].get_tags())
+        assert real_spans["agent"].get_tag("error.message") == str(raised.value)
+        assert real_spans["llm"].get_tag("error.message") is None
+        assert any("ls" in str(annotation) for annotation in llmobs.annotations)
+        assert llmobs.tool_spans == ["shell"]
+
+    async def test_cancellation_during_cleanup_leaves_no_raw_text_on_the_spans(
+        self, real_spans, fake_codex, tmp_path, wait_for_task_event
+    ):
+        import asyncio
+
+        from openai_codex.errors import InternalRpcError
+
+        from airedale.harness.codex import CodexRunner
+
+        marker = "sk-CODEX-MARKER"
+        fake_codex.thread_error = InternalRpcError(-32603, marker)
+        fake_codex.stop_wait = asyncio.Event()
+        runner = CodexRunner(cwd=tmp_path, codex_factory=fake_codex.factory)
+        task = asyncio.create_task(
+            runner.run(model=MODEL, system_prompt="S", user_prompt="Q", prompt_version="v", harness="h")
+        )
+        await wait_for_task_event(fake_codex.stopping, task)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        for span in real_spans.values():
+            assert marker not in (span.get_tag("error.stack") or "")
+            assert span.get_tag("error.type") == "asyncio.exceptions.CancelledError"
+        assert len(real_spans) == 2
+
     def test_manifest_reports_cap_and_tools(self, span_tree, llmobs, fake_codex, tmp_path):
         import asyncio
         from types import SimpleNamespace

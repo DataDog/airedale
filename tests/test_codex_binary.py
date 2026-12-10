@@ -16,7 +16,6 @@ from pathlib import Path
 
 import pytest
 from openai_codex import AsyncCodex, Sandbox
-from openai_codex.errors import CodexError
 from support.env_markers import GATEWAY_NAME, assert_hidden, seed
 
 from airedale.harness.codex import CodexRunner
@@ -246,11 +245,14 @@ def test_slow_mcp_server_reaches_first_request(tmp_path, fake_responses):
     assert "tool_search" in names
 
 
-def test_broken_mcp_server_fails_before_model_request(tmp_path, fake_responses):
-    with pytest.raises(CodexError, match="required MCP servers failed to initialize") as error:
+def test_broken_mcp_server_fails_before_model_request(tmp_path, fake_responses, private_report_dir):
+    with pytest.raises(RuntimeError, match=r"^codex could not create the thread \(InternalRpcError at "):
         run_binary(tmp_path, fake_responses, allowed=[], mcp=True, mcp_args=("-c", "raise SystemExit(3)"))
-    assert "echo" in str(error.value)
     assert fake_responses[0].requests == []
+    [path] = list(private_report_dir.glob("codex-run-*.log"))
+    report = path.read_text(encoding="utf-8")
+    assert "required MCP servers failed to initialize" in report
+    assert "echo" in report
 
 
 def test_empty_list_declares_only_unremovable(tmp_path, fake_responses):

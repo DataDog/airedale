@@ -66,7 +66,7 @@ experiment so the tokens it consumes are rolled into the experiment's total. See
 
 ### Private report of a failed run
 
-The raw text that pi, the Claude CLI, a provider or a gateway writes about a
+The raw text that pi, the Claude CLI, Codex, a provider or a gateway writes about a
 failed run (stderr, error messages, request IDs) can hold credentials. A failed
 run writes it to one private file, and the error (or the log line) gives the name
 of that file.
@@ -76,19 +76,29 @@ of that file.
   Agent SDK, and the progress text of an error result and of an `api_retry`
   message are protected. The raw text of the other outputs stays: see
   "Claude runs" below.
+- **Codex:** as for pi, raw run-failure diagnostics never go to an error message,
+  a log line or a span. MCP tool error text can still appear in tool spans.
+  The error names the step that failed and the type and place of the
+  Codex error, for example
+  `codex could not create the thread (InternalRpcError at client.py:384)`. One
+  log line, `Codex eval run failed: <error>`, gives the file name, because the
+  experiment row and the `--fail-fast` error show only the type and the place of
+  the error.
 
 - **File name:** `pi-run-<time>-<id>.log` for a pi run, `claude-run-<time>-<id>.log`
-  for a Claude run. When workspace capture is on, a failed run with captured
-  entries also writes `workspace-run-<time>-<id>.json`. Each file has mode `0600`.
+  for a Claude run, and `codex-run-<time>-<id>.log` for a Codex run. When
+  workspace capture is on, a failed run with captured entries also writes `workspace-run-<time>-<id>.json`. Each file has mode `0600`.
   The workspace report can contain source code and other workspace data.
 - **Directory:** `$AIREDALE_OUTPUT_DIR` if it is set, else `airedale-<uid>` in the
   temporary directory of the system. The directory must belong to you, and it must
   have mode `0700`. If it does not, no file is written, and Airedale logs a fixed
   warning.
 - **When:** only for a failed run with raw text or captured workspace entries.
+  A run timeout or a cancellation alone writes no raw-text report.
   Airedale does not delete the file. Remove it yourself when you no longer need it.
 - **Windows:** raw-text reports are not written, and Airedale logs a fixed
-  warning. Workspace capture is refused with no entries, so it does not try to
+  warning. A Codex error then ends with `; no private file was written`.
+  Workspace capture is refused with no entries, so it does not try to
   write a workspace report.
 - **Claude runs:** the error that the run raises in the process still has raw
   text, and so do the native `ddtrace` Claude spans (child spans). Romain
@@ -436,13 +446,15 @@ as required (`required = true`), so Codex waits for each server to start before
 the first model request. The Codex default startup timeout is 30 seconds for
 each startup step (start, `initialize`, `tools/list`). It is not a limit on the
 total wait. If a server does not start, the run fails before the model gets the
-task. As for other runner errors, the experiment row and the `--fail-fast` error
-show only the type and the place of the error (for example
-`InternalRpcError at client.py:<line>`); the error that the runner raises in the
-process, and the `agent` span of the run, keep the Codex message with the server
-name. If `timeout_seconds` ends the run first, the run fails with a run timeout,
-which does not name the server. Claude runs also wait for their MCP servers
-(15 seconds) and fail if a server does not connect.
+task. The error that the runner raises, and the `agent` span of the run, have a
+fixed text, `codex could not create the thread (<type> at <file>:<line>)`, and
+the name of the private report (see
+[Private report of a failed run](#private-report-of-a-failed-run)). The Codex
+message with the server name is only in that report. The experiment row and the
+`--fail-fast` error show only the type and the place of the error (for example
+`RuntimeError at codex.py:<line>`). If `timeout_seconds` ends the run first, the
+run fails with a run timeout, which does not name the server. Claude runs also
+wait for their MCP servers (15 seconds) and fail if a server does not connect.
 
 #### Task fields (`[tasks.<id>]`)
 
