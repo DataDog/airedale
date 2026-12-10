@@ -92,6 +92,54 @@ def everything_that_ddtrace_has(service, caplog, summary) -> str:
     )
 
 
+@pytest.mark.parametrize("fail_fast", [False, True], ids=["keep-going", "fail-fast"])
+async def test_a_codex_failure_reaches_ddtrace_as_safe_text(
+    ddtrace_experiment, run_cell, caplog, fail_fast, fake_codex, private_report_dir
+):
+    import os
+
+    from openai_codex.errors import InternalRpcError
+
+    from airedale.harness.codex import CodexRunner
+
+    marker = TASK_MARKER
+    fake_codex.thread_error = InternalRpcError(-32603, marker)
+    ddtrace_experiment.max_retries = 0
+    summary = None
+    if fail_fast:
+        with pytest.raises(RuntimeError) as raised:
+            await run_cell(lambda cwd: CodexRunner(cwd=cwd, codex_factory=fake_codex.factory), fail_fast=True)
+        assert marker not in _text(raised.value)
+        assert re.match(r"^Error on record 0: RuntimeError at codex\.py:\d+\n", str(raised.value))
+    else:
+        summary = await run_cell(lambda cwd: CodexRunner(cwd=cwd, codex_factory=fake_codex.factory))
+    assert marker not in everything_that_ddtrace_has(ddtrace_experiment, caplog, summary)
+    if summary is not None:
+        assert re.match(r"^RuntimeError at codex\.py:\d+$", summary.rows[0]["error"]["message"])
+    [record] = [r for r in caplog.records if r.name == "airedale.harness.codex" and r.levelno == logging.ERROR]
+    files = list(private_report_dir.glob("codex-run-*.log"))
+    if os.name == "nt":
+        assert not files and record.getMessage().endswith("; no private file was written")
+    else:
+        [path] = files
+        assert str(path) in record.getMessage() and marker in path.read_text(encoding="utf-8")
+
+
+async def test_a_codex_deadline_writes_no_report(ddtrace_experiment, run_cell, caplog, fake_codex, private_report_dir):
+    from airedale.harness.codex import CodexRunner
+
+    async def stream():
+        await asyncio.Event().wait()
+        yield None
+
+    fake_codex.handle.stream = stream
+    ddtrace_experiment.max_retries = 0
+    summary = await run_cell(lambda cwd: CodexRunner(cwd=cwd, codex_factory=fake_codex.factory), timeout_seconds=0.2)
+    assert summary.rows[0]["error"]["type"] == "airedale.experiment.RunTimeoutError"
+    assert not list(private_report_dir.glob("codex-run-*.log"))
+    assert not [r for r in caplog.records if r.name == "airedale.harness.codex" and r.levelno == logging.ERROR]
+
+
 async def test_cleanup_error_text_does_not_reach_ddtrace(ddtrace_experiment, run_cell, caplog):
     """The fake runner has no child spans; this checks the experiment task-error path."""
     ddtrace_experiment.max_retries = 0

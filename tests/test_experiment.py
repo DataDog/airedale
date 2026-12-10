@@ -39,6 +39,26 @@ def test_missing_launcher_fails_before_observability(monkeypatch):
         asyncio.run(exp.run_experiments(config, gateway=None))
 
 
+def test_dry_run_evaluator_labels(capsys):
+    from airedale.config.experiment import RegexEvaluatorConfig
+
+    model = ModelSpec.parse("anthropic/claude-sonnet-4-6")
+    scenario = ScenarioConfig(name="s")
+    entry = RegexEvaluatorConfig(type="regex", name="regex", pattern="ok")
+    tasks = [
+        TaskConfig(id="judge", prompt="p", criteria=("c",)),
+        TaskConfig(id="both", prompt="p", criteria=("c",), evaluators=(entry,)),
+        TaskConfig(id="only", prompt="p", evaluators=(entry,)),
+    ]
+    exp._print_matrix([(model, scenario, task) for task in tasks])
+    assert capsys.readouterr().out.splitlines() == [
+        "Matrix: 3 cell(s)",
+        "  anthropic/claude-sonnet-4-6 | s | judge",
+        "  anthropic/claude-sonnet-4-6 | s | both [evaluators=rubric_score,regex]",
+        "  anthropic/claude-sonnet-4-6 | s | only [evaluators=regex]",
+    ]
+
+
 def test_gateway_set_conflict_is_checked_on_dry_run():
     from airedale.config.experiment import EnvConfig
     from airedale.config.gateway import GatewayConfig, ProviderGatewayConfig

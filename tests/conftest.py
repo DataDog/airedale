@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import locale
 import logging
@@ -36,6 +37,29 @@ def private_report_dir(tmp_path_factory, monkeypatch) -> Path:
     directory = tmp_path_factory.mktemp("airedale-output")
     monkeypatch.setenv("AIREDALE_OUTPUT_DIR", str(directory))
     return directory
+
+
+@pytest.fixture
+def wait_for_task_event():
+    async def wait(event, task):
+        event_waiter = asyncio.create_task(event.wait())
+        reached = False
+        try:
+            done, _ = await asyncio.wait({event_waiter, task}, timeout=5, return_when=asyncio.FIRST_COMPLETED)
+            if task in done:
+                task.result()
+                pytest.fail("runner exited before the expected event")
+            if event_waiter not in done:
+                pytest.fail("runner did not reach the expected event within 5 seconds")
+            reached = True
+        finally:
+            event_waiter.cancel()
+            await asyncio.gather(event_waiter, return_exceptions=True)
+            if not reached and not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+
+    return wait
 
 
 @pytest.fixture
@@ -71,8 +95,11 @@ def fake_codex(monkeypatch):
         def __init__(self, handle):
             self.handle = handle
             self.turn_kwargs = None
+            self.turn_start_error = None
 
         async def turn(self, prompt, **kwargs):
+            if self.turn_start_error:
+                raise self.turn_start_error
             self.turn_kwargs = kwargs
             return self.handle
 
@@ -85,18 +112,32 @@ def fake_codex(monkeypatch):
             self.thread = FakeThread(self.handle)
             self.config = None
             self.start_kwargs = None
+            self.start_error = None
+            self.thread_error = None
+            self.stop_wait: asyncio.Event | None = None
+            self.stop_error = None
+            self.stopping = asyncio.Event()
 
         def factory(self, config):
             self.config = config
             return self
 
         async def __aenter__(self):
+            if self.start_error:
+                raise self.start_error
             return self
 
         async def __aexit__(self, *args):
+            self.stopping.set()
+            if self.stop_wait:
+                await self.stop_wait.wait()
+            if self.stop_error:
+                raise self.stop_error
             return False
 
         async def thread_start(self, **kwargs):
+            if self.thread_error:
+                raise self.thread_error
             self.start_kwargs = kwargs
             return self.thread
 
@@ -286,6 +327,8 @@ class FakeExperimentService:
 
         self.max_retries = max_retries  #: Retries of ``Experiment.run`` (the airedale code never sets it).
         self.evaluators = evaluators  #: The evaluators that replace the real judge of the cell.
+        self.use_cell_evaluators = False
+        self.experiment_kwargs: dict[str, Any] = {}
         self.spans: list[Any] = []
         self.annotations: list[dict[str, Any]] = []
         self._dne_client = MagicMock(name="dne_client")
@@ -358,7 +401,11 @@ def ddtrace_experiment(monkeypatch, caplog) -> FakeExperimentService:
 
         @staticmethod
         def async_experiment(*, evaluators: Any, **kwargs: Any) -> Experiment:
-            return RetryingExperiment(**kwargs, evaluators=service.evaluators, _llmobs_instance=service)
+            from copy import deepcopy
+
+            service.experiment_kwargs = {**deepcopy(kwargs), "evaluators": evaluators}
+            selected = evaluators if service.use_cell_evaluators else service.evaluators
+            return RetryingExperiment(**kwargs, evaluators=selected, _llmobs_instance=service)
 
         @staticmethod
         def flush() -> None:
@@ -395,14 +442,16 @@ def run_cell(ddtrace_experiment, monkeypatch, tmp_path):
         runs: int = 1,
         timeout_seconds: float | None = None,
         scenario: ScenarioConfig | None = None,
+        task: TaskConfig | None = None,
+        config: ExperimentConfig | None = None,
     ) -> Any:
         monkeypatch.setattr(
             experiment_module, "create_runner", lambda model, *, scenario, gateway, cwd: make_runner(Path(cwd))
         )
         model = ModelSpec.parse("anthropic/claude-3-haiku-20240307")
         scenario = scenario or ScenarioConfig(name="s1")
-        task = TaskConfig(id="t1", prompt="Q", criteria=("c",))
-        config = ExperimentConfig(project="p", models=(model.label,), scenarios=(scenario,), tasks=(task,))
+        task = task or TaskConfig(id="t1", prompt="Q", criteria=("c",))
+        config = config or ExperimentConfig(project="p", models=(model.label,), scenarios=(scenario,), tasks=(task,))
         async with WorkspaceManager(config_dir=tmp_path) as workspace_manager:
             return await experiment_module._run_cell(
                 (model, scenario, task),

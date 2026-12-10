@@ -66,7 +66,7 @@ experiment so the tokens it consumes are rolled into the experiment's total. See
 
 ### Private report of a failed run
 
-The raw text that pi, the Claude CLI, a provider or a gateway writes about a
+The raw text that pi, the Claude CLI, Codex, a provider or a gateway writes about a
 failed run (stderr, error messages, request IDs) can hold credentials. A failed
 run writes it to one private file, and the error (or the log line) gives the name
 of that file.
@@ -76,19 +76,29 @@ of that file.
   Agent SDK, and the progress text of an error result and of an `api_retry`
   message are protected. The raw text of the other outputs stays: see
   "Claude runs" below.
+- **Codex:** as for pi, raw run-failure diagnostics never go to an error message,
+  a log line or a span. MCP tool error text can still appear in tool spans.
+  The error names the step that failed and the type and place of the
+  Codex error, for example
+  `codex could not create the thread (InternalRpcError at client.py:384)`. One
+  log line, `Codex eval run failed: <error>`, gives the file name, because the
+  experiment row and the `--fail-fast` error show only the type and the place of
+  the error.
 
 - **File name:** `pi-run-<time>-<id>.log` for a pi run, `claude-run-<time>-<id>.log`
-  for a Claude run. When workspace capture is on, a failed run with captured
-  entries also writes `workspace-run-<time>-<id>.json`. Each file has mode `0600`.
+  for a Claude run, and `codex-run-<time>-<id>.log` for a Codex run. When
+  workspace capture is on, a failed run with captured entries also writes `workspace-run-<time>-<id>.json`. Each file has mode `0600`.
   The workspace report can contain source code and other workspace data.
 - **Directory:** `$AIREDALE_OUTPUT_DIR` if it is set, else `airedale-<uid>` in the
   temporary directory of the system. The directory must belong to you, and it must
   have mode `0700`. If it does not, no file is written, and Airedale logs a fixed
   warning.
 - **When:** only for a failed run with raw text or captured workspace entries.
+  A run timeout or a cancellation alone writes no raw-text report.
   Airedale does not delete the file. Remove it yourself when you no longer need it.
 - **Windows:** raw-text and workspace reports are not written. Airedale logs a
-  fixed warning. A failed run with captured entries reports `not_written`.
+  fixed warning. A Codex error then ends with `; no private file was written`.
+  A failed run with captured entries reports `not_written`.
 - **Claude runs:** the error that the run raises in the process still has raw
   text, and so do the native `ddtrace` Claude spans (child spans). Romain
   accepted this. The `ddtrace` experiment records (the experiment span, the row,
@@ -264,6 +274,7 @@ list). The `env` table is an exception: each of its keys falls back separately.
 | `codex_sandbox` | string | Default Codex sandbox: `"read-only"` (default), `"workspace-write"` or `"danger-full-access"`. Codex only; see [Codex sandbox](#codex-sandbox) |
 | `codex_network_access` | bool | Default network access of the `workspace-write` Codex sandbox (default `false`); see [Codex sandbox](#codex-sandbox) |
 | `env` | table | Default agent environment rules; see [Agent environment](#agent-environment) |
+| `evaluators` | array of tables | Default checks for tasks that do not set `evaluators`; a task list replaces this list. |
 
 #### Scenario fields (`[scenarios.<name>]`)
 
@@ -428,6 +439,21 @@ localhost. Reachability is probed through the MCP protocol itself with a
 | `headers` | table | Static HTTP headers (http transport only) |
 | `tool_names` | list of strings | Allow-list of MCP tools; empty = all tools |
 
+**MCP server startup.** For Codex runs, Airedale marks each scenario MCP server
+as required (`required = true`), so Codex waits for each server to start before
+the first model request. The Codex default startup timeout is 30 seconds for
+each startup step (start, `initialize`, `tools/list`). It is not a limit on the
+total wait. If a server does not start, the run fails before the model gets the
+task. The error that the runner raises, and the `agent` span of the run, have a
+fixed text, `codex could not create the thread (<type> at <file>:<line>)`, and
+the name of the private report (see
+[Private report of a failed run](#private-report-of-a-failed-run)). The Codex
+message with the server name is only in that report. The experiment row and the
+`--fail-fast` error show only the type and the place of the error (for example
+`RuntimeError at codex.py:<line>`). If `timeout_seconds` ends the run first, the
+run fails with a run timeout, which does not name the server. Claude runs also
+wait for their MCP servers (15 seconds) and fail if a server does not connect.
+
 #### Task fields (`[tasks.<id>]`)
 
 Each task is its own table keyed by a stable task **id** (`[tasks.ssi_overview]`).
@@ -437,10 +463,65 @@ forbids duplicate keys, so a repeated id is a parse error.
 | Key | Type | Required | Description |
 |-----|------|----------|-------------|
 | `prompt` | string | yes | User prompt sent to the model |
-| `criteria` | list of strings | yes | Rubric criteria (one judge call each; must be non-empty) |
+| `criteria` | list of strings | no | Rubric criteria (one judge call each). Required unless a scored evaluator is configured. |
 | `description` | string | no | Human-readable task description |
 | `context` | string | no | Extra context appended to the prompt |
-| `latency_threshold_ms` | int | no | Latency threshold (reported in metadata only) |
+| `latency_threshold_ms` | int | no | Latency limit used by an explicit `latency` evaluator when `max_ms` is omitted; otherwise reported only. |
+| `evaluators` | array of tables | no | Deterministic output checks; a task list replaces the default list. |
+
+#### Deterministic evaluators
+
+A task can use deterministic checks next to the judge or without it. At least
+one scored check or a non-empty `criteria` list is required. An empty task list
+`evaluators = []` disables default checks for that task.
+
+```toml
+[tasks.response]
+prompt = "Return a count as JSON."
+evaluators = [
+  { type = "json_match", expected = { count = 12 } },
+  { type = "tool_calls", forbid = ["Write", "write", "apply_patch"] },
+  { type = "latency", max_ms = 30000, report_only = true },
+]
+```
+
+Each entry has `type`, optional `name` (defaults to the type),
+`pass_threshold` (default `1.0`, range 0 to 1), and `report_only` (default
+`false`). Labels must match `[A-Za-z0-9_-]+`, be unique per task, and cannot be
+`rubric_score` or `decisions_rubric_score`. Give each entry a `name` when a
+task has more than one check of the same type.
+
+| Type | Settings | Score |
+|------|----------|-------|
+| `regex` | `pattern`: Python regular expression | 1 when the pattern occurs in the answer; otherwise 0. |
+| `json_match` | `expected`: JSON-compatible TOML value; `mode`: `subset` (default) or `exact` | Fraction of matching leaf paths. Arrays and empty nested objects are leaves. Exact mode also counts extra paths. |
+| `tool_calls` | `forbid`, `require`: lists of tool names; at least one must be non-empty | Fraction of rules that hold. A trailing `*` matches a prefix. |
+| `latency` | `max_ms`: positive integer, or use the task's `latency_threshold_ms` | 1 when agent run time is within the limit; otherwise 0. |
+
+Regex patterns are trusted configuration. Python's regex engine has no timeout;
+a slow pattern can block other cells and delay cancellation, even when it runs
+in a thread.
+
+JSON comparison is recursive and type-sensitive: a Boolean does not equal a
+number. An answer can be JSON or contain exactly one fenced JSON block. A
+non-finite number or a TOML date in `expected` is not allowed.
+
+Tool names match exactly and are case-sensitive. Nested and failed calls also
+count. The result metadata lists up to 50 distinct names seen in the run. Check
+the names for each engine before writing a `forbid` rule:
+
+| Engine | Examples |
+|--------|----------|
+| Claude | `Write`, `Bash`, `mcp.<server>.<tool>` |
+| Codex | `apply_patch`, `shell`, `mcp.<server>.<tool>` |
+| Pi | `write`, `bash` |
+
+A latency check adds `checks.run_ms` to task output. It measures the agent run,
+not workspace setup or capture. Each check reports a separate score and
+assessment. The summary uses the lowest scored evaluator value for each run;
+a run passes only when all scored checks pass. `report_only` checks do not
+change the score or gate. `--min-score` checks the mean of these run scores for
+each cell and fails on missing scored results.
 
 ---
 
@@ -823,7 +904,7 @@ uv run --frozen airedale experiment.toml --gateway-config gateway.toml --no-prog
 
 ### Threshold
 
-The rubric marks one run as passing at its `pass_threshold` of `0.8`. `--min-score 0.8` uses the same value for the mean of each cell.
+The rubric marks one run as passing at its `pass_threshold` of `0.8`. With multiple scored evaluators, the run score is their lowest value. `--min-score 0.8` checks the mean run score of each cell.
 
 ### Exit codes
 

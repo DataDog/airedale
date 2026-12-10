@@ -1299,3 +1299,117 @@ class TestCodexSandbox:
     def test_network_access_false_accepted_with_any_sandbox(self, tmp_path, sandbox):
         content = _with_scenario(f'codex_sandbox = "{sandbox}"\ncodex_network_access = false')
         assert load_experiment(write_toml(tmp_path, content)).scenarios[0].codex_network_access is False
+
+
+class TestTaskEvaluators:
+    def test_example_loads_evaluator_labels(self):
+        from pathlib import Path
+
+        task = load_experiment(Path(__file__).resolve().parents[1] / "examples" / "experiment.toml").tasks[0]
+        assert [entry.name for entry in task.evaluators] == ["json_match", "tool_calls"]
+
+    def test_no_entries_keeps_task(self, tmp_path):
+        from airedale.config.experiment import TaskConfig
+
+        task = load_experiment(write_toml(tmp_path, MINIMAL)).tasks[0]
+        assert task == TaskConfig(id="task1", prompt="What is X?", criteria=("Defines X correctly",))
+
+    @pytest.mark.parametrize("criteria", ["", "criteria = []", "criteria = false"])
+    def test_no_evaluators_keeps_empty_criteria_error(self, tmp_path, criteria):
+        content = MINIMAL.replace('criteria = ["Defines X correctly"]', criteria)
+        with pytest.raises(ConfigError) as exc:
+            load_experiment(write_toml(tmp_path, content))
+        assert str(exc.value) == "Task 'task1' must have at least one criterion"
+
+    @pytest.mark.parametrize("criteria", ["false", "1", '"text"', "[1]"])
+    def test_invalid_criteria_with_evaluator(self, tmp_path, criteria):
+        content = MINIMAL.replace('criteria = ["Defines X correctly"]', f"criteria = {criteria}")
+        content += '\nevaluators = [{type = "regex", pattern = "x"}]\n'
+        with pytest.raises(ConfigError, match="criteria must be a list of strings"):
+            load_experiment(write_toml(tmp_path, content))
+
+    def test_criteria_free_with_regex(self, tmp_path):
+        content = MINIMAL.replace(
+            'criteria = ["Defines X correctly"]', 'evaluators = [{type = "regex", pattern = "ok"}]'
+        )
+        task = load_experiment(write_toml(tmp_path, content)).tasks[0]
+        assert task.criteria == ()
+        assert task.evaluators[0].to_safe_dict() == {
+            "type": "regex",
+            "name": "regex",
+            "pass_threshold": 1.0,
+            "report_only": False,
+            "pattern": "ok",
+        }
+
+    def test_defaults_inherited_and_replaced(self, tmp_path):
+        content = MINIMAL.replace(
+            "[scenarios.default]", '[defaults]\nevaluators = [{type = "latency"}]\n\n[scenarios.default]'
+        )
+        content = content.replace(
+            'criteria = ["Defines X correctly"]', 'criteria = ["Defines X correctly"]\nlatency_threshold_ms = 100'
+        )
+        task = load_experiment(write_toml(tmp_path, content)).tasks[0]
+        assert task.evaluators[0].to_safe_dict()["max_ms"] == 100
+        task = load_experiment(write_toml(tmp_path, content + "\nevaluators = []\n")).tasks[0]
+        assert task.evaluators == ()
+        task = load_experiment(
+            write_toml(tmp_path, content + '\nevaluators = [{type = "regex", pattern = "x"}]\n')
+        ).tasks[0]
+        assert [entry.name for entry in task.evaluators] == ["regex"]
+
+    @pytest.mark.parametrize(
+        "entry, message",
+        [
+            ('{type = "command"}', "unknown evaluator type"),
+            ('{type = "python"}', "unknown evaluator type"),
+            ('{type = "unknown"}', "unknown evaluator type"),
+            ('{type = "regex", pattern = "x", extra = true}', "unknown keys"),
+            ('{type = "regex", pattern = "["}', "pattern"),
+            ('{type = "regex", pattern = "a{99999999999999999999}"}', "pattern"),
+            ('{type = "regex", name = "bad.name", pattern = "x"}', "name"),
+            ('{type = "regex", name = "rubric_score", pattern = "x"}', "name"),
+            ('{type = "regex", pattern = "x", pass_threshold = 1.1}', "pass_threshold"),
+            ('{type = "regex", pattern = "x", report_only = 1}', "report_only"),
+            ('{type = "json_match", expected = {}}', "expected"),
+            ('{type = "json_match", expected = 2026-01-01}', "expected"),
+            ('{type = "json_match", expected = inf}', "expected"),
+            ('{type = "json_match", expected = nan}', "expected"),
+            ('{type = "json_match", expected = 1, mode = "bad"}', "mode"),
+            ('{type = "tool_calls", forbid = []}', "forbid"),
+            ('{type = "tool_calls", require = ["a*b"]}', "require"),
+            ('{type = "latency"}', "max_ms"),
+            ('{type = "latency", max_ms = true}', "max_ms"),
+        ],
+    )
+    def test_invalid_entry(self, tmp_path, entry, message):
+        content = MINIMAL + f"\nevaluators = [{entry}]\n"
+        with pytest.raises(ConfigError, match=message) as exc:
+            load_experiment(write_toml(tmp_path, content))
+        assert "Task 'task1' evaluator 1" in str(exc.value)
+
+    def test_duplicate_and_report_only_refused(self, tmp_path):
+        entry = '{type = "regex", pattern = "x"}'
+        with pytest.raises(ConfigError, match="duplicate name"):
+            load_experiment(write_toml(tmp_path, MINIMAL + f"\nevaluators = [{entry}, {entry}]\n"))
+        content = MINIMAL.replace(
+            'criteria = ["Defines X correctly"]', 'evaluators = [{type = "regex", pattern = "x", report_only = true}]'
+        )
+        with pytest.raises(ConfigError, match="scored evaluator"):
+            load_experiment(write_toml(tmp_path, content))
+
+    def test_all_types_and_labels(self, tmp_path):
+        content = (
+            MINIMAL
+            + """
+        evaluators = [
+          {type = "regex", name = "r", pattern = "x", pass_threshold = 0.5},
+          {type = "json_match", expected = {a = 1}, mode = "exact"},
+          {type = "tool_calls", forbid = ["Write"], require = ["mcp.*"]},
+          {type = "latency", max_ms = 30, report_only = true},
+        ]
+        """
+        )
+        task = load_experiment(write_toml(tmp_path, content)).tasks[0]
+        assert [entry.name for entry in task.evaluators] == ["r", "json_match", "tool_calls", "latency"]
+        assert task.evaluators[2].to_safe_dict()["require"] == ["mcp.*"]

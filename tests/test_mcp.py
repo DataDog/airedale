@@ -180,6 +180,17 @@ class TestToClaudeConfig:
 
 
 class TestToCodexConfigOverrides:
+    @pytest.mark.parametrize(
+        ("spec", "expected"),
+        [
+            (McpServerSpec(name="tools", command="python"), "mcp_servers.tools.required=true"),
+            (McpServerSpec(name="apm", url="http://localhost/mcp"), "mcp_servers.apm.required=true"),
+            (McpServerSpec(name="my server", url="http://localhost/mcp"), 'mcp_servers."my server".required=true'),
+        ],
+    )
+    def test_server_is_required(self, spec, expected):
+        assert expected in spec.to_codex_config_overrides({})
+
     def test_http_basic_overrides(self):
         spec = McpServerSpec(name="apm", url="http://localhost:8000/mcp")
         overrides = spec.to_codex_config_overrides({})

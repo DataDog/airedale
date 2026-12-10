@@ -166,6 +166,7 @@ def run_binary(
     max_turns=None,
     effort=None,
     mcp=False,
+    mcp_args: tuple[str, ...] | None = None,
     model="gpt-5.5",
     sandbox="read-only",
     network_access=False,
@@ -180,7 +181,9 @@ def run_binary(
                 name="echo",
                 type="stdio",
                 command=sys.executable,
-                args=(str(Path(__file__).parent / "support" / "codex_fake_mcp.py"),),
+                args=mcp_args
+                if mcp_args is not None
+                else (str(Path(__file__).parent / "support" / "codex_fake_mcp.py"),),
             )
         ]
     if env_record is not None:
@@ -229,6 +232,27 @@ def test_declared_tools_match_report(tmp_path, fake_responses, allowed, mcp):
         names.add("shell")
     assert names == set(runner._effective_builtin_tools())
     assert "request_user_input" not in names
+
+
+def test_slow_mcp_server_reaches_first_request(tmp_path, fake_responses):
+    server = Path(__file__).parent / "support" / "codex_fake_mcp.py"
+    runner, _ = run_binary(
+        tmp_path, fake_responses, allowed=[], mcp=True, mcp_args=(str(server), "--startup-delay", "2.5")
+    )
+    tools = fake_responses[0].requests[0]["tools"]
+    names = {tool.get("name", tool.get("type")) for tool in tools}
+    assert names == set(runner._effective_builtin_tools())
+    assert "tool_search" in names
+
+
+def test_broken_mcp_server_fails_before_model_request(tmp_path, fake_responses, private_report_dir):
+    with pytest.raises(RuntimeError, match=r"^codex could not create the thread \(InternalRpcError at "):
+        run_binary(tmp_path, fake_responses, allowed=[], mcp=True, mcp_args=("-c", "raise SystemExit(3)"))
+    assert fake_responses[0].requests == []
+    [path] = list(private_report_dir.glob("codex-run-*.log"))
+    report = path.read_text(encoding="utf-8")
+    assert "required MCP servers failed to initialize" in report
+    assert "echo" in report
 
 
 def test_empty_list_declares_only_unremovable(tmp_path, fake_responses):
