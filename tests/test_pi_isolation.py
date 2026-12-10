@@ -79,8 +79,31 @@ def _last_record(path: Path):
         return None
 
 
+def _alive_lock_is_free(path: Path) -> bool:
+    try:
+        fd = os.open(path, os.O_RDWR)
+        try:
+            if os.name == "nt":
+                import msvcrt
+
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            return True
+        finally:
+            os.close(fd)
+    except OSError:
+        return False
+
+
 class _StubControl:
-    def __init__(self) -> None:
+    def __init__(self, alive_file: Path) -> None:
+        self.alive_file = alive_file
+        self.socket_errors: list[str] = []
         self.listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self.listener.bind(("127.0.0.1", 0))
         self.listener.listen()
@@ -92,25 +115,47 @@ class _StubControl:
         self.pending: dict[socket.socket, bytes] = {}
         self.connection: socket.socket | None = None
 
+    def _socket_error(self, operation: str, error: OSError) -> None:
+        self.socket_errors.append(
+            f"{operation}: {type(error).__name__}; errno={error.errno}; winerror={getattr(error, 'winerror', None)}"
+        )
+
+    def _close(self, conn: socket.socket, operation: str) -> None:
+        try:
+            conn.close()
+        except OSError as error:
+            self._socket_error(operation, error)
+
     def poll(self, *, reply: bool = True) -> None:
         while True:
             try:
                 conn, _ = self.listener.accept()
             except BlockingIOError:
                 break
-            conn.setblocking(False)
+            except OSError as error:
+                self._socket_error("accept", error)
+                break
+            try:
+                conn.setblocking(False)
+            except OSError as error:
+                self._socket_error("setblocking", error)
+                self._close(conn, "accepted close")
+                continue
             self.pending[conn] = b""
         for conn in list(self.pending):
             try:
                 data = conn.recv(1024)
             except BlockingIOError:
                 continue
-            except OSError:
-                data = b""
+            except OSError as error:
+                self._socket_error("token recv", error)
+                del self.pending[conn]
+                self._close(conn, "pending close")
+                continue
             value = self.pending[conn] + data
             if not data or len(value) > len(self.token) + 1:
                 del self.pending[conn]
-                conn.close()
+                self._close(conn, "pending close")
             elif value.endswith(b"\n"):
                 del self.pending[conn]
                 if value == (self.token + "\n").encode() and self.connection is None:
@@ -118,40 +163,35 @@ class _StubControl:
                     if reply:
                         conn.sendall((self.reply + "\n").encode())
                 else:
-                    conn.close()
+                    self._close(conn, "pending close")
             else:
                 self.pending[conn] = value
 
     def stop(self, timeout: float = 5) -> str:
         self.poll(reply=False)
-        self.listener.close()
-        for conn in self.pending:
-            conn.close()
+        self._close(self.listener, "listener close")
+        for pending in self.pending:
+            self._close(pending, "pending close")
         self.pending.clear()
         conn = self.connection
         if conn is None:
             return "not connected"
-        stage = "pre-shutdown select"
+        free = _alive_lock_is_free(self.alive_file)
         try:
-            ready, _, _ = select.select([conn], [], [], 0)
-            stage = "pre-shutdown recv"
-            if ready and not conn.recv(1024):
+            if free:
                 return "exited with pi"
-            stage = "shutdown"
-            conn.shutdown(socket.SHUT_WR)
-            stage = "final select"
-            ready, _, _ = select.select([conn], [], [], timeout)
-            stage = "final recv"
-            if ready and not conn.recv(1024):
-                return "stopped by the test"
-            return "still running"
-        except OSError as error:
-            return (
-                f"socket error during {stage}: {type(error).__name__}; "
-                f"errno={error.errno}; winerror={getattr(error, 'winerror', None)}"
-            )
+            try:
+                conn.shutdown(socket.SHUT_WR)
+            except OSError as error:
+                self._socket_error("shutdown", error)
         finally:
-            conn.close()
+            self._close(conn, "connection close")
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if _alive_lock_is_free(self.alive_file):
+                return "stopped by the test"
+            time.sleep(0.01)
+        return "still running"
 
 
 def _wait_for_control(control: _StubControl, timeout: float = 5) -> None:
@@ -182,11 +222,22 @@ def test_record_reader_last_complete_line(tmp_path, content, expected):
 
 def _stub_process(record: Path, control: _StubControl, *args: str) -> subprocess.Popen:
     stub = Path(__file__).parent / "support" / "env_record_mcp.py"
-    return subprocess.Popen([sys.executable, str(stub), str(record), "--control", control.argument, *args])
+    return subprocess.Popen(
+        [
+            sys.executable,
+            str(stub),
+            str(record),
+            "--control",
+            control.argument,
+            "--alive-file",
+            str(control.alive_file),
+            *args,
+        ]
+    )
 
 
 def test_stub_control_stops_a_slow_start(tmp_path):
-    control = _StubControl()
+    control = _StubControl(tmp_path / "alive")
     record = tmp_path / "record"
     process = _stub_process(record, control, "--sleep-before-record", "30")
     try:
@@ -206,35 +257,144 @@ def test_stub_control_stops_a_slow_start(tmp_path):
 
 
 @pytest.mark.parametrize(
-    "stage", ["pre-shutdown select", "pre-shutdown recv", "shutdown", "final select", "final recv"]
+    "stage", ["accept", "setblocking", "token recv", "listener close", "pending close", "shutdown", "connection close"]
 )
-def test_stub_control_reports_socket_errors(monkeypatch, stage):
+@pytest.mark.parametrize("lock_state", ["free", "held", "released"])
+def test_stub_control_reports_socket_errors(tmp_path, stage, lock_state):
     class ProbeResetError(ConnectionResetError):
         winerror = 10054
 
-    control = _StubControl()
-    conn = Mock(spec=socket.socket)
-    control.connection = conn
-    error = ProbeResetError(54, "injected")
-    pre = ([conn], [], []) if stage == "pre-shutdown recv" else ([], [], [])
-    post = ([conn], [], [])
-    select_results = [pre, post]
-    if stage == "pre-shutdown select":
-        select_results[0] = error
-    elif stage == "final select":
-        select_results[1] = error
-    elif stage in ("pre-shutdown recv", "final recv"):
-        conn.recv.side_effect = error
-    elif stage == "shutdown":
-        conn.shutdown.side_effect = error
-    monkeypatch.setattr(select, "select", Mock(side_effect=select_results))
+    path = tmp_path / "alive"
+    fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+    if lock_state != "free":
+        if os.name == "nt":
+            import msvcrt
 
-    assert control.stop() == f"socket error during {stage}: ProbeResetError; errno=54; winerror=10054"
-    conn.close.assert_called_once()
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    else:
+        os.close(fd)
+        fd = None
+
+    control = _StubControl(path)
+    control.listener.close()
+    listener = Mock(spec=socket.socket)
+    accepted = Mock(spec=socket.socket)
+    pending = Mock(spec=socket.socket)
+    conn = Mock(spec=socket.socket)
+    control.listener = listener
+    control.pending[pending] = b""
+    control.connection = conn
+    listener.accept.side_effect = [(accepted, ("127.0.0.1", 1)), BlockingIOError()]
+    accepted.recv.side_effect = BlockingIOError()
+    pending.recv.side_effect = BlockingIOError()
+    calls = {
+        "accept": listener.accept,
+        "setblocking": accepted.setblocking,
+        "token recv": accepted.recv,
+        "listener close": listener.close,
+        "pending close": pending.close,
+        "shutdown": conn.shutdown,
+        "connection close": conn.close,
+    }
+
+    def fail(*args):
+        nonlocal fd
+        if lock_state == "released" and fd is not None:
+            os.close(fd)
+            fd = None
+        raise ProbeResetError(54, "injected")
+
+    calls[stage].side_effect = fail
+    try:
+        state = control.stop(timeout=0.5)
+        if lock_state == "free" or (lock_state == "released" and stage not in ("shutdown", "connection close")):
+            assert state == "exited with pi"
+        elif lock_state == "released":
+            assert state == "stopped by the test"
+        else:
+            assert state == "still running"
+        if stage == "shutdown" and lock_state == "free":
+            assert control.socket_errors == []
+            conn.shutdown.assert_not_called()
+        else:
+            assert len(control.socket_errors) == 1
+            assert f"{stage}: ProbeResetError; errno=54; winerror=10054" == control.socket_errors[0]
+        listener.close.assert_called_once()
+        pending.close.assert_called_once()
+        conn.close.assert_called_once()
+        if stage in ("setblocking", "token recv"):
+            accepted.close.assert_called_once()
+            assert control.connection is conn
+    finally:
+        if fd is not None:
+            os.close(fd)
+
+
+def test_stub_control_connection_end_is_not_proof(tmp_path):
+    control = _StubControl(tmp_path / "alive")
+    host, port, token, reply = control.argument.split(":")
+    program = """\
+import os, socket, sys, time
+fd = os.open(sys.argv[1], os.O_RDWR | os.O_CREAT, 0o600)
+if os.name == 'nt':
+    import msvcrt
+    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+else:
+    import fcntl
+    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+sock = socket.create_connection((sys.argv[2], int(sys.argv[3])))
+sock.sendall((sys.argv[4] + '\\n').encode())
+received = b''
+while not received.endswith(b'\\n'):
+    received += sock.recv(1)
+assert received == (sys.argv[5] + '\\n').encode()
+sock.shutdown(socket.SHUT_WR)
+sock.close()
+time.sleep(3)
+"""
+    process = subprocess.Popen([sys.executable, "-c", program, str(control.alive_file), host, port, token, reply])
+    try:
+        _wait_for_control(control)
+        assert control.connection is not None
+        ready, _, _ = select.select([control.connection], [], [], 2)
+        assert ready and control.connection.recv(1024) == b""
+        assert process.poll() is None
+        assert control.stop(timeout=0.5) == "still running"
+    finally:
+        if control.listener.fileno() != -1:
+            control.stop()
+        if process.poll() is None:
+            process.kill()
+        process.wait()
+
+
+def test_stub_control_missing_alive_file_is_not_free(tmp_path):
+    assert not _alive_lock_is_free(tmp_path / "missing")
+
+
+def test_stub_control_requires_alive_file(tmp_path):
+    control = _StubControl(tmp_path / "alive")
+    record = tmp_path / "record"
+    stub = Path(__file__).parent / "support" / "env_record_mcp.py"
+    process = subprocess.Popen([sys.executable, str(stub), str(record), "--control", control.argument])
+    try:
+        assert process.wait(timeout=5) == 0
+        assert control.stop() == "not connected"
+        assert not record.exists()
+    finally:
+        if control.listener.fileno() != -1:
+            control.stop()
+        if process.poll() is None:
+            process.kill()
+            process.wait()
 
 
 def test_stub_control_late_stub_ends(tmp_path):
-    control = _StubControl()
+    control = _StubControl(tmp_path / "alive")
     record = tmp_path / "record"
     assert control.stop() == "not connected"
     process = _stub_process(record, control, "--sleep-before-ready", "1")
@@ -249,7 +409,7 @@ def test_stub_control_late_stub_ends(tmp_path):
 
 @pytest.mark.parametrize("echo", [True, False], ids=["echo", "silent"])
 def test_stub_control_port_in_use(tmp_path, echo):
-    control = _StubControl()
+    control = _StubControl(tmp_path / "alive")
     address = control.listener.getsockname()
     assert control.stop() == "not connected"
     record = tmp_path / "record"
@@ -385,7 +545,7 @@ def _run_environment_test(tmp_path, monkeypatch, *, before_record: str, before_r
     markers = seed(monkeypatch, "openai")
     monkeypatch.setenv("PI_CODING_AGENT_DIR", str(tmp_path / "operator"))
     record = tmp_path / "mcp-env.json"
-    control = _StubControl()
+    control = _StubControl(tmp_path / "pi-io" / "alive")
     server = McpServerSpec(
         name="echo",
         type="stdio",
@@ -395,6 +555,8 @@ def _run_environment_test(tmp_path, monkeypatch, *, before_record: str, before_r
             str(record),
             "--control",
             control.argument,
+            "--alive-file",
+            str(control.alive_file),
             "--sleep-before-record",
             before_record,
             "--sleep-before-ready",
@@ -482,7 +644,6 @@ def _run_environment_test(tmp_path, monkeypatch, *, before_record: str, before_r
     failed = bool(
         reason
         or stub_state == "still running"
-        or stub_state.startswith("socket error")
         or process is None
         or process.returncode != 0
         or response is None
@@ -502,7 +663,8 @@ def _run_environment_test(tmp_path, monkeypatch, *, before_record: str, before_r
         f"{reason}; elapsed={time.monotonic() - started:.2f}s; wait bound={WAIT_TIMEOUT}s; "
         f"pi exit={process.returncode if process is not None else 'not started'}; pi version={version}; "
         f"stderr={stderr_path.read_text(encoding='utf-8', errors='replace')[-2000:]}; "
-        f"record={state}; stub={stub_state}; stdout kinds={[(r.get('type'), r.get('id')) for r in records]}"
+        f"record={state}; stub={stub_state}; socket errors={control.socket_errors}; "
+        f"stdout kinds={[(r.get('type'), r.get('id')) for r in records]}"
     )
     return response, mcp_record, diagnostics, stub_state, killed, connected, markers, failed
 
