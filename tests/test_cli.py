@@ -35,6 +35,74 @@ def write_experiment_toml(tmp_path: Path) -> Path:
     return p
 
 
+def test_invalid_criteria_with_evaluator_exits_config_error(tmp_path, capsys):
+    config = write_experiment_toml(tmp_path)
+    content = config.read_text().replace('criteria = ["Defines X correctly"]', "criteria = false")
+    config.write_text(content + '\nevaluators = [{type = "regex", pattern = "ok"}]\n')
+    assert main([str(config), "--dry-run"]) == 2
+    assert "criteria must be a list of strings" in capsys.readouterr().err
+
+
+def test_oversized_regex_exits_config_error(tmp_path, capsys):
+    config = write_experiment_toml(tmp_path)
+    config.write_text(config.read_text() + '\nevaluators = [{type = "regex", pattern = "a{99999999999999999999}"}]\n')
+    assert main([str(config), "--dry-run"]) == 2
+    assert "Task 'task1' evaluator 1 ('regex'): pattern is not a valid regular expression" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("two_labels", [False, True])
+@pytest.mark.parametrize("fail", [False, True])
+def test_cli_deterministic_gate(tmp_path, monkeypatch, capsys, ddtrace_experiment, two_labels, fail):
+    from airedale import experiment as exp
+    from airedale.types import HarnessResult
+
+    class Managed:
+        def __init__(self, specs):
+            pass
+
+        async def __aenter__(self):
+            pass
+
+        async def __aexit__(self, *args):
+            pass
+
+    class Runner:
+        calls = 0
+
+        async def run(self, **kwargs):
+            self.calls += 1
+            return HarnessResult(answer="no" if fail and self.calls == 2 else "ok")
+
+    runner = Runner()
+    ddtrace_experiment.use_cell_evaluators = True
+    ddtrace_experiment.max_retries = 0
+    monkeypatch.setattr(exp, "enable_llmobs", lambda *args, **kwargs: None)
+    monkeypatch.setattr(exp.dataset_module, "get_or_create_dataset", lambda *args, **kwargs: ddtrace_experiment.dataset)
+    monkeypatch.setattr(exp, "find_launcher", lambda: "launcher")
+    monkeypatch.setattr(exp, "managed_servers", Managed)
+    monkeypatch.setattr(exp, "create_runner", lambda *args, **kwargs: runner)
+    checks = '{type = "regex", pattern = "ok"}'
+    if two_labels:
+        checks += ', {type = "tool_calls", forbid = ["Write"]}'
+    config = tmp_path / "experiment.toml"
+    config.write_text(
+        'project = "p"\nmodels = ["anthropic/claude-3-haiku-20240307"]\nruns = 2\n'
+        '[scenarios.s]\n[tasks.t]\nprompt = "Q"\n'
+        f"evaluators = [{checks}]\n"
+    )
+    code = main([str(config), "--min-score", "0.8", "--no-progress"])
+    stderr = capsys.readouterr().err
+    assert code == (3 if fail else 0)
+    if fail:
+        line = next(line for line in stderr.splitlines() if line.startswith("score gate: FAIL"))
+        assert "mean 0.50 < 0.80 (2 scored)" in line
+        if two_labels:
+            assert "below 0.80: regex in 1 of 2 runs" in line
+            assert "tool_calls" not in line
+        else:
+            assert line == "score gate: FAIL anthropic/claude-3-haiku-20240307 / s / t: mean 0.50 < 0.80 (2 scored)"
+
+
 # ---------------------------------------------------------------------------
 # build_arg_parser
 # ---------------------------------------------------------------------------

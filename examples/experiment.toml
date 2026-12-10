@@ -144,7 +144,7 @@ content = "Evaluate the change described in the task.\n"
 
 [tasks.ssi_overview]
 description = "[glossary] SSI definition"
-prompt = "What is Single Step Instrumentation (SSI)?"
+prompt = 'What is Single Step Instrumentation (SSI)? Answer as JSON with product "APM" and an explanation.'
 context = "Answer in the context of Datadog APM language instrumentation."
 criteria = [
     "Correctly defines Single Step Instrumentation",
@@ -152,6 +152,10 @@ criteria = [
     "Names at least two supported languages",
 ]
 latency_threshold_ms = 30000
+evaluators = [
+    { type = "json_match", expected = { product = "APM" } },
+    { type = "tool_calls", forbid = ["Write", "write", "apply_patch"] },
+]
 
 [tasks.otel_vs_dd]
 description = "[comparison] OpenTelemetry vs Datadog tracing"

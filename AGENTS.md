@@ -194,11 +194,12 @@ content = "Evaluate the migration."
 description = "[glossary] SSI definition"   # optional
 prompt = "What is Single Step Instrumentation?"
 context = "..."                              # optional extra context appended to the prompt
-criteria = [                                 # rubric criteria, one judge call each
+criteria = [                                 # rubric criteria, one judge call each; optional with a scored evaluator
     "Defines SSI correctly",
     "Mentions supported languages",
 ]
-latency_threshold_ms = 30000                 # optional, reported only
+latency_threshold_ms = 30000                 # optional; used by an explicit latency evaluator
+# evaluators = [{ type = "regex", pattern = "instrumentation" }]
 ```
 
 Notes:
@@ -219,6 +220,7 @@ Notes:
   sandbox: trust the evaluated repo and model commands.
 - `system_prompt` is optional on both scenarios and `[defaults]`; when present it
   is appended to the base system prompt.
+- Tasks can set `evaluators`, an array of deterministic output checks (`regex`, `json_match`, `tool_calls`, `latency`). `[defaults].evaluators` applies to tasks that omit the field; a task list replaces it. Labels are unique and cannot use judge labels. A task needs criteria or at least one scored check. `report_only` checks do not affect the score.
 - Tasks are a table keyed by id (`[tasks.<id>]`), not an array of tables. The id
   comes from the table key, so it is unique by construction (TOML rejects
   duplicate keys); an array-of-tables `[[tasks]]` form is a `ConfigError`, and an
@@ -575,6 +577,7 @@ src/airedale/
   scoring/
     __init__.py
     rubric.py            RubricEvaluator(BaseAsyncEvaluator): per-criterion LLM-as-judge
+    deterministic.py     deterministic output evaluators: regex, JSON, tool calls, latency
 
   dataset.py             build/sync an LLMObs Dataset from tasks; single-record views
   experiment.py          build & run the matrix; parallelism; ties harness+scoring+dataset together
@@ -665,15 +668,17 @@ def slugify(value: str) -> str: ...
 - One `LLMObs.async_experiment(...)` per `(model, scenario, task)` cell, with:
   - `name` = stable, slugified `"<scenario>|<model.label>|<task.id>"` (≤180 chars)
   - `dataset` = a single-record view of the synced dataset
-  - `evaluators` depends on `judge_type`: `"rubric"` selects
-    `[RubricEvaluator(judge_model=..., gateway=...)]`; `"decisions"` selects
-    `[DecisionsRubricEvaluator(threshold=..., gateway=...)]`, with threshold
-    from `decisions_threshold` or `0.5` when omitted
+  - `evaluators` has a judge when the task has criteria: `"rubric"` selects
+    `RubricEvaluator`; `"decisions"` selects `DecisionsRubricEvaluator` with
+    the configured threshold or `0.5`. The task's deterministic evaluators follow the judge.
   - `project_name` = `project`
-  - `config` carrying `model_name`, `scenario`, `task` id, `judge_model`,
+  - `config` carrying `model_name`, `scenario`, `task` id,
     `mcp_servers` (redacted via `to_safe_dict()`), `gateway_enabled`
-  - For Decisions, `config` and `tags` record `judge_type = "decisions"` and
+  - When the task has criteria, `config` and `tags` include `judge_model`.
+  - For Decisions with criteria, `config` and `tags` record `judge_type = "decisions"` and
     `judge_model = "gpt-6-luna"`; `config` also records `decisions_threshold`.
+  - `config["evaluators"]` records task checks when configured; the dataset does not store them.
+  - A criteria-free task has no judge. The task output has `checks.run_ms` only when a latency check is configured.
   - `runs` = configured runs
 - **Prefer native integrations** (`integrations_enabled=True`); only add manual
   spans where a provider has no native integration. Concretely: Claude runs emit
@@ -762,7 +767,7 @@ cells run at once, and each cell runs its `runs` repetitions sequentially, so
 | `3` | The score gate failed. |
 | `130` | The run was interrupted, including during cleanup. |
 
-The score gate uses the same rows and rules as the summary table. It checks each
+The score gate uses the same rows and rules as the summary table. A run's score is the lowest scored evaluator value; a run passes when all scored evaluators pass. Report-only checks do not affect these results. The gate checks each
 cell's mean over all repetitions. An error row, summary warning, fewer rows than
 repetitions, or no cell fails the gate. A dry run skips the gate.
 

@@ -256,6 +256,7 @@ class HarnessResult:
     tool_calls: list[dict[str, Any]] = field(default_factory=list)
     harness: str = ""
     workspace: dict[str, Any] | None = None
+    checks: dict[str, Any] | None = None
 
     def to_output_data(self) -> dict[str, Any]:
         """Return JSON-serializable output for LLMObs Experiments."""
@@ -267,4 +268,6 @@ class HarnessResult:
         }
         if self.workspace is not None:
             output["workspace"] = self.workspace
+        if self.checks is not None:
+            output["checks"] = self.checks
         return output

@@ -31,7 +31,7 @@ from ddtrace.llmobs import LLMObs
 from airedale import dataset as dataset_module
 from airedale.agent_env import find_launcher
 from airedale.config import ConfigError
-from airedale.config.experiment import HARNESS_NATIVE, WriteStep
+from airedale.config.experiment import HARNESS_NATIVE, LatencyEvaluatorConfig, WriteStep
 from airedale.harness import (
     check_cell_for_codex,
     check_scenario_for_pi,
@@ -45,7 +45,7 @@ from airedale.mcp import McpServerSpec, managed_servers
 from airedale.observability import enable_llmobs
 from airedale.progress import ProgressReporter
 from airedale.safe_log import exception_summary, safe_error
-from airedale.scoring import RubricEvaluator
+from airedale.scoring import RubricEvaluator, build_evaluator
 from airedale.scoring.decisions import DECISIONS_MODEL, DecisionsRubricEvaluator
 from airedale.summary import ExperimentSummary, print_summary
 from airedale.types import ModelSpec, slugify
@@ -118,6 +118,8 @@ class ExperimentRunSummary:
     run_attempts: int = 0
     timeouts: int = 0
     timeout_seconds: float | None = None
+    scored_labels: tuple[str, ...] | None = None
+    report_only_labels: tuple[str, ...] = ()
 
 
 CELL_CLEANUP_GRACE_SECONDS = 30.0
@@ -244,7 +246,7 @@ async def run_experiments(
                 check_cell_for_codex(model, scenario)
 
     if dry_run:
-        _print_matrix(matrix, run_timeout)
+        _print_matrix(matrix, run_timeout, judge_type=config.judge_type)
         return []
 
     if not matrix:
@@ -466,6 +468,8 @@ async def _run_cell(
                                 harness=scenario.name,
                                 progress=progress.message,
                             )
+                            if any(isinstance(entry, LatencyEvaluatorConfig) for entry in task.evaluators):
+                                result.checks = {"run_ms": (time.monotonic() - started) * 1000}
                     except Exception as error:
                         if not deadline.expired():
                             run_error = error
@@ -557,17 +561,27 @@ async def _run_cell(
 
     experiment_task.__name__ = "dd_ai_devx_eval_task"
 
-    experiment = LLMObs.async_experiment(
-        name=experiment_name,
-        task=experiment_task,
-        dataset=dataset_module.dataset_for_task(dataset, task),
-        evaluators=[
+    judge_label = "decisions_rubric_score" if config.judge_type == "decisions" else "rubric_score"
+    evaluators = []
+    if task.criteria:
+        evaluators.append(
             DecisionsRubricEvaluator(
                 threshold=0.5 if config.decisions_threshold is None else config.decisions_threshold, gateway=gateway
             )
             if config.judge_type == "decisions"
             else RubricEvaluator(judge_model=judge_model, gateway=gateway)
-        ],
+        )
+    evaluators.extend(build_evaluator(entry) for entry in task.evaluators)
+    scored_labels = ((judge_label,) if task.criteria else ()) + tuple(
+        entry.name for entry in task.evaluators if not entry.report_only
+    )
+    report_only_labels = tuple(entry.name for entry in task.evaluators if entry.report_only)
+
+    experiment = LLMObs.async_experiment(
+        name=experiment_name,
+        task=experiment_task,
+        dataset=dataset_module.dataset_for_task(dataset, task),
+        evaluators=evaluators,
         project_name=config.project,
         description=f"{scenario.name} / {model.label} / {task.id}",
         tags={
@@ -576,8 +590,14 @@ async def _run_cell(
             "prompt_version": scenario.name,
             "model_name": model.label,
             "task_slug": task.id,
-            "judge_model": "gpt-6-luna" if config.judge_type == "decisions" else judge_model,
-            **({"judge_type": "decisions"} if config.judge_type == "decisions" else {}),
+            **(
+                {
+                    "judge_model": "gpt-6-luna" if config.judge_type == "decisions" else judge_model,
+                    **({"judge_type": "decisions"} if config.judge_type == "decisions" else {}),
+                }
+                if task.criteria
+                else {}
+            ),
         },
         config={
             "model_name": model.label,
@@ -585,17 +605,24 @@ async def _run_cell(
             "harness": scenario.harness,
             "prompt_version": scenario.name,
             "task": task.id,
-            "judge_model": "gpt-6-luna" if config.judge_type == "decisions" else judge_model,
             **(
                 {
-                    "judge_type": "decisions",
-                    "decisions_threshold": config.decisions_threshold
-                    if config.decisions_threshold is not None
-                    else 0.5,
+                    "judge_model": "gpt-6-luna" if config.judge_type == "decisions" else judge_model,
+                    **(
+                        {
+                            "judge_type": "decisions",
+                            "decisions_threshold": config.decisions_threshold
+                            if config.decisions_threshold is not None
+                            else 0.5,
+                        }
+                        if config.judge_type == "decisions"
+                        else {}
+                    ),
                 }
-                if config.judge_type == "decisions"
+                if task.criteria
                 else {}
             ),
+            **({"evaluators": [entry.to_safe_dict() for entry in task.evaluators]} if task.evaluators else {}),
             "mcp_servers": [server.to_safe_dict() for server in cell_mcp_servers],
             "agent_env": {
                 "allow": list(scenario.env.allow),
@@ -624,6 +651,8 @@ async def _run_cell(
         run_attempts=stats.run_attempts,
         timeouts=stats.timeouts,
         timeout_seconds=timeout_seconds,
+        scored_labels=scored_labels,
+        report_only_labels=report_only_labels,
     )
 
 
@@ -706,6 +735,8 @@ def _to_experiment_summaries(summaries: list[ExperimentRunSummary]) -> list[Expe
             timeouts=summary.timeouts,
             timeout_seconds=summary.timeout_seconds,
             warning=summary.row_warning,
+            scored_labels=summary.scored_labels,
+            report_only_labels=summary.report_only_labels,
         )
         for row in summary.rows:
             if isinstance(row, dict):
@@ -714,14 +745,22 @@ def _to_experiment_summaries(summaries: list[ExperimentRunSummary]) -> list[Expe
     return rendered
 
 
-def _print_matrix(matrix: list[tuple[ModelSpec, ScenarioConfig, TaskConfig]], run_timeout: float | None = None) -> None:
+def _print_matrix(
+    matrix: list[tuple[ModelSpec, ScenarioConfig, TaskConfig]],
+    run_timeout: float | None = None,
+    *,
+    judge_type: str = "rubric",
+) -> None:
     """Print the resolved matrix for a dry run."""
     print(f"Matrix: {len(matrix)} cell(s)")
     for model, scenario, task in matrix:
         harness = "" if scenario.harness == HARNESS_NATIVE else f" [harness={scenario.harness}]"
         limit = _effective_timeout(scenario, run_timeout)
         timeout = "" if limit is None else f" [timeout={limit:g}s]"
-        print(f"  {model.label} | {scenario.name}{harness}{timeout} | {task.id}")
+        labels = ["decisions_rubric_score" if judge_type == "decisions" else "rubric_score"] if task.criteria else []
+        labels.extend(entry.name for entry in task.evaluators)
+        checks = f" [evaluators={','.join(labels)}]" if task.evaluators or not task.criteria else ""
+        print(f"  {model.label} | {scenario.name}{harness}{timeout} | {task.id}{checks}")
 
 
 def _experiment_name(scenario: ScenarioConfig, model: ModelSpec, task: TaskConfig) -> str:
