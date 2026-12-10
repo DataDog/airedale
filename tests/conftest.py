@@ -40,6 +40,29 @@ def private_report_dir(tmp_path_factory, monkeypatch) -> Path:
 
 
 @pytest.fixture
+def wait_for_task_event():
+    async def wait(event, task):
+        event_waiter = asyncio.create_task(event.wait())
+        reached = False
+        try:
+            done, _ = await asyncio.wait({event_waiter, task}, timeout=5, return_when=asyncio.FIRST_COMPLETED)
+            if task in done:
+                task.result()
+                pytest.fail("runner exited before the expected event")
+            if event_waiter not in done:
+                pytest.fail("runner did not reach the expected event within 5 seconds")
+            reached = True
+        finally:
+            event_waiter.cancel()
+            await asyncio.gather(event_waiter, return_exceptions=True)
+            if not reached and not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+
+    return wait
+
+
+@pytest.fixture
 def fake_codex(monkeypatch):
     monkeypatch.setenv("OPENAI_API_KEY", "fake")
 

@@ -434,6 +434,49 @@ class TestCodexRunSpans:
         assert any("ls" in str(annotation) for annotation in llmobs.annotations)
         assert llmobs.tool_spans == ["shell"]
 
+    @pytest.mark.parametrize("where", ["read", "event"])
+    def test_unexpected_stream_error_does_not_annotate_transcript(
+        self, where, real_spans, llmobs, fake_codex, tmp_path
+    ):
+        import asyncio
+        from types import SimpleNamespace
+
+        from airedale.harness.codex import CodexRunner
+
+        marker = "sk-CODEX-MARKER"
+        item = SimpleNamespace(
+            type="commandExecution",
+            id="cmd",
+            command="transcript-command",
+            cwd="/w",
+            aggregated_output="ok",
+            exit_code=0,
+            status="completed",
+        )
+
+        class BadPayload:
+            @property
+            def turn(self):
+                raise ValueError(marker)
+
+        async def stream():
+            yield SimpleNamespace(method="item/completed", payload=SimpleNamespace(turn_id="turn-1", item=item))
+            if where == "event":
+                yield SimpleNamespace(method="turn/completed", payload=BadPayload())
+            raise ValueError(marker)
+
+        fake_codex.handle.stream = stream
+        runner = CodexRunner(cwd=tmp_path, codex_factory=fake_codex.factory)
+        with pytest.raises(RuntimeError) as raised:
+            asyncio.run(runner.run(model=MODEL, system_prompt="S", user_prompt="Q", prompt_version="v", harness="h"))
+        assert str(raised.value).startswith("codex turn stream failed (ValueError at ")
+        for span in real_spans.values():
+            assert marker not in (span.get_tag("error.stack") or "")
+            assert span.get_tag("error.message") == str(raised.value)
+        assert len(real_spans) == 2
+        assert not any("transcript-command" in str(annotation) for annotation in llmobs.annotations)
+        assert llmobs.tool_spans == []
+
     def test_client_cleanup_failure_keeps_transcript_on_spans(self, real_spans, llmobs, fake_codex, tmp_path):
         import asyncio
         from types import SimpleNamespace
@@ -469,7 +512,9 @@ class TestCodexRunSpans:
         assert any("ls" in str(annotation) for annotation in llmobs.annotations)
         assert llmobs.tool_spans == ["shell"]
 
-    async def test_cancellation_during_cleanup_leaves_no_raw_text_on_the_spans(self, real_spans, fake_codex, tmp_path):
+    async def test_cancellation_during_cleanup_leaves_no_raw_text_on_the_spans(
+        self, real_spans, fake_codex, tmp_path, wait_for_task_event
+    ):
         import asyncio
 
         from openai_codex.errors import InternalRpcError
@@ -483,7 +528,7 @@ class TestCodexRunSpans:
         task = asyncio.create_task(
             runner.run(model=MODEL, system_prompt="S", user_prompt="Q", prompt_version="v", harness="h")
         )
-        await fake_codex.stopping.wait()
+        await wait_for_task_event(fake_codex.stopping, task)
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task

@@ -76,8 +76,9 @@ of that file.
   Agent SDK, and the progress text of an error result and of an `api_retry`
   message are protected. The raw text of the other outputs stays: see
   "Claude runs" below.
-- **Codex:** as for pi, the raw text never goes to an error message, a log line
-  or a span. The error names the step that failed and the type and place of the
+- **Codex:** as for pi, raw run-failure diagnostics never go to an error message,
+  a log line or a span. MCP tool error text can still appear in tool spans.
+  The error names the step that failed and the type and place of the
   Codex error, for example
   `codex could not create the thread (InternalRpcError at client.py:384)`. One
   log line, `Codex eval run failed: <error>`, gives the file name, because the

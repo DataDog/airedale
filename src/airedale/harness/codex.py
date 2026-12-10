@@ -41,8 +41,9 @@ Failed runs
 -----------
 Raw Codex, provider and gateway errors go to one private report
 (``codex-run-<time>-<id>.log``), not to errors, logs or spans. A fixed log line
-names the report. Failures after the stream starts retain the partial transcript
-in ``AgentRunResult.error``. Cancellation keeps its identity, without raw chains.
+names the report. Failed turns, SDK stream errors and cleanup failures retain the
+partial transcript in ``AgentRunResult`` alongside its ``error``. Cancellation
+keeps its identity, without raw chains.
 
 Skills limitation
 -----------------
@@ -253,6 +254,7 @@ class CodexTurnOutcome:
     model_requests: int = 0
     cap_exceeded: bool = False
     stream_error: CodexError | None = None
+    close_error: BaseException | None = None
     kept_errors: list[CodexError] = field(default_factory=list)
     turn_error: Any = None
 
@@ -311,7 +313,11 @@ async def read_codex_turn(
                 outcome.error_message = getattr(error, "message", None)
                 outcome.turn_error = error
     finally:
-        await stream.aclose()
+        try:
+            await stream.aclose()
+        except BaseException as exc:
+            outcome.close_error = exc
+            raise
     return outcome
 
 
@@ -431,7 +437,10 @@ class CodexRunner(DecoratorSpanAgentRunner):
         caught: BaseException | None = None
         thread_id = None
         turn_id = None
-        stream_started = False
+        reader_failure: BaseException | None = None
+        stream_completed = False
+        task = asyncio.current_task()
+        entry_cancelling = task.cancelling() if task is not None else 0
         step = "codex could not start"
         try:
             async with self._codex_factory(config) as codex:
@@ -461,10 +470,14 @@ class CodexRunner(DecoratorSpanAgentRunner):
                 )
                 turn_id = getattr(handle, "id", None)
                 step = "codex turn stream failed"
-                stream_started = True
-                await read_codex_turn(
-                    handle, max_turns=self.max_turns, drain_seconds=INTERRUPT_DRAIN_SECONDS, outcome=result
-                )
+                try:
+                    await read_codex_turn(
+                        handle, max_turns=self.max_turns, drain_seconds=INTERRUPT_DRAIN_SECONDS, outcome=result
+                    )
+                except BaseException as exc:
+                    reader_failure = exc
+                    raise
+                stream_completed = True
                 step = "codex could not stop"
         except BaseException as exc:
             caught = exc
@@ -479,12 +492,16 @@ class CodexRunner(DecoratorSpanAgentRunner):
             )
             if not isinstance(caught, Exception):
                 raise safe_error(caught, RuntimeError)
-            task = asyncio.current_task()
-            if task is not None and task.cancelling():
+            if task is not None and task.cancelling() > entry_cancelling:
                 cancellation = next((item for item in chain if isinstance(item, asyncio.CancelledError)), None)
                 raise safe_error(cancellation or asyncio.CancelledError(), RuntimeError)
             error = RuntimeError(text + clause)
-            if not stream_started:
+            cleanup_failed = (
+                stream_completed
+                or caught is result.close_error
+                or (reader_failure is not None and caught is not reader_failure)
+            )
+            if not cleanup_failed:
                 raise error
         else:
             text = None

@@ -18,6 +18,7 @@ import asyncio
 import logging
 import os
 import traceback
+from contextlib import suppress
 from types import SimpleNamespace
 
 import pytest
@@ -349,7 +350,17 @@ def _text(error):
 
 
 def _assert_no_marker(marker, error, caplog):
-    assert marker not in _text(error)
+    pending = [error]
+    seen = set()
+    while pending:
+        current = pending.pop()
+        if id(current) in seen:
+            continue
+        seen.add(id(current))
+        assert marker not in _text(current)
+        pending.extend(link for link in (current.__context__, current.__cause__) if link is not None)
+        if isinstance(current, BaseExceptionGroup):
+            pending.extend(current.exceptions)
     for record in caplog.records:
         assert marker not in record.getMessage()
         assert marker not in (record.exc_text or "")
@@ -388,6 +399,30 @@ def _command_item():
 
 
 class TestCodexFailedRunReport:
+    @pytest.mark.parametrize("link", ["context", "cause", "notes"])
+    def test_privacy_check_inspects_suppressed_exception_chains(self, link, caplog):
+        safe = RuntimeError("safe")
+        nested = RuntimeError("nested")
+        nested.__context__ = safe
+        if link == "notes":
+            nested.add_note(MARKER)
+            safe.__context__ = nested
+        elif link == "context":
+            nested.add_note(MARKER)
+            safe.__context__ = nested
+            safe.__suppress_context__ = True
+        else:
+            nested.add_note(MARKER)
+            safe.__cause__ = nested
+        with pytest.raises(AssertionError):
+            _assert_no_marker(MARKER, safe, caplog)
+
+    def test_privacy_check_handles_cycles(self, caplog):
+        first, second = RuntimeError("one"), RuntimeError("two")
+        first.__context__ = second
+        second.__cause__ = first
+        _assert_no_marker(MARKER, first, caplog)
+
     @pytest.mark.parametrize(
         ("stage", "prefix"),
         [
@@ -556,6 +591,22 @@ class TestCodexFailedRunReport:
         if report is not None:
             assert marker in report and marker2 in report
 
+    def test_client_cleanup_error_after_reader_error_keeps_both(self, fake_codex, tmp_path, private_report_dir, caplog):
+        async def stream():
+            yield _event("item/completed", turn_id="turn-1", item=_command_item())
+            raise ValueError(MARKER)
+
+        fake_codex.handle.stream = stream
+        fake_codex.stop_error = CodexError(SECOND_MARKER)
+        result = _run_fake(CodexRunner(cwd=tmp_path, codex_factory=fake_codex.factory))
+        _assert_no_marker(MARKER, result.error, caplog)
+        _assert_no_marker(SECOND_MARKER, result.error, caplog)
+        assert str(result.error).startswith("codex turn stream failed (CodexError at ")
+        assert isinstance(result.segments[0], AgentToolCall)
+        report = _report_text(private_report_dir, str(result.error))
+        if report is not None:
+            assert MARKER in report and SECOND_MARKER in report
+
     @pytest.mark.parametrize("failure", ["stream-close", "client-stop"])
     def test_cleanup_failure_keeps_partial_transcript(self, failure, fake_codex, tmp_path, private_report_dir, caplog):
         marker = MARKER
@@ -619,7 +670,9 @@ class TestCodexFailedRunReport:
         assert not list(private_report_dir.glob("codex-run-*.log"))
 
     @pytest.mark.parametrize("probe_note", [False, True])
-    async def test_cancellation_writes_no_report(self, probe_note, fake_codex, tmp_path, private_report_dir, caplog):
+    async def test_cancellation_writes_no_report(
+        self, probe_note, fake_codex, tmp_path, private_report_dir, caplog, wait_for_task_event
+    ):
         started = asyncio.Event()
 
         async def stream():
@@ -640,7 +693,7 @@ class TestCodexFailedRunReport:
                 progress=None,
             )
         )
-        await started.wait()
+        await wait_for_task_event(started, task)
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
@@ -649,7 +702,7 @@ class TestCodexFailedRunReport:
 
     @pytest.mark.parametrize("kind", ["external", "deadline"])
     async def test_sdk_error_during_cancellation_keeps_the_cancellation(
-        self, kind, fake_codex, tmp_path, private_report_dir, caplog
+        self, kind, fake_codex, tmp_path, private_report_dir, caplog, wait_for_task_event
     ):
         marker = MARKER
         started = asyncio.Event()
@@ -674,7 +727,7 @@ class TestCodexFailedRunReport:
 
         if kind == "external":
             task = asyncio.create_task(run())
-            await started.wait()
+            await wait_for_task_event(started, task)
             task.cancel()
             with pytest.raises(asyncio.CancelledError) as raised:
                 await task
@@ -689,6 +742,41 @@ class TestCodexFailedRunReport:
         report = _report_text(private_report_dir, message)
         if report is not None:
             assert marker in report
+
+    async def test_wait_for_task_event_reports_early_failure(self, wait_for_task_event):
+        async def fail():
+            raise RuntimeError("runner stopped")
+
+        task = asyncio.create_task(fail())
+        with pytest.raises(RuntimeError, match="runner stopped"):
+            await wait_for_task_event(asyncio.Event(), task)
+
+    async def test_old_cancellation_does_not_change_a_new_sdk_error(self, fake_codex, tmp_path, caplog):
+        fake_codex.thread_error = InternalRpcError(-32603, MARKER)
+        runner = CodexRunner(cwd=tmp_path, codex_factory=fake_codex.factory)
+
+        async def run_after_cancellation():
+            task = asyncio.current_task()
+            assert task is not None
+            task.cancel()
+            with suppress(asyncio.CancelledError):
+                await asyncio.sleep(0)
+            assert task.cancelling() > 0
+            try:
+                with pytest.raises(RuntimeError) as raised:
+                    await runner._run_agent(
+                        model=ModelSpec.parse("openai/gpt-5.5"),
+                        system_prompt="s",
+                        user_prompt="u",
+                        trace_headers={},
+                        progress=None,
+                    )
+                _assert_no_marker(MARKER, raised.value, caplog)
+                assert str(raised.value).startswith("codex could not create the thread (InternalRpcError at ")
+            finally:
+                task.uncancel()
+
+        await asyncio.create_task(run_after_cancellation())
 
     async def test_sdk_error_after_an_inner_timeout_is_not_a_cancellation(self, fake_codex, tmp_path, caplog):
         marker = MARKER
@@ -714,7 +802,7 @@ class TestCodexFailedRunReport:
 
     @pytest.mark.parametrize("source", ["stream", "turn", "interrupt"])
     async def test_cancellation_during_cleanup_reports_retained_errors(
-        self, source, fake_codex, tmp_path, private_report_dir, caplog
+        self, source, fake_codex, tmp_path, private_report_dir, caplog, wait_for_task_event
     ):
         marker = MARKER
         if source == "stream":
@@ -740,7 +828,7 @@ class TestCodexFailedRunReport:
                 progress=None,
             )
         )
-        await fake_codex.stopping.wait()
+        await wait_for_task_event(fake_codex.stopping, task)
         task.cancel()
         with pytest.raises(asyncio.CancelledError) as raised:
             await task
@@ -750,7 +838,9 @@ class TestCodexFailedRunReport:
         if report is not None:
             assert marker in report
 
-    async def test_cancellation_during_cleanup_of_an_sdk_error(self, fake_codex, tmp_path, private_report_dir, caplog):
+    async def test_cancellation_during_cleanup_of_an_sdk_error(
+        self, fake_codex, tmp_path, private_report_dir, caplog, wait_for_task_event
+    ):
         marker = MARKER
         fake_codex.thread_error = InternalRpcError(-32603, marker)
         fake_codex.stop_wait = asyncio.Event()
@@ -764,7 +854,7 @@ class TestCodexFailedRunReport:
                 progress=None,
             )
         )
-        await fake_codex.stopping.wait()
+        await wait_for_task_event(fake_codex.stopping, task)
         task.cancel()
         with pytest.raises(asyncio.CancelledError) as raised:
             await task
