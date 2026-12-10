@@ -578,3 +578,73 @@ def test_short_and_long_names_unique(root, record_property):
         assert exc.value.category == "name_taken"
     finally:
         reader.close()
+
+
+async def test_offline_file_is_other_in_capture(tmp_path):
+    if sys.platform != "win32":
+        pytest.skip("Windows NT API required")
+    recorder = capture.FilesCapture(tmp_path, capture.WorkdirCaptureConfig(), capture.CopyGuard(set(), set()), ())
+    path = tmp_path / "offline"
+    set_attributes = ctypes.WinDLL("kernel32", use_last_error=True).SetFileAttributesW
+    set_attributes.argtypes = [ctypes.c_wchar_p, ctypes.c_uint32]
+    set_attributes.restype = ctypes.c_int
+    try:
+        await recorder.baseline()
+        path.write_bytes(b"secret")
+        assert set_attributes(str(path), 0x1000)
+        (entry,) = (await recorder.capture())["files"]
+        assert entry["kind"] == "other" and entry["text_omitted"] == "not_a_file"
+        assert "content" not in entry
+    finally:
+        if path.exists():
+            assert set_attributes(str(path), 0x80)
+        recorder.close()
+
+
+@pytest.mark.parametrize("case", ["present", "removed", "different", "same"])
+async def test_git_baseline_provenance_junction(private_location, tmp_path, case):
+    base, workspace, clone = private_location
+    env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+    env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
+    subprocess.run(["git", "init", "-q", str(workspace)], check=True, env=env)
+    (workspace / "tracked").write_bytes(b"initial")
+    subprocess.run(["git", "add", "tracked"], cwd=workspace, check=True, env=env)
+    subprocess.run(
+        ["git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "initial"],
+        cwd=workspace,
+        check=True,
+        env=env,
+    )
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    marker = b"outside marker"
+    (outside / "marker").write_bytes(marker)
+    junction = workspace / "link"
+    make_junction(junction, outside)
+    fired = False
+
+    def hook(args):
+        nonlocal fired
+        if case != "present" and not fired and "diff-index" in args:
+            fired = True
+            os.rmdir(junction)
+            if case != "removed":
+                junction.mkdir()
+                (junction / "marker").write_bytes(marker if case == "same" else b"inside marker")
+
+    recorder = capture.GitCapture(
+        workspace, clone, capture.WorkdirCaptureConfig(), capture.CopyGuard(set(), set()), (), command_hook=hook
+    )
+    try:
+        await recorder.baseline()
+        assert fired == (case != "present")
+        if case == "same":
+            assert recorder.error is None
+        else:
+            result = await recorder.capture()
+            assert result["status"] == "error" and result["reason"] == "git_unsafe" and not result["files"]
+            assert marker.decode() not in str(result)
+            assert recorder.private is None
+            assert not list((base / "airedale").iterdir())
+    finally:
+        recorder.close()

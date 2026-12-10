@@ -37,6 +37,23 @@ _REAL_REFUSED_STORAGE_ROOTS = capture.refused_storage_roots
 _REAL_TEMPDIR = tempfile.tempdir
 
 
+def _make_test_link(path, target, *, directory=False):
+    if os.name == "nt":
+        target = capture.Path(target)
+        if not target.is_absolute():
+            target = path.parent / target
+        make_symlink(path, target, directory=directory)
+    else:
+        path.symlink_to(target, target_is_directory=directory)
+
+
+def _remove_test_link(path, *, directory=False):
+    if os.name == "nt" and directory:
+        os.rmdir(path)
+    else:
+        path.unlink()
+
+
 @pytest.fixture(autouse=True)
 def isolated_environment(tmp_path, monkeypatch):
     base = tmp_path / "environment"
@@ -191,7 +208,6 @@ class TestBaselineProvenance:
             check([capture.GitRecord("../file", "../file", "A", "100644", "a" * 40)])
 
 
-@pytest.mark.skipif(os.name == "nt", reason="POSIX descriptor operations required")
 class TestFilesMode:
     async def test_files_mode_added_modified_deleted(self, tmp_path):
         (tmp_path / "modified").write_text("old")
@@ -259,11 +275,12 @@ class TestFilesMode:
             (tmp_path / "a" / ".git").mkdir()
             (tmp_path / "a" / ".git" / "secret").write_text("hidden")
             (tmp_path / "b" / ".git").write_text("hidden")
-            (tmp_path / "c" / ".git").symlink_to(tmp_path / "a")
+            _make_test_link(tmp_path / "c" / ".git", tmp_path / "a", directory=True)
             assert (await recorder.capture())["files"] == []
         finally:
             recorder.close()
 
+    @pytest.mark.skipif(os.name == "nt", reason="POSIX only: FIFO; Windows: test_offline_file_is_other_in_capture")
     async def test_files_mode_fifo_is_other(self, tmp_path):
         recorder = capture.FilesCapture(tmp_path, WorkdirCaptureConfig(), capture.CopyGuard(set(), set()), ())
         try:
@@ -278,7 +295,7 @@ class TestFilesMode:
         recorder = capture.FilesCapture(tmp_path, WorkdirCaptureConfig(), capture.CopyGuard(set(), set()), ())
         try:
             await recorder.baseline()
-            (tmp_path / "link").symlink_to("target")
+            _make_test_link(tmp_path / "link", "target")
             (entry,) = (await recorder.capture())["files"]
             assert entry["kind"] == "symlink" and entry["text_omitted"] == "not_a_file"
         finally:
@@ -286,12 +303,12 @@ class TestFilesMode:
 
     async def test_files_mode_link_to_link_modified(self, tmp_path):
         path = tmp_path / "link"
-        path.symlink_to("old")
+        _make_test_link(path, "old")
         recorder = capture.FilesCapture(tmp_path, WorkdirCaptureConfig(), capture.CopyGuard(set(), set()), ())
         try:
             await recorder.baseline()
             path.unlink()
-            path.symlink_to("new")
+            _make_test_link(path, "new")
             (entry,) = (await recorder.capture())["files"]
             assert entry["change"] == "modified" and entry["kind"] == "symlink"
             assert entry["text_omitted"] == "not_a_file"
@@ -300,7 +317,7 @@ class TestFilesMode:
 
     async def test_files_mode_type_changed_has_no_text(self, tmp_path):
         path = tmp_path / "entry"
-        path.symlink_to("missing")
+        _make_test_link(path, "missing")
         recorder = capture.FilesCapture(tmp_path, WorkdirCaptureConfig(), capture.CopyGuard(set(), set()), ())
         try:
             await recorder.baseline()
@@ -376,7 +393,6 @@ class TestFilesMode:
         assert result["status"] == "error" and result["reason"] == "unsafe_platform" and result["files"] == []
 
 
-@pytest.mark.skipif(os.name == "nt", reason="POSIX descriptor operations required")
 class TestExclusions:
     async def test_files_mode_exclusions(self, tmp_path):
         exclusions = capture.exclusion_entries("claude", ("/skills/staged",), ("private", "café"))
@@ -441,7 +457,6 @@ class TestExclusions:
             recorder.close()
 
 
-@pytest.mark.skipif(os.name == "nt", reason="POSIX descriptor operations required")
 class TestCopyGuard:
     async def test_files_mode_copy_guard(self, tmp_path, monkeypatch):
         import hashlib
@@ -507,14 +522,13 @@ class TestCopyGuard:
             await recorder.baseline()
             home = tmp_path / ".dd-ai-devx-codex-home"
             home.mkdir()
-            (home / "auth.json").symlink_to("missing")
+            _make_test_link(home / "auth.json", "missing")
             result = await recorder.capture()
             assert result["status"] == "error" and result["reason"] == "guard_incomplete" and not result["files"]
         finally:
             recorder.close()
 
 
-@pytest.mark.skipif(os.name == "nt", reason="POSIX descriptor operations required")
 class TestCaptureSwap:
     @pytest.mark.parametrize(
         "stage,replacement",
@@ -546,7 +560,7 @@ class TestCaptureSwap:
                     done = True
                     (root / "d").rename(root / "moved")
                     if replacement == "link":
-                        (root / "d").symlink_to(outside, target_is_directory=True)
+                        _make_test_link(root / "d", outside, directory=True)
                     else:
                         outside.rename(root / "d")
 
@@ -555,7 +569,7 @@ class TestCaptureSwap:
             result = await recorder.capture()
             assert done
             assert "outside marker" not in str(result) and "outside-name" not in str(result)
-            if stage == "before_open":
+            if stage == "before_open" or (os.name == "nt" and stage == "before_stat"):
                 assert result["status"] == "partial" and result["reason"] == "changed_during_capture"
                 assert result["omitted_files"] >= 1
             elif stage == "after_open":
@@ -566,7 +580,6 @@ class TestCaptureSwap:
             recorder.close()
 
 
-@pytest.mark.skipif(os.name == "nt", reason="POSIX descriptor operations required")
 class TestSwapUnderLoad:
     async def test_files_mode_under_load(self, tmp_path):
         root, outside = tmp_path / "workspace", tmp_path / "outside"
@@ -584,8 +597,8 @@ class TestSwapUnderLoad:
             while not stop.is_set():
                 try:
                     (root / "d").rename(root / "moved")
-                    (root / "d").symlink_to(outside, target_is_directory=True)
-                    (root / "d").unlink()
+                    _make_test_link(root / "d", outside, directory=True)
+                    _remove_test_link(root / "d", directory=True)
                     (root / "moved").rename(root / "d")
                 except OSError as exc:
                     failures.append(exc)
@@ -605,7 +618,6 @@ class TestSwapUnderLoad:
         assert not failures
 
 
-@pytest.mark.skipif(os.name == "nt", reason="POSIX descriptor operations required")
 class TestRootIdentity:
     @pytest.mark.parametrize("removed", [False, True], ids=["replaced", "removed"])
     async def test_files_mode_root_replaced_or_removed(self, tmp_path, monkeypatch, removed):
@@ -1950,7 +1962,6 @@ class TestGitCaptureSwap:
             recorder.close()
 
 
-@pytest.mark.skipif(os.name == "nt", reason="POSIX descriptor operations required")
 class TestLimits:
     @pytest.mark.parametrize("mode", ["files", "git"])
     async def test_max_files_through_capture(self, locations, git_repository, mode):
@@ -2738,11 +2749,16 @@ class TestCaptureTime:
 
 
 class TestPlatform:
-    def test_windows_refused(self):
+    @pytest.mark.skipif(os.name == "nt", reason="POSIX only: NT capability on another platform")
+    def test_nt_capability_on_linux(self):
         assert not capture.capture_supported("nt")
 
+    @pytest.mark.skipif(os.name != "nt", reason="Windows NT API required")
+    def test_nt_capability_on_windows(self):
+        assert capture.capture_supported()
+
     def test_reader_capability_missing(self, monkeypatch):
-        monkeypatch.setattr(capture, "reader_supported", lambda: False)
+        monkeypatch.setattr(capture, "reader_supported", lambda _name: False)
         assert not capture.capture_supported("posix")
 
 

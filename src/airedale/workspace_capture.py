@@ -90,7 +90,7 @@ class CaptureError(Exception):
 
 
 def capture_supported(os_name: str = os.name) -> bool:
-    return os_name != "nt" and reader_supported()
+    return reader_supported(os_name)
 
 
 def error_capture(config: WorkdirCaptureConfig, mode: str, reason: str) -> dict:
