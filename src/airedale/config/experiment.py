@@ -15,6 +15,7 @@ from typing import Any
 
 from airedale.agent_env import DATADOG_PREFIXES, RESERVED_SET_NAMES, valid_entry
 from airedale.config import ConfigError, read_toml_file
+from airedale.config.gateway import _check_json_value
 from airedale.types import ModelSpec
 
 
@@ -284,21 +285,85 @@ class ScenarioConfig:
     codex_network_access: bool = False
 
 
+@dataclass(frozen=True, kw_only=True)
+class EvaluatorConfig:
+    """Common settings for a deterministic evaluator."""
+
+    type: str
+    name: str
+    pass_threshold: float = 1.0
+    report_only: bool = False
+
+    def to_safe_dict(self) -> dict[str, Any]:
+        return {
+            "type": self.type,
+            "name": self.name,
+            "pass_threshold": self.pass_threshold,
+            "report_only": self.report_only,
+        }
+
+
+@dataclass(frozen=True, kw_only=True)
+class RegexEvaluatorConfig(EvaluatorConfig):
+    pattern: str
+
+    def to_safe_dict(self) -> dict[str, Any]:
+        return {**super().to_safe_dict(), "pattern": self.pattern}
+
+
+@dataclass(frozen=True, kw_only=True)
+class JsonMatchEvaluatorConfig(EvaluatorConfig):
+    expected: Any
+    mode: str = "subset"
+
+    def to_safe_dict(self) -> dict[str, Any]:
+        return {**super().to_safe_dict(), "expected": self.expected, "mode": self.mode}
+
+
+@dataclass(frozen=True, kw_only=True)
+class ToolCallsEvaluatorConfig(EvaluatorConfig):
+    forbid: tuple[str, ...] = ()
+    require: tuple[str, ...] = ()
+
+    def to_safe_dict(self) -> dict[str, Any]:
+        return {**super().to_safe_dict(), "forbid": list(self.forbid), "require": list(self.require)}
+
+
+@dataclass(frozen=True, kw_only=True)
+class LatencyEvaluatorConfig(EvaluatorConfig):
+    max_ms: int
+
+    def to_safe_dict(self) -> dict[str, Any]:
+        return {**super().to_safe_dict(), "max_ms": self.max_ms}
+
+
 @dataclass(frozen=True)
 class TaskConfig:
     """Configuration for an evaluation task."""
 
     id: str
     prompt: str
-    criteria: tuple[str, ...]
+    criteria: tuple[str, ...] = ()
     description: str | None = None
     context: str | None = None
     latency_threshold_ms: int | None = None
+    evaluators: tuple[EvaluatorConfig, ...] = ()
 
     def __post_init__(self) -> None:
-        """Validate that criteria is non-empty."""
-        if not self.criteria:
-            raise ConfigError(f"Task '{self.id}' must have at least one criterion")
+        if not self.criteria and not any(not entry.report_only for entry in self.evaluators):
+            raise ConfigError(f"Task '{self.id}' must have at least one criterion or scored evaluator")
+        seen: set[str] = set()
+        for index, entry in enumerate(self.evaluators, 1):
+            if not re.fullmatch(r"[A-Za-z0-9_-]+", entry.name) or entry.name in {
+                "rubric_score",
+                "decisions_rubric_score",
+            }:
+                raise ConfigError(f"Task '{self.id}' evaluator {index}: invalid or reserved name")
+            if entry.name in seen:
+                raise ConfigError(
+                    f"Task '{self.id}' evaluator {index}: duplicate name '{entry.name}'; set a name on each"
+                )
+            seen.add(entry.name)
 
 
 @dataclass(frozen=True)
@@ -375,6 +440,7 @@ _SCENARIO_KEYS = {
     "codex_network_access",
 }
 _DEFAULTS_KEYS = {
+    "evaluators",
     "env",
     "harness",
     "timeout_seconds",
@@ -812,26 +878,111 @@ def _parse_scenario(
     )
 
 
-_TASK_KEYS = {"prompt", "criteria", "description", "context", "latency_threshold_ms"}
+_TASK_KEYS = {"prompt", "criteria", "description", "context", "latency_threshold_ms", "evaluators"}
 
 
-def _parse_task(task_id: str, config: dict[str, Any]) -> TaskConfig:
+def _parse_evaluators(
+    raw: Any, where: str, *, latency_limit: Any = None, defaults: bool = False
+) -> tuple[EvaluatorConfig, ...]:
+    if not isinstance(raw, list):
+        raise ConfigError(f"{where} evaluators must be an array of tables")
+    entries: list[EvaluatorConfig] = []
+    for index, item in enumerate(raw, 1):
+        prefix = f"{where} evaluator {index}"
+        if not isinstance(item, dict):
+            raise ConfigError(f"{prefix}: entry must be a table")
+        kind = item.get("type")
+        kinds = {
+            "regex": {"pattern"},
+            "json_match": {"expected", "mode"},
+            "tool_calls": {"forbid", "require"},
+            "latency": {"max_ms"},
+        }
+        if not isinstance(kind, str) or kind not in kinds:
+            raise ConfigError(
+                f"{prefix}: unknown evaluator type {kind!r} (supported: json_match, latency, regex, tool_calls)"
+            )
+        label = item.get("name", kind)
+        if (
+            not isinstance(label, str)
+            or not re.fullmatch(r"[A-Za-z0-9_-]+", label)
+            or label in {"rubric_score", "decisions_rubric_score"}
+        ):
+            raise ConfigError(f"{prefix}: name is invalid or reserved")
+        prefix += f" ('{label}')"
+        unknown = set(item) - {"type", "name", "pass_threshold", "report_only"} - kinds[kind]
+        if unknown:
+            raise ConfigError(f"{prefix}: unknown keys: {', '.join(sorted(unknown))}")
+        threshold = item.get("pass_threshold", 1.0)
+        if isinstance(threshold, bool) or not isinstance(threshold, int | float) or not 0 <= threshold <= 1:
+            raise ConfigError(f"{prefix}: pass_threshold must be a number between 0 and 1")
+        report_only = item.get("report_only", False)
+        if not isinstance(report_only, bool):
+            raise ConfigError(f"{prefix}: report_only must be a boolean")
+        common: dict[str, Any] = {
+            "type": kind,
+            "name": label,
+            "pass_threshold": float(threshold),
+            "report_only": report_only,
+        }
+        if kind == "regex":
+            pattern = item.get("pattern")
+            if not isinstance(pattern, str):
+                raise ConfigError(f"{prefix}: pattern must be a string")
+            try:
+                re.compile(pattern)
+            except re.error as exc:
+                raise ConfigError(f"{prefix}: pattern is not a valid regular expression") from exc
+            entries.append(RegexEvaluatorConfig(**common, pattern=pattern))
+        elif kind == "json_match":
+            if "expected" not in item or item["expected"] == {}:
+                raise ConfigError(f"{prefix}: expected must be present and not an empty table")
+            _check_json_value(item["expected"], f"{prefix}: expected")
+            mode = item.get("mode", "subset")
+            if mode not in ("subset", "exact"):
+                raise ConfigError(f"{prefix}: mode must be subset or exact")
+            entries.append(JsonMatchEvaluatorConfig(**common, expected=item["expected"], mode=mode))
+        elif kind == "tool_calls":
+            rules = []
+            for key in ("forbid", "require"):
+                value = item.get(key, [])
+                if not isinstance(value, list) or any(not isinstance(v, str) or not v or "*" in v[:-1] for v in value):
+                    raise ConfigError(f"{prefix}: {key} must be a list of non-empty names with an optional trailing *")
+                rules.append(tuple(value))
+            if not any(rules):
+                raise ConfigError(f"{prefix}: forbid or require must be non-empty")
+            entries.append(ToolCallsEvaluatorConfig(**common, forbid=rules[0], require=rules[1]))
+        else:
+            limit = item.get("max_ms", latency_limit)
+            if limit is None and defaults:
+                continue
+            if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
+                raise ConfigError(f"{prefix}: max_ms must be a positive integer")
+            entries.append(LatencyEvaluatorConfig(**common, max_ms=limit))
+    return tuple(entries)
+
+
+def _parse_task(task_id: str, config: dict[str, Any], defaults: dict[str, Any]) -> TaskConfig:
     """Parse one ``[tasks.<id>]`` block; the table key supplies the task id."""
     unknown = set(config.keys()) - _TASK_KEYS
     if unknown:
         raise ConfigError(f"Task '{task_id}' has unknown keys: {', '.join(sorted(unknown))}")
     if "prompt" not in config:
         raise ConfigError(f"Task '{task_id}' missing required 'prompt' field")
-    if "criteria" not in config or not config["criteria"]:
-        raise ConfigError(f"Task '{task_id}' must have at least one criterion")
+    evaluators = _parse_evaluators(
+        config.get("evaluators", defaults.get("evaluators", [])),
+        f"Task '{task_id}'",
+        latency_limit=config.get("latency_threshold_ms"),
+    )
 
     return TaskConfig(
         id=task_id,
         description=config.get("description"),
         prompt=config["prompt"],
         context=config.get("context"),
-        criteria=tuple(config["criteria"]),
+        criteria=tuple(config.get("criteria", ())),
         latency_threshold_ms=config.get("latency_threshold_ms"),
+        evaluators=evaluators,
     )
 
 
@@ -876,6 +1027,7 @@ def load_experiment(path: str | Path) -> ExperimentConfig:
     if unknown_defaults:
         raise ConfigError(f"Unknown [defaults] keys: {', '.join(sorted(unknown_defaults))}")
     _parse_env_table(defaults.get("env", {}), "[defaults]")
+    _parse_evaluators(defaults.get("evaluators", []), "[defaults]", defaults=True)
     defaults.setdefault("max_turns", 64)
     defaults.setdefault("effort", "medium")
     if "timeout_seconds" in defaults:
@@ -914,7 +1066,7 @@ def load_experiment(path: str | Path) -> ExperimentConfig:
         raise ConfigError("'tasks' must be a table keyed by id ([tasks.<id>]), not an array of tables")
     tasks = []
     for task_id, task_config in data["tasks"].items():
-        tasks.append(_parse_task(task_id, task_config))
+        tasks.append(_parse_task(task_id, task_config, defaults))
 
     dataset_name = data.get("dataset_name")
     if dataset_name is None:
