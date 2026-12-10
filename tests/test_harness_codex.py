@@ -394,7 +394,6 @@ class TestCodexFailedRunReport:
             ("start_error", "codex could not start (TransportClosedError at "),
             ("thread_error", "codex could not create the thread (InternalRpcError at "),
             ("turn_start_error", "codex could not start the turn (CodexError at "),
-            ("stop_error", "codex could not stop (CodexError at "),
         ],
     )
     def test_client_lifecycle_error_goes_only_to_the_report(
@@ -549,14 +548,47 @@ class TestCodexFailedRunReport:
                 raise CodexError(marker2)
 
         fake_codex.handle.stream = lambda: Stream()
-        with pytest.raises(RuntimeError) as raised:
-            _run_fake(CodexRunner(cwd=tmp_path, codex_factory=fake_codex.factory))
-        _assert_no_marker(marker, raised.value, caplog)
-        _assert_no_marker(marker2, raised.value, caplog)
-        assert str(raised.value).startswith("codex turn stream failed (CodexError at ")
-        report = _report_text(private_report_dir, str(raised.value))
+        result = _run_fake(CodexRunner(cwd=tmp_path, codex_factory=fake_codex.factory))
+        _assert_no_marker(marker, result.error, caplog)
+        _assert_no_marker(marker2, result.error, caplog)
+        assert str(result.error).startswith("codex turn stream failed (CodexError at ")
+        report = _report_text(private_report_dir, str(result.error))
         if report is not None:
             assert marker in report and marker2 in report
+
+    @pytest.mark.parametrize("failure", ["stream-close", "client-stop"])
+    def test_cleanup_failure_keeps_partial_transcript(self, failure, fake_codex, tmp_path, private_report_dir, caplog):
+        marker = MARKER
+        events = [_event("item/completed", turn_id="turn-1", item=_command_item()), _usage_event(2)]
+        if failure == "stream-close":
+
+            class Stream:
+                def __init__(self):
+                    self.events = iter(events)
+
+                async def __anext__(self):
+                    try:
+                        return next(self.events)
+                    except StopIteration:
+                        raise StopAsyncIteration from None
+
+                async def aclose(self):
+                    raise CodexError(marker)
+
+            fake_codex.handle.stream = lambda: Stream()
+            prefix = "codex turn stream failed (CodexError at "
+        else:
+            fake_codex.handle.events = [*events, _completed()]
+            fake_codex.stop_error = CodexError(marker)
+            prefix = "codex could not stop (CodexError at "
+        result = _run_fake(CodexRunner(cwd=tmp_path, codex_factory=fake_codex.factory))
+        _assert_no_marker(marker, result.error, caplog)
+        assert str(result.error).startswith(prefix)
+        assert result.usage.total_tokens == 2
+        assert isinstance(result.segments[0], AgentToolCall) and result.segments[0].name == "shell"
+        report = _report_text(private_report_dir, str(result.error))
+        if report is not None:
+            assert marker in report
 
     @pytest.mark.parametrize("failure", ["writer", "directory"])
     def test_report_write_failure_keeps_the_run_error(
@@ -586,7 +618,8 @@ class TestCodexFailedRunReport:
         ]
         assert not list(private_report_dir.glob("codex-run-*.log"))
 
-    async def test_cancellation_writes_no_report(self, fake_codex, tmp_path, private_report_dir, caplog):
+    @pytest.mark.parametrize("probe_note", [False, True])
+    async def test_cancellation_writes_no_report(self, probe_note, fake_codex, tmp_path, private_report_dir, caplog):
         started = asyncio.Event()
 
         async def stream():
@@ -596,6 +629,8 @@ class TestCodexFailedRunReport:
 
         fake_codex.handle.stream = stream
         runner = CodexRunner(cwd=tmp_path, codex_factory=fake_codex.factory)
+        if probe_note:
+            runner._mcp_probe_notes = [MARKER]
         task = asyncio.create_task(
             runner._run_agent(
                 model=ModelSpec.parse("openai/gpt-5.5"),
@@ -676,6 +711,44 @@ class TestCodexFailedRunReport:
             )
         _assert_no_marker(marker, raised.value, caplog)
         assert str(raised.value).startswith("codex could not create the thread (CodexError at ")
+
+    @pytest.mark.parametrize("source", ["stream", "turn", "interrupt"])
+    async def test_cancellation_during_cleanup_reports_retained_errors(
+        self, source, fake_codex, tmp_path, private_report_dir, caplog
+    ):
+        marker = MARKER
+        if source == "stream":
+
+            async def stream():
+                raise CodexError(marker)
+                yield None
+
+            fake_codex.handle.stream = stream
+        elif source == "turn":
+            fake_codex.handle.events = [_completed("failed", TurnError(message=marker))]
+        else:
+            fake_codex.handle.interrupt_error = CodexError(marker)
+            fake_codex.handle.events = [_usage_event(1), _usage_event(2)]
+        fake_codex.stop_wait = asyncio.Event()
+        runner = CodexRunner(cwd=tmp_path, max_turns=1, codex_factory=fake_codex.factory)
+        task = asyncio.create_task(
+            runner._run_agent(
+                model=ModelSpec.parse("openai/gpt-5.5"),
+                system_prompt="s",
+                user_prompt="u",
+                trace_headers={},
+                progress=None,
+            )
+        )
+        await fake_codex.stopping.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError) as raised:
+            await task
+        assert task.cancelled()
+        _assert_no_marker(marker, raised.value, caplog)
+        report = _report_text(private_report_dir, _error_record(caplog))
+        if report is not None:
+            assert marker in report
 
     async def test_cancellation_during_cleanup_of_an_sdk_error(self, fake_codex, tmp_path, private_report_dir, caplog):
         marker = MARKER

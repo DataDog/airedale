@@ -434,6 +434,41 @@ class TestCodexRunSpans:
         assert any("ls" in str(annotation) for annotation in llmobs.annotations)
         assert llmobs.tool_spans == ["shell"]
 
+    def test_client_cleanup_failure_keeps_transcript_on_spans(self, real_spans, llmobs, fake_codex, tmp_path):
+        import asyncio
+        from types import SimpleNamespace
+
+        from openai_codex.errors import CodexError
+
+        from airedale.harness.codex import CodexRunner
+
+        marker = "sk-CODEX-MARKER"
+        item = SimpleNamespace(
+            type="commandExecution",
+            id="cmd",
+            command="ls",
+            cwd="/w",
+            aggregated_output="ok",
+            exit_code=0,
+            status="completed",
+        )
+        fake_codex.handle.events = [
+            SimpleNamespace(method="item/completed", payload=SimpleNamespace(turn_id="turn-1", item=item)),
+            SimpleNamespace(
+                method="turn/completed", payload=SimpleNamespace(turn=SimpleNamespace(id="turn-1", status="completed"))
+            ),
+        ]
+        fake_codex.stop_error = CodexError(marker)
+        runner = CodexRunner(cwd=tmp_path, codex_factory=fake_codex.factory)
+        with pytest.raises(RuntimeError) as raised:
+            asyncio.run(runner.run(model=MODEL, system_prompt="S", user_prompt="Q", prompt_version="v", harness="h"))
+        assert str(raised.value).startswith("codex could not stop (CodexError at ")
+        assert marker not in repr(real_spans["agent"].get_tags())
+        assert real_spans["agent"].get_tag("error.message") == str(raised.value)
+        assert real_spans["llm"].get_tag("error.message") is None
+        assert any("ls" in str(annotation) for annotation in llmobs.annotations)
+        assert llmobs.tool_spans == ["shell"]
+
     async def test_cancellation_during_cleanup_leaves_no_raw_text_on_the_spans(self, real_spans, fake_codex, tmp_path):
         import asyncio
 

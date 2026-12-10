@@ -431,6 +431,7 @@ class CodexRunner(DecoratorSpanAgentRunner):
         caught: BaseException | None = None
         thread_id = None
         turn_id = None
+        stream_started = False
         step = "codex could not start"
         try:
             async with self._codex_factory(config) as codex:
@@ -460,6 +461,7 @@ class CodexRunner(DecoratorSpanAgentRunner):
                 )
                 turn_id = getattr(handle, "id", None)
                 step = "codex turn stream failed"
+                stream_started = True
                 await read_codex_turn(
                     handle, max_turns=self.max_turns, drain_seconds=INTERRUPT_DRAIN_SECONDS, outcome=result
                 )
@@ -467,37 +469,38 @@ class CodexRunner(DecoratorSpanAgentRunner):
         except BaseException as exc:
             caught = exc
 
+        error = None
         if caught is not None:
             chain = _exception_contexts(caught)
             failure = next((item for item in chain if isinstance(item, Exception)), None)
-            if failure is not None:
-                text = f"{step} ({exception_summary(failure)})"
-                clause = self._report_codex_failure(model, text, result, thread_id, turn_id, failure)
-            else:
-                clause = ""
+            text = f"{step} ({exception_summary(failure)})" if failure is not None else step
+            clause = self._report_codex_failure(
+                model, text, result, thread_id, turn_id, failure, include_probe_only=failure is not None
+            )
             if not isinstance(caught, Exception):
                 raise safe_error(caught, RuntimeError)
             task = asyncio.current_task()
             if task is not None and task.cancelling():
                 cancellation = next((item for item in chain if isinstance(item, asyncio.CancelledError)), None)
                 raise safe_error(cancellation or asyncio.CancelledError(), RuntimeError)
-            raise RuntimeError(f"{step} ({exception_summary(caught)}){clause}")
-
-        text = None
-        if result.cap_exceeded:
-            text = f"codex exceeded max_turns={self.max_turns}"
-        elif result.stream_error is not None:
-            text = f"codex turn stream failed ({exception_summary(result.stream_error)})"
-        elif result.status is None:
-            text = "turn completed event not received"
-        elif result.status == "failed":
-            text = "codex turn failed with status failed"
-        elif result.status == "interrupted":
-            text = "codex turn interrupted"
-        error = None
-        if text is not None:
-            clause = self._report_codex_failure(model, text, result, thread_id, turn_id, None)
             error = RuntimeError(text + clause)
+            if not stream_started:
+                raise error
+        else:
+            text = None
+            if result.cap_exceeded:
+                text = f"codex exceeded max_turns={self.max_turns}"
+            elif result.stream_error is not None:
+                text = f"codex turn stream failed ({exception_summary(result.stream_error)})"
+            elif result.status is None:
+                text = "turn completed event not received"
+            elif result.status == "failed":
+                text = "codex turn failed with status failed"
+            elif result.status == "interrupted":
+                text = "codex turn interrupted"
+            if text is not None:
+                clause = self._report_codex_failure(model, text, result, thread_id, turn_id, None)
+                error = RuntimeError(text + clause)
         answer = str(_codex_final_answer(result.items) or "Codex did not produce a final response.")
         usage = UsageMetrics.from_codex(result.usage)
         segments = _codex_output_segments(result.items)
@@ -512,6 +515,8 @@ class CodexRunner(DecoratorSpanAgentRunner):
         thread_id: str | None,
         turn_id: str | None,
         failure: Exception | None,
+        *,
+        include_probe_only: bool = True,
     ) -> str:
         turn_error = outcome.turn_error
         fields = [
@@ -524,7 +529,13 @@ class CodexRunner(DecoratorSpanAgentRunner):
             )
         ]
         fields = [(label, value) for label, value in fields if value is not None and value != ""]
-        if not (failure or outcome.stream_error or outcome.kept_errors or fields or self._mcp_probe_notes):
+        if not (
+            failure
+            or outcome.stream_error
+            or outcome.kept_errors
+            or fields
+            or (include_probe_only and self._mcp_probe_notes)
+        ):
             return ""
         path = self._write_codex_private_report(model, text, outcome, thread_id, turn_id, failure, fields)
         clause = f"; raw diagnostics in the private file {path}" if path else "; no private file was written"
