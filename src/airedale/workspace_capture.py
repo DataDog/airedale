@@ -34,6 +34,7 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Iterable, Mapping
 
 from airedale import nt_files as nt
+from airedale import nt_storage
 from airedale import workspace_reader as reader_module
 from airedale.agent_env import WINDOWS_REQUIRED_NAMES
 from airedale.config.experiment import (
@@ -996,7 +997,15 @@ class PrivateStorage:
 
 def prepare_private_storage(
     workspace: str | Path, cache_root: str | Path, *, hook: Callable[[], None] | None = None
-) -> PrivateStorage:
+) -> PrivateStorage | nt_storage.NtPrivateStorage:
+    if sys.platform == "win32":
+        xdg = os.environ.get("XDG_CACHE_HOME", "")
+        local = os.environ.get("LOCALAPPDATA", "")
+        base = xdg if os.path.isabs(xdg) else local if os.path.isabs(local) else str(Path.home() / "AppData" / "Local")
+        try:
+            return nt_storage.prepare(base, refused_storage_roots(workspace, cache_root), _inside, hook)
+        except (nt_storage.StorageError, nt.NtError, OSError) as exc:
+            raise CaptureError("unsafe_storage") from exc
     xdg = os.environ.get("XDG_CACHE_HOME", "")
     if os.path.isabs(xdg):
         base = xdg
@@ -1141,6 +1150,12 @@ _SNAPSHOT_KEYS = (
 
 
 def _private_write(fd: int, name: str, data: bytes) -> None:
+    if sys.platform == "win32":
+        try:
+            nt_storage.write_file(fd, name, data)
+        except (nt_storage.StorageError, nt.NtError, OSError) as exc:
+            raise CaptureError("unsafe_storage") from exc
+        return
     file_fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=fd)
     with os.fdopen(file_fd, "wb") as file:
         file.write(data)
@@ -1160,7 +1175,7 @@ class PrivateGitDirectory:
     def __init__(
         self,
         workspace: Path,
-        storage: PrivateStorage,
+        storage: PrivateStorage | nt_storage.NtPrivateStorage,
         executable: str,
         hook: Callable[[tuple[str, ...]], None] | None = None,
     ):
@@ -1252,6 +1267,9 @@ class PrivateGitDirectory:
                 raise CaptureError("git_unsafe") from None
 
     def _make_layout(self) -> None:
+        if sys.platform == "win32":
+            self._make_layout_windows()
+            return
         fd = self.storage.fd
         os.mkdir("git", 0o700, dir_fd=fd)
         os.mkdir("hooks", 0o700, dir_fd=fd)
@@ -1284,6 +1302,44 @@ class PrivateGitDirectory:
             os.close(git_fd)
         for name in ("global.gitconfig", "excludes", "attributes"):
             _private_write(fd, name, b"")
+
+    def _make_layout_windows(self) -> None:
+        fd = self.storage.fd
+        try:
+            git_fd = nt_storage.create_directory(fd, "git")
+            try:
+                hooks = nt_storage.create_directory(fd, "hooks")
+                nt.close_handle(hooks)
+                for name in ("objects", "refs"):
+                    child = nt_storage.create_directory(git_fd, name)
+                    nt.close_handle(child)
+                info = nt_storage.create_directory(git_fd, "info")
+                try:
+                    _private_write(info, "attributes", b"* -text -eol -crlf -working-tree-encoding -ident -filter\n")
+                finally:
+                    nt.close_handle(info)
+                _private_write(git_fd, "HEAD", b"ref: refs/heads/capture\n")
+                base = self.storage.path
+                self.snapshot.update(
+                    {
+                        "core.fsmonitor": "false",
+                        "core.hookspath": f"{base}/hooks",
+                        "core.excludesfile": f"{base}/excludes",
+                        "core.attributesfile": f"{base}/attributes",
+                        "core.splitindex": "false",
+                        "core.untrackedcache": "false",
+                        "core.longpaths": "true",
+                        "gc.auto": "0",
+                        "advice.addembeddedrepo": "false",
+                    }
+                )
+                _private_write(git_fd, "config", b"".join(_config_line(k, v) for k, v in self.snapshot.items()))
+            finally:
+                nt.close_handle(git_fd)
+            for name in ("global.gitconfig", "excludes", "attributes"):
+                _private_write(fd, name, b"")
+        except (nt_storage.StorageError, nt.NtError, OSError) as exc:
+            raise CaptureError("unsafe_storage") from exc
 
     async def _check_attributes(self) -> None:
         try:
@@ -1399,7 +1455,15 @@ async def consume_nul(child: ChildProtocol, accept: Callable[[bytes], None]) -> 
     return b""
 
 
-def _copy_private_index(storage: PrivateStorage) -> None:
+def _copy_private_index(storage: PrivateStorage | nt_storage.NtPrivateStorage) -> None:
+    if sys.platform == "win32":
+        if not isinstance(storage, nt_storage.NtPrivateStorage):
+            raise CaptureError("unsafe_storage")
+        try:
+            nt_storage.copy_index(storage)
+        except (nt_storage.StorageError, nt.NtError, ReaderError, OSError) as exc:
+            raise CaptureError("git_failed") from exc
+        return
     fd = storage.fd
     with contextlib.suppress(FileNotFoundError):
         os.unlink("capture.index", dir_fd=fd)
@@ -1594,8 +1658,10 @@ class GitCapture:
         except CaptureError as exc:
             self.error = exc.reason
             if os.name == "nt" and exc.reason == "git_unsafe" and self.private is not None:
-                with contextlib.suppress(OSError):
+                try:
                     self.private.close()
+                except (nt.NtError, nt_storage.StorageError, OSError):
+                    logger.warning("Workspace capture private storage could not be removed")
                 self.private = None
         except OSError:
             self.error = "baseline_failed"

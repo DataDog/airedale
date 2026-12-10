@@ -47,7 +47,7 @@ jobs:
         run: uv run pyright
 
       - name: Type check Windows NT reader
-        run: uv run pyright --pythonplatform Windows src/airedale/nt_files.py src/airedale/workspace_reader.py src/airedale/windows_job.py tests/support/windows_links.py tests/test_workspace_nt.py
+        run: uv run pyright --pythonplatform Windows src/airedale/nt_files.py src/airedale/nt_storage.py src/airedale/workspace_reader.py src/airedale/workspace_capture.py src/airedale/windows_job.py tests/support/windows_links.py tests/support/processes.py tests/support/fake_exe.py tests/test_workspace_nt.py
 
   test:
     name: test (py${{ matrix.python-version }})

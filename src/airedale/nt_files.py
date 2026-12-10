@@ -191,7 +191,7 @@ def private_security_descriptor_allowed(data: bytes, user: bytes) -> bool:
         if _read_sid(user, 0, len(user)) != user or len(data) < 20:
             return False
         revision, _, control, owner, _, _, dacl = struct.unpack_from("<BBHIIII", data)
-        if revision != 1 or control & 0x8004 != 0x8004 or owner < 20 or dacl < 20:
+        if revision != 1 or control & 0x9004 != 0x9004 or owner < 20 or dacl < 20:
             return False
         if _read_sid(data, owner, len(data)) != user or dacl + 8 > len(data):
             return False

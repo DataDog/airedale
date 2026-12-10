@@ -11,6 +11,7 @@ from types import SimpleNamespace
 import pytest
 
 from airedale import nt_files as nt
+from airedale import nt_storage
 from airedale import workspace_reader as reader
 
 
@@ -227,6 +228,46 @@ def test_variable_query_rejects_oversized_result():
         nt._variable_query(query)
 
 
+def test_private_delete_does_not_enter_reparse_point(monkeypatch):
+    calls = []
+    monkeypatch.setattr(nt_storage, "_open", lambda *args, **kwargs: 88)
+    monkeypatch.setattr(nt, "query_information", lambda *args, **kwargs: struct.pack("<II", 0x410, 0xA0000003))
+    monkeypatch.setattr(nt, "list_directory", lambda handle: pytest.fail("reparse point was entered"))
+    monkeypatch.setattr(nt, "delete_handle", lambda handle: calls.append(("delete", handle)))
+    monkeypatch.setattr(nt, "close_handle", lambda handle: calls.append(("close", handle)))
+    nt_storage._delete_entry(12, "link", 0x10)
+    assert calls == [("delete", 88), ("close", 88)]
+
+
+def test_private_delete_closes_handle_on_failure(monkeypatch):
+    calls = []
+    monkeypatch.setattr(nt_storage, "_open", lambda *args, **kwargs: 88)
+    monkeypatch.setattr(nt, "query_information", lambda *args, **kwargs: struct.pack("<II", 0x80, 0))
+
+    def fail(handle):
+        raise nt.NtError(0xC0000022)
+
+    monkeypatch.setattr(nt, "delete_handle", fail)
+    monkeypatch.setattr(nt, "close_handle", calls.append)
+    with pytest.raises(nt.NtError):
+        nt_storage._delete_entry(12, "file", 0x80)
+    assert calls == [88]
+
+
+def test_private_close_releases_parent_when_removal_fails(monkeypatch):
+    storage = nt_storage.NtPrivateStorage("path", 10, 11, "name")
+    closed = []
+
+    def fail(handle):
+        raise nt.NtError(0xC0000022)
+
+    monkeypatch.setattr(nt_storage, "_delete_children", fail)
+    monkeypatch.setattr(nt, "close_handle", closed.append)
+    with pytest.raises(nt.NtError):
+        storage.close()
+    assert closed == [11, 10]
+
+
 def test_security_descriptor_policy():
     user = b"\x01\x01\x00\x00\x00\x00\x00\x05" + struct.pack("<I", 1000)
     descriptor = nt.build_private_security_descriptor(user)
@@ -235,6 +276,9 @@ def test_security_descriptor_policy():
     assert not nt.private_security_descriptor_allowed(descriptor[:-1], user)
     wrong_owner = nt.build_private_security_descriptor(user[:-4] + struct.pack("<I", 1001))
     assert not nt.private_security_descriptor_allowed(wrong_owner, user)
+    unprotected = bytearray(descriptor)
+    struct.pack_into("<H", unprotected, 2, 0x8004)
+    assert not nt.private_security_descriptor_allowed(bytes(unprotected), user)
     null_dacl = bytearray(descriptor)
     struct.pack_into("<I", null_dacl, 16, 0)
     assert not nt.private_security_descriptor_allowed(bytes(null_dacl), user)

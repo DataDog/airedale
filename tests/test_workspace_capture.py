@@ -25,6 +25,9 @@ import zlib
 from typing import cast
 
 import pytest
+from support.fake_exe import fake_exe
+from support.processes import assert_reaped
+from support.windows_links import make_symlink
 
 from airedale import workspace_capture as capture
 from airedale.config.experiment import WorkdirCaptureConfig
@@ -74,6 +77,12 @@ def locations(tmp_path, monkeypatch):
     monkeypatch.setattr(capture.tempfile, "tempdir", str(tmp))
     monkeypatch.setattr(capture, "refused_storage_roots", lambda *_: tuple(map(str, (tmp, workspace, clone))))
     return tmp_path, workspace, clone, cache, tmp
+
+
+def test_fake_executable(tmp_path):
+    executable = fake_exe(tmp_path / "fake", "print('fake')\n")
+    result = subprocess.run([str(executable)], check=True, capture_output=True, text=True)
+    assert result.stdout.strip() == "fake"
 
 
 class TestWindowsChildStop:
@@ -681,7 +690,6 @@ def git_repository(locations, real_git):
     return workspace, git
 
 
-@pytest.mark.skipif(os.name == "nt", reason="POSIX process groups required")
 class TestPrivateGitDirectory:
     async def test_snapshot_keys_only(self, locations, git_repository):
         _, workspace, clone, _, _ = locations
@@ -695,6 +703,7 @@ class TestPrivateGitDirectory:
                 "core.attributesfile",
                 "core.splitindex",
                 "core.untrackedcache",
+                "core.longpaths",
                 "gc.auto",
                 "advice.addembeddedrepo",
             }
@@ -726,7 +735,9 @@ class TestPrivateGitDirectory:
         finally:
             private.close()
 
-    async def test_private_attributes_neutralize_conversions(self, locations, git_repository):
+    async def test_private_attributes_neutralize_conversions(self, locations, git_repository, monkeypatch):
+        if os.name == "nt":
+            monkeypatch.setattr(capture, "capture_supported", lambda: True)
         _, workspace, clone, _, _ = locations
         _, git = git_repository
         git("config", "core.autocrlf", "true")
@@ -751,7 +762,8 @@ class TestPrivateGitDirectory:
             assert recorder.error is None and recorder.private is not None
             private = recorder.private
             info = capture.Path(private.storage.path) / "git" / "info"
-            assert stat.S_IMODE(info.stat().st_mode) == 0o700
+            if os.name != "nt":
+                assert stat.S_IMODE(info.stat().st_mode) == 0o700
             assert (info / "attributes").read_bytes() == b"* -text -eol -crlf -working-tree-encoding -ident -filter\n"
             for name, data in files.items():
                 attrs = await private.command(("check-attr", "-z", *capture._CONVERSION_ATTRIBUTES, "--", name))
@@ -765,7 +777,9 @@ class TestPrivateGitDirectory:
         finally:
             recorder.close()
 
-    async def test_objects_are_written_only_to_private_storage(self, locations, git_repository, real_git):
+    async def test_objects_are_written_only_to_private_storage(self, locations, git_repository, real_git, monkeypatch):
+        if os.name == "nt":
+            monkeypatch.setattr(capture, "capture_supported", lambda: True)
         _, workspace, clone, _, _ = locations
         _, git = git_repository
         data = b"private baseline object\n"
@@ -786,6 +800,7 @@ class TestPrivateGitDirectory:
         finally:
             recorder.close()
 
+    @pytest.mark.skipif(os.name == "nt", reason="POSIX only: colon in file name; Windows: invalid file name")
     async def test_alternate_object_path_with_separator(self, locations, git_repository):
         _, workspace, clone, _, _ = locations
         private = await capture.PrivateGitDirectory.create(workspace, clone)
@@ -808,13 +823,20 @@ class TestPrivateGitDirectory:
         saved = objects.with_name("saved-objects")
         try:
             objects.rename(saved)
-            objects.symlink_to(saved, target_is_directory=True)
+            if os.name == "nt":
+                make_symlink(objects, saved, directory=True)
+            else:
+                objects.symlink_to(saved, target_is_directory=True)
             commands.clear()
             with pytest.raises(capture.CaptureError, match="git_failed"):
                 await private.command(("ls-files", "-z"))
             assert not commands
         finally:
-            objects.unlink(missing_ok=True)
+            if os.name == "nt":
+                if objects.exists() or objects.is_symlink():
+                    os.rmdir(objects)
+            else:
+                objects.unlink(missing_ok=True)
             saved.rename(objects)
             private.close()
 
@@ -822,13 +844,16 @@ class TestPrivateGitDirectory:
         _, workspace, clone, _, _ = locations
         commands = []
         private = await capture.PrivateGitDirectory.create(workspace, clone, hook=commands.append)
+        objects = capture.Path(private.objects)
+        saved = objects.with_name("saved-objects")
         try:
             commands.clear()
-            shutil.rmtree(private.objects)
+            objects.rename(saved)
             with pytest.raises(capture.CaptureError, match="git_failed"):
                 await private.command(("ls-files", "-z"))
             assert not commands
         finally:
+            saved.rename(objects)
             private.close()
 
     async def test_no_template_hooks(self, locations, git_repository, monkeypatch):
@@ -2849,7 +2874,6 @@ class TestFill:
         assert fill.output["reason"] == "changed_during_capture"
 
 
-@pytest.mark.skipif(os.name == "nt", reason="POSIX process groups required")
 class TestPatchWorker:
     async def test_worker_matches_in_process(self, tmp_path):
         from airedale.patch_worker import build_patch
@@ -2891,8 +2915,7 @@ class TestPatchWorker:
             assert time.monotonic() - start < 3
             assert worker.transport is None
             assert worker.last_pid is not None
-            with pytest.raises(ChildProcessError):
-                os.waitpid(worker.last_pid, os.WNOHANG)
+            assert_reaped(worker.last_pid)
             assert (await worker.request(b"a", b"b", "f", 1000, asyncio.get_running_loop().time() + 5))[0] == "patch"
         finally:
             await worker.close()
@@ -2910,8 +2933,7 @@ class TestPatchWorker:
             )
             assert time.monotonic() - start < 1.0
             assert worker.last_pid is not None
-            with pytest.raises(ChildProcessError):
-                os.waitpid(worker.last_pid, os.WNOHANG)
+            assert_reaped(worker.last_pid)
         finally:
             await worker.close()
 
@@ -2938,8 +2960,7 @@ class TestPatchWorker:
             assert "did not stop" not in caplog.text
             assert protocols[0] is not None and protocols[0].eof and not protocols[0].buffer
             assert worker.last_pid is not None
-            with pytest.raises(ChildProcessError):
-                os.waitpid(worker.last_pid, os.WNOHANG)
+            assert_reaped(worker.last_pid)
         finally:
             await worker.close()
 
@@ -2966,8 +2987,7 @@ class TestPatchWorker:
             with pytest.raises(asyncio.CancelledError):
                 await task
             assert ticks >= 15 and worker.transport is None and worker.last_pid is not None
-            with pytest.raises(ChildProcessError):
-                os.waitpid(worker.last_pid, os.WNOHANG)
+            assert_reaped(worker.last_pid)
         finally:
             stop.set()
             await sibling
@@ -3001,8 +3021,7 @@ class TestPatchWorker:
         try:
             assert await worker.request(old, "".join(lines).encode(), "f", 1000000, 60.0) == ("timeout", None)
             assert clock[0] == 59.5 and worker.transport is None and worker.last_pid is not None
-            with pytest.raises(ChildProcessError):
-                os.waitpid(worker.last_pid, os.WNOHANG)
+            assert_reaped(worker.last_pid)
         finally:
             await worker.close()
 
@@ -3023,8 +3042,7 @@ class TestPatchWorker:
         with pytest.raises(capture.CaptureError, match="internal_error"):
             await worker.request(b"a", b"b", "f", 1000, asyncio.get_running_loop().time() + 5)
         assert worker.transport is None and worker.last_pid is not None
-        with pytest.raises(ChildProcessError):
-            os.waitpid(worker.last_pid, os.WNOHANG)
+        assert_reaped(worker.last_pid)
 
     async def test_worker_isolation(self, tmp_path, monkeypatch):
         loop = asyncio.get_running_loop()
@@ -3041,7 +3059,10 @@ class TestPatchWorker:
             await worker.request(b"a", b"b", "f", 1000, loop.time() + 5)
             factory, args, kwargs = seen[0]
             assert factory is capture.ChildProtocol and args[0] == sys.executable and args[1] == "-I"
-            assert kwargs["env"] == {} and kwargs["cwd"] == str(tmp_path)
+            assert kwargs["env"] == capture.patch_worker_environment(os.environ, windows=os.name == "nt")
+            assert kwargs["cwd"] == str(tmp_path)
+            if os.name == "nt":
+                assert "SYSTEMROOT" in kwargs["env"]
             assert kwargs["stderr"] == asyncio.subprocess.DEVNULL and kwargs["start_new_session"] is True
         finally:
             await worker.close()
@@ -3090,8 +3111,7 @@ class TestPatchWorker:
                 await task
             assert worker.transport is None and worker.protocol is None and transport.is_closing()
             assert protocol.exited.done() and not protocol.exited.cancelled()
-            with pytest.raises(ChildProcessError):
-                os.waitpid(pid, os.WNOHANG)
+            assert_reaped(pid)
         finally:
             if not task.done():
                 task.cancel()
@@ -3110,8 +3130,7 @@ class TestPatchWorker:
         try:
             await worker.close()
             assert worker.transport is None and protocol.exited.done() and not protocol.exited.cancelled()
-            with pytest.raises(ChildProcessError):
-                os.waitpid(pid, os.WNOHANG)
+            assert_reaped(pid)
         finally:
             await worker.stop()
 
@@ -3122,9 +3141,9 @@ class TestPatchWorker:
         assert pid is not None
         await worker.close()
         assert worker.transport is None
-        with pytest.raises(ChildProcessError):
-            os.waitpid(pid, os.WNOHANG)
+        assert_reaped(pid)
 
+    @pytest.mark.skipif(os.name == "nt", reason="POSIX only: process groups; Windows: test_stop_child_order_windows")
     @pytest.mark.parametrize("returncode", [None, 0])
     async def test_stop_child_order(self, monkeypatch, returncode):
         events = []
@@ -3166,6 +3185,7 @@ class TestPatchWorker:
             ["stdin", "kill", "drain", "exit", "close"] if returncode is None else ["stdin", "drain", "exit", "close"]
         )
 
+    @pytest.mark.skipif(os.name == "nt", reason="POSIX only: process groups; Windows: test_stop_child_order_windows")
     async def test_stop_child_signal_permission_error_still_drains(self, monkeypatch, caplog):
         events = []
 
@@ -3215,20 +3235,24 @@ class TestPatchWorker:
         with pytest.raises(capture.CaptureError, match="internal_error"):
             await worker.request(b"a", b"b", "f", 1000, asyncio.get_running_loop().time() + 5)
         assert worker.transport is None and worker.last_pid is not None
-        with pytest.raises(ChildProcessError):
-            os.waitpid(worker.last_pid, os.WNOHANG)
+        assert_reaped(worker.last_pid)
 
 
-@pytest.mark.skipif(os.name == "nt", reason="POSIX descriptor operations required")
 class TestCopyGuardRules:
     def test_unreadable_operator_file_guard_incomplete(self, tmp_path, monkeypatch):
         def fail(*args, **kwargs):
+            if os.name == "nt":
+                raise capture.nt.NtError(0xC0000022)
             raise PermissionError("refused")
 
-        monkeypatch.setattr(capture.os, "open", fail)
+        if os.name == "nt":
+            monkeypatch.setattr(capture.nt, "open_handle", fail)
+        else:
+            monkeypatch.setattr(capture.os, "open", fail)
         with pytest.raises(capture.CaptureError, match="guard_incomplete"):
             capture.operator_fingerprint(tmp_path / "auth.json")
 
+    @pytest.mark.skipif(os.name == "nt", reason="POSIX only: FIFO; Windows: test_operator_link_to_directory")
     def test_operator_fifo_refused_without_blocking(self, tmp_path):
         path = tmp_path / "auth.json"
         os.mkfifo(path)
@@ -3237,7 +3261,10 @@ class TestCopyGuardRules:
 
     def test_dangling_operator_link_guard_incomplete(self, tmp_path):
         path = tmp_path / "auth.json"
-        path.symlink_to("missing")
+        if os.name == "nt":
+            make_symlink(path, tmp_path / "missing")
+        else:
+            path.symlink_to("missing")
         with pytest.raises(capture.CaptureError, match="guard_incomplete"):
             capture.operator_fingerprint(path)
 
@@ -3253,7 +3280,10 @@ class TestCopyGuardRules:
         home.mkdir()
         auth = home / "auth.json"
         if kind == "link":
-            auth.symlink_to(tmp_path / "target")
+            if os.name == "nt":
+                make_symlink(auth, tmp_path / "target")
+            else:
+                auth.symlink_to(tmp_path / "target")
         else:
             auth.write_bytes(b"x" * (capture.FINGERPRINT_LIMIT + 1 if kind == "large" else 1))
         reader = WorkspaceReader(tmp_path)
@@ -3315,11 +3345,15 @@ class TestCopyGuardRules:
         root = tmp_path / "workspace"
         root.mkdir()
         (root / "d").mkdir()
-        (root / "alias").symlink_to(root / "d", target_is_directory=True)
         source = tmp_path / "auth.json"
         source.write_bytes(b"synthetic credential")
         source_alias = tmp_path / "source-alias"
-        source_alias.symlink_to(source)
+        if os.name == "nt":
+            make_symlink(root / "alias", root / "d", directory=True)
+            make_symlink(source_alias, source)
+        else:
+            (root / "alias").symlink_to(root / "d", target_is_directory=True)
+            source_alias.symlink_to(source)
         fp = capture.operator_fingerprint(source)
         assert fp is not None
         WorkspaceManager(config_dir=tmp_path)._apply_write(
@@ -3345,7 +3379,10 @@ class TestCopyGuardRules:
             reader.close()
 
     def test_dangling_write_target_guard_incomplete(self, tmp_path):
-        (tmp_path / "target").symlink_to("missing")
+        if os.name == "nt":
+            make_symlink(tmp_path / "target", tmp_path / "missing")
+        else:
+            (tmp_path / "target").symlink_to("missing")
         reader = WorkspaceReader(tmp_path)
         try:
             with pytest.raises(capture.CaptureError, match="guard_incomplete"):
@@ -3357,13 +3394,21 @@ class TestCopyGuardRules:
     def test_unsafe_replaced_write_target_guard_incomplete(self, tmp_path, kind):
         if kind == "directory-link":
             (tmp_path / "dir").mkdir()
-            (tmp_path / "target").symlink_to("dir", target_is_directory=True)
+            if os.name == "nt":
+                make_symlink(tmp_path / "target", tmp_path / "dir", directory=True)
+            else:
+                (tmp_path / "target").symlink_to("dir", target_is_directory=True)
             path = "target"
         elif kind == "file-link-parent":
             (tmp_path / "file").write_text("x")
-            (tmp_path / "target").symlink_to("file")
+            if os.name == "nt":
+                make_symlink(tmp_path / "target", tmp_path / "file")
+            else:
+                (tmp_path / "target").symlink_to("file")
             path = "target/child"
         else:
+            if os.name == "nt":
+                pytest.skip("POSIX only: FIFO; Windows: test_offline_file_is_other")
             os.mkfifo(tmp_path / "target")
             path = "target/child" if kind == "fifo-parent" else "target"
         reader = WorkspaceReader(tmp_path)
@@ -3383,7 +3428,7 @@ class TestCopyGuardRules:
             def fail(*args, **kwargs):
                 raise capture.ReaderError("changed_during_capture")
 
-            monkeypatch.setattr(reader, "_open", fail)
+            monkeypatch.setattr(reader, "_open_checked" if os.name == "nt" else "_open", fail)
             with pytest.raises(capture.CaptureError, match="guard_incomplete"):
                 capture.CopyGuard(set(), set()).remember_write_target(reader, tmp_path, path)
         finally:
@@ -3450,8 +3495,8 @@ class TestCopyGuardRules:
             reader.close()
 
 
-@pytest.mark.skipif(os.name == "nt", reason="POSIX descriptor operations required")
 class TestStorageLocation:
+    @pytest.mark.skipif(os.name == "nt", reason="Windows capture remains disabled until the next step")
     async def test_git_mode_unsafe_storage_no_git_command(self, locations, git_repository, unsafe_storage):
         _, workspace, clone, _, _ = locations
         commands = []
@@ -3473,7 +3518,9 @@ class TestStorageLocation:
 
     def test_home_in_temp_refused(self, tmp_path, monkeypatch, unsafe_storage):
         monkeypatch.delenv("XDG_CACHE_HOME", raising=False)
+        monkeypatch.delenv("LOCALAPPDATA", raising=False)
         monkeypatch.setenv("HOME", str(tmp_path / "home"))
+        monkeypatch.setenv("USERPROFILE", str(tmp_path / "home"))
         with pytest.raises(capture.CaptureError, match="unsafe_storage"):
             capture.prepare_private_storage(tmp_path / "workspace", tmp_path / "clone")
         assert not (tmp_path / "home").exists()
@@ -3482,7 +3529,10 @@ class TestStorageLocation:
         target = tmp_path / "target"
         target.mkdir()
         alias = tmp_path / "alias"
-        alias.symlink_to(target, target_is_directory=True)
+        if os.name == "nt":
+            make_symlink(alias, target, directory=True)
+        else:
+            alias.symlink_to(target, target_is_directory=True)
         monkeypatch.setenv("XDG_CACHE_HOME", str(alias))
         with pytest.raises(capture.CaptureError, match="unsafe_storage"):
             capture.prepare_private_storage(tmp_path / "workspace", tmp_path / "clone")
@@ -3502,7 +3552,7 @@ class TestStorageLocation:
         _, workspace, clone, cache, _ = locations
         storage = capture.prepare_private_storage(workspace, clone)
         path = storage.path
-        assert path.startswith(str(cache / "airedale") + "/")
+        assert path.startswith(str(cache / "airedale") + os.sep)
         assert os.path.isdir(path)
         storage.close()
         assert not os.path.exists(path)
@@ -3513,7 +3563,10 @@ class TestStorageLocation:
         storage = capture.prepare_private_storage(workspace, clone)
         storage.close()
         (cache / "airedale").rmdir()
-        (cache / "airedale").symlink_to(tmp, target_is_directory=True)
+        if os.name == "nt":
+            make_symlink(cache / "airedale", tmp, directory=True)
+        else:
+            (cache / "airedale").symlink_to(tmp, target_is_directory=True)
         with pytest.raises(capture.CaptureError, match="unsafe_storage"):
             capture.prepare_private_storage(workspace, clone)
         assert not list(tmp.iterdir())
@@ -3524,18 +3577,25 @@ class TestStorageLocation:
         if exists:
             cache.mkdir()
         alias = tmp / "alias"
-        alias.symlink_to(cache, target_is_directory=True)
+        if os.name == "nt":
+            make_symlink(alias, cache, directory=True)
+        else:
+            alias.symlink_to(cache, target_is_directory=True)
         target = tmp / "target"
         target.mkdir()
         monkeypatch.setenv("XDG_CACHE_HOME", str(alias))
 
         def swap():
-            alias.unlink()
-            alias.symlink_to(target, target_is_directory=True)
+            if os.name == "nt":
+                os.rmdir(alias)
+                make_symlink(alias, target, directory=True)
+            else:
+                alias.unlink()
+                alias.symlink_to(target, target_is_directory=True)
 
         storage = capture.prepare_private_storage(workspace, clone, hook=swap)
         try:
-            assert storage.path.startswith(str(cache / "airedale") + "/")
+            assert storage.path.startswith(str(cache / "airedale") + os.sep)
             assert not list(target.iterdir())
         finally:
             storage.close()
@@ -3543,11 +3603,14 @@ class TestStorageLocation:
     def test_alias_base_uses_canonical_paths(self, locations, monkeypatch):
         _, workspace, clone, cache, tmp = locations
         alias = tmp / "alias"
-        alias.symlink_to(cache, target_is_directory=True)
+        if os.name == "nt":
+            make_symlink(alias, cache, directory=True)
+        else:
+            alias.symlink_to(cache, target_is_directory=True)
         monkeypatch.setenv("XDG_CACHE_HOME", str(alias))
         storage = capture.prepare_private_storage(workspace, clone)
         try:
-            assert storage.path.startswith(str(cache) + "/")
+            assert storage.path.startswith(str(cache) + os.sep)
         finally:
             storage.close()
 
@@ -3561,12 +3624,16 @@ class TestStorageLocation:
 
         def swap():
             parent.rmdir()
-            parent.symlink_to(target, target_is_directory=True)
+            if os.name == "nt":
+                make_symlink(parent, target, directory=True)
+            else:
+                parent.symlink_to(target, target_is_directory=True)
 
         with pytest.raises(capture.CaptureError, match="unsafe_storage"):
             capture.prepare_private_storage(workspace, clone, hook=swap)
         assert not list(target.iterdir())
 
+    @pytest.mark.skipif(os.name == "nt", reason="POSIX only: mode bits; Windows: test_private_storage_refusals")
     def test_airedale_child_bad_mode_refused(self, locations):
         _, workspace, clone, cache, _ = locations
         cache.mkdir()
@@ -3575,6 +3642,7 @@ class TestStorageLocation:
         with pytest.raises(capture.CaptureError, match="unsafe_storage"):
             capture.prepare_private_storage(workspace, clone)
 
+    @pytest.mark.skipif(os.name == "nt", reason="POSIX only: UID; Windows: test_private_storage_acl")
     def test_airedale_child_other_owner_refused(self, locations, monkeypatch):
         _, workspace, clone, _, _ = locations
         monkeypatch.setattr(capture.os, "getuid", lambda: -1)
