@@ -976,6 +976,10 @@ def _parse_task(task_id: str, config: dict[str, Any], defaults: dict[str, Any]) 
     )
     if not config.get("criteria") and not evaluators:
         raise ConfigError(f"Task '{task_id}' must have at least one criterion")
+    if evaluators and "criteria" in config:
+        criteria = config["criteria"]
+        if not isinstance(criteria, list) or any(not isinstance(value, str) for value in criteria):
+            raise ConfigError(f"Task '{task_id}' criteria must be a list of strings")
 
     return TaskConfig(
         id=task_id,

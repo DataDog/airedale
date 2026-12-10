@@ -35,6 +35,14 @@ def write_experiment_toml(tmp_path: Path) -> Path:
     return p
 
 
+def test_invalid_criteria_with_evaluator_exits_config_error(tmp_path, capsys):
+    config = write_experiment_toml(tmp_path)
+    content = config.read_text().replace('criteria = ["Defines X correctly"]', "criteria = false")
+    config.write_text(content + '\nevaluators = [{type = "regex", pattern = "ok"}]\n')
+    assert main([str(config), "--dry-run"]) == 2
+    assert "criteria must be a list of strings" in capsys.readouterr().err
+
+
 @pytest.mark.parametrize("two_labels", [False, True])
 @pytest.mark.parametrize("fail", [False, True])
 def test_cli_deterministic_gate(tmp_path, monkeypatch, capsys, ddtrace_experiment, two_labels, fail):

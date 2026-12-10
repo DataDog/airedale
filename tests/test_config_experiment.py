@@ -1321,6 +1321,13 @@ class TestTaskEvaluators:
             load_experiment(write_toml(tmp_path, content))
         assert str(exc.value) == "Task 'task1' must have at least one criterion"
 
+    @pytest.mark.parametrize("criteria", ["false", "1", '"text"', "[1]"])
+    def test_invalid_criteria_with_evaluator(self, tmp_path, criteria):
+        content = MINIMAL.replace('criteria = ["Defines X correctly"]', f"criteria = {criteria}")
+        content += '\nevaluators = [{type = "regex", pattern = "x"}]\n'
+        with pytest.raises(ConfigError, match="criteria must be a list of strings"):
+            load_experiment(write_toml(tmp_path, content))
+
     def test_criteria_free_with_regex(self, tmp_path):
         content = MINIMAL.replace(
             'criteria = ["Defines X correctly"]', 'evaluators = [{type = "regex", pattern = "ok"}]'
