@@ -360,7 +360,9 @@ def ddtrace_experiment(monkeypatch, caplog) -> FakeExperimentService:
 
         @staticmethod
         def async_experiment(*, evaluators: Any, **kwargs: Any) -> Experiment:
-            service.experiment_kwargs = {**kwargs, "evaluators": evaluators}
+            from copy import deepcopy
+
+            service.experiment_kwargs = {**deepcopy(kwargs), "evaluators": evaluators}
             selected = evaluators if service.use_cell_evaluators else service.evaluators
             return RetryingExperiment(**kwargs, evaluators=selected, _llmobs_instance=service)
 

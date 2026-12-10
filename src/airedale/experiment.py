@@ -45,7 +45,7 @@ from airedale.mcp import McpServerSpec, managed_servers
 from airedale.observability import enable_llmobs
 from airedale.progress import ProgressReporter
 from airedale.safe_log import exception_summary, safe_error
-from airedale.scoring import RubricEvaluator
+from airedale.scoring import RubricEvaluator, build_evaluator
 from airedale.scoring.decisions import DECISIONS_MODEL, DecisionsRubricEvaluator
 from airedale.summary import ExperimentSummary, print_summary
 from airedale.types import ModelSpec, slugify
@@ -118,6 +118,8 @@ class ExperimentRunSummary:
     run_attempts: int = 0
     timeouts: int = 0
     timeout_seconds: float | None = None
+    scored_labels: tuple[str, ...] | None = None
+    report_only_labels: tuple[str, ...] = ()
 
 
 CELL_CLEANUP_GRACE_SECONDS = 30.0
@@ -559,17 +561,27 @@ async def _run_cell(
 
     experiment_task.__name__ = "dd_ai_devx_eval_task"
 
-    experiment = LLMObs.async_experiment(
-        name=experiment_name,
-        task=experiment_task,
-        dataset=dataset_module.dataset_for_task(dataset, task),
-        evaluators=[
+    judge_label = "decisions_rubric_score" if config.judge_type == "decisions" else "rubric_score"
+    evaluators = []
+    if task.criteria:
+        evaluators.append(
             DecisionsRubricEvaluator(
                 threshold=0.5 if config.decisions_threshold is None else config.decisions_threshold, gateway=gateway
             )
             if config.judge_type == "decisions"
             else RubricEvaluator(judge_model=judge_model, gateway=gateway)
-        ],
+        )
+    evaluators.extend(build_evaluator(entry) for entry in task.evaluators)
+    scored_labels = ((judge_label,) if task.criteria else ()) + tuple(
+        entry.name for entry in task.evaluators if not entry.report_only
+    )
+    report_only_labels = tuple(entry.name for entry in task.evaluators if entry.report_only)
+
+    experiment = LLMObs.async_experiment(
+        name=experiment_name,
+        task=experiment_task,
+        dataset=dataset_module.dataset_for_task(dataset, task),
+        evaluators=evaluators,
         project_name=config.project,
         description=f"{scenario.name} / {model.label} / {task.id}",
         tags={
@@ -578,8 +590,14 @@ async def _run_cell(
             "prompt_version": scenario.name,
             "model_name": model.label,
             "task_slug": task.id,
-            "judge_model": "gpt-6-luna" if config.judge_type == "decisions" else judge_model,
-            **({"judge_type": "decisions"} if config.judge_type == "decisions" else {}),
+            **(
+                {
+                    "judge_model": "gpt-6-luna" if config.judge_type == "decisions" else judge_model,
+                    **({"judge_type": "decisions"} if config.judge_type == "decisions" else {}),
+                }
+                if task.criteria
+                else {}
+            ),
         },
         config={
             "model_name": model.label,
@@ -587,17 +605,24 @@ async def _run_cell(
             "harness": scenario.harness,
             "prompt_version": scenario.name,
             "task": task.id,
-            "judge_model": "gpt-6-luna" if config.judge_type == "decisions" else judge_model,
             **(
                 {
-                    "judge_type": "decisions",
-                    "decisions_threshold": config.decisions_threshold
-                    if config.decisions_threshold is not None
-                    else 0.5,
+                    "judge_model": "gpt-6-luna" if config.judge_type == "decisions" else judge_model,
+                    **(
+                        {
+                            "judge_type": "decisions",
+                            "decisions_threshold": config.decisions_threshold
+                            if config.decisions_threshold is not None
+                            else 0.5,
+                        }
+                        if config.judge_type == "decisions"
+                        else {}
+                    ),
                 }
-                if config.judge_type == "decisions"
+                if task.criteria
                 else {}
             ),
+            **({"evaluators": [entry.to_safe_dict() for entry in task.evaluators]} if task.evaluators else {}),
             "mcp_servers": [server.to_safe_dict() for server in cell_mcp_servers],
             "agent_env": {
                 "allow": list(scenario.env.allow),
@@ -626,6 +651,8 @@ async def _run_cell(
         run_attempts=stats.run_attempts,
         timeouts=stats.timeouts,
         timeout_seconds=timeout_seconds,
+        scored_labels=scored_labels,
+        report_only_labels=report_only_labels,
     )
 
 
