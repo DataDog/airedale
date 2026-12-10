@@ -28,7 +28,7 @@ import pytest
 
 from airedale import workspace_capture as capture
 from airedale.config.experiment import WorkdirCaptureConfig
-from airedale.workspace_reader import WorkspaceReader
+from airedale.workspace_reader import ReaderError, WorkspaceReader
 
 _REAL_REFUSED_STORAGE_ROOTS = capture.refused_storage_roots
 _REAL_TEMPDIR = tempfile.tempdir
@@ -74,6 +74,112 @@ def locations(tmp_path, monkeypatch):
     monkeypatch.setattr(capture.tempfile, "tempdir", str(tmp))
     monkeypatch.setattr(capture, "refused_storage_roots", lambda *_: tuple(map(str, (tmp, workspace, clone))))
     return tmp_path, workspace, clone, cache, tmp
+
+
+class TestWindowsChildStop:
+    async def test_taskkill_timeout_uses_transport_kill(self, monkeypatch):
+        class Process:
+            def __init__(self):
+                self.stopped = asyncio.Event()
+                self.killed = False
+
+            async def wait(self):
+                await self.stopped.wait()
+
+            def kill(self):
+                self.killed = True
+                self.stopped.set()
+
+        class Transport:
+            def __init__(self):
+                self.killed = False
+
+            def get_pid(self):
+                return 123
+
+            def get_returncode(self):
+                return None
+
+            def kill(self):
+                self.killed = True
+
+        process = Process()
+        transport = Transport()
+        calls = []
+
+        async def spawn(*args, **kwargs):
+            calls.append(args)
+            return process
+
+        monkeypatch.setenv("SYSTEMROOT", "windows")
+        monkeypatch.setattr(capture, "CHILD_STOP_LIMIT_SECONDS", 0.01)
+        monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+        await capture._stop_windows_child(cast("asyncio.SubprocessTransport", transport), None)
+        assert calls == [(os.path.join("windows", "System32", "taskkill.exe"), "/PID", "123", "/T", "/F")]
+        assert process.killed and transport.killed
+
+
+class TestPatchWorkerEnvironment:
+    def test_windows_environment_keeps_required_names(self):
+        environ = {"SYSTEMROOT": "C:\\Windows", "windir": "C:\\Windows", "SECRET": "secret"}
+        assert capture.patch_worker_environment(environ, windows=True) == {
+            "SYSTEMROOT": "C:\\Windows",
+            "windir": "C:\\Windows",
+        }
+        assert capture.patch_worker_environment(environ, windows=False) == {}
+
+
+def test_inside_handles_different_drives(tmp_path, monkeypatch):
+    def different_drives(paths):
+        raise ValueError("different drives")
+
+    monkeypatch.setattr(capture.os.path, "commonpath", different_drives)
+    assert not capture._inside(str(tmp_path / "one"), (str(tmp_path / "two"),))
+
+
+class TestBaselineProvenance:
+    def test_provenance_check_rules(self):
+        class FakeReader:
+            def __init__(self):
+                self.calls = []
+                self.result: str | Exception = "a" * 40
+
+            def git_blob_id(self, parts, algorithm):
+                self.calls.append((parts, algorithm))
+                if isinstance(self.result, Exception):
+                    raise self.result
+                return self.result
+
+        reader = FakeReader()
+
+        def check(records):
+            capture.check_baseline_provenance(cast("WorkspaceReader", reader), records)
+
+        def make(status, mode, oid="a" * 40):
+            return capture.GitRecord("dir/file", "dir/file", status, mode, oid)
+
+        check([make("A", "100644"), make("M", "100644"), make("T", "100755")])
+        assert reader.calls == [(("dir", "file"), "sha1")] * 3
+        reader.calls.clear()
+        check([make("A", "120000"), make("M", "160000"), make("D", "000000")])
+        assert not reader.calls
+        reader.result = "b" * 64
+        check([make("A", "100644", "b" * 64)])
+        assert reader.calls == [(("dir", "file"), "sha256")]
+        reader.result = "different"
+        with pytest.raises(capture.CaptureError, match="git_unsafe"):
+            check([make("M", "100644")])
+        for failure in (
+            ReaderError("changed_during_capture"),
+            ReaderError("unreadable"),
+            ReaderError("unsafe_platform"),
+            FileNotFoundError(),
+        ):
+            reader.result = failure
+            with pytest.raises(capture.CaptureError, match="git_unsafe"):
+                check([make("A", "100644")])
+        with pytest.raises(capture.CaptureError, match="git_unsafe"):
+            check([capture.GitRecord("../file", "../file", "A", "100644", "a" * 40)])
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX descriptor operations required")
@@ -742,6 +848,21 @@ class TestPrivateGitDirectory:
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX process groups required")
 class TestGitBaseline:
+    async def test_baseline_provenance_with_real_git(self, locations, git_repository):
+        _, workspace, clone, _, _ = locations
+        (workspace / "file").write_bytes(b"modified")
+        (workspace / "added").write_bytes(b"added")
+        recorder = capture.GitCapture(workspace, clone, WorkdirCaptureConfig(), capture.CopyGuard(set(), set()), ())
+        try:
+            await recorder.baseline()
+            assert recorder.error is None
+            await recorder._check_baseline_provenance()
+            (workspace / "added").write_bytes(b"replaced")
+            with pytest.raises(capture.CaptureError, match="git_unsafe"):
+                await recorder._check_baseline_provenance()
+        finally:
+            recorder.close()
+
     async def test_close_releases_descriptors_when_private_removal_fails(self, locations, git_repository, monkeypatch):
         _, workspace, clone, _, _ = locations
         recorder = capture.GitCapture(workspace, clone, WorkdirCaptureConfig(), capture.CopyGuard(set(), set()), ())

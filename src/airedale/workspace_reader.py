@@ -302,6 +302,44 @@ class WorkspaceReader:
         finally:
             parent.close()
 
+    def git_blob_id(self, parts: tuple[str, ...], algorithm: str) -> str:
+        if not parts or algorithm not in ("sha1", "sha256"):
+            raise ReaderError("changed_during_capture")
+        parent = self.open_directory(parts[:-1])
+        try:
+            before = self.stat_at(parent, parts[-1])
+            if before.kind != "file":
+                raise ReaderError("changed_during_capture")
+            file = self.open_file_at(parent, parts[-1], before)
+            try:
+                info = file.info if isinstance(file.info, Meta) else _meta(file.info)
+                digest = hashlib.new(algorithm)
+                digest.update(f"blob {info.size}\0".encode("ascii"))
+                count = 0
+                while count < info.size:
+                    chunk = os.read(file.fd, min(_READ_SIZE, info.size - count))
+                    if not chunk:
+                        break
+                    digest.update(chunk)
+                    count += len(chunk)
+                if isinstance(file.info, Meta):
+                    if sys.platform != "win32" or msvcrt is None:
+                        raise ReaderError("unsafe_platform")
+                    after = _nt_facts(msvcrt.get_osfhandle(file.fd))
+                else:
+                    after = _meta(os.fstat(file.fd))
+                if count != info.size or after.marker != info.marker:
+                    raise ReaderError("changed_during_capture")
+                return digest.hexdigest()
+            except PermissionError as exc:
+                raise ReaderError("unreadable") from exc
+            except OSError as exc:
+                raise ReaderError("changed_during_capture") from exc
+            finally:
+                file.close()
+        finally:
+            parent.close()
+
     def _read_file(self, fd: int, info: os.stat_result, hash_limit: int) -> Entry:
         return self._read_common(fd, _meta(info), hash_limit, lambda: _meta(os.fstat(fd)))
 

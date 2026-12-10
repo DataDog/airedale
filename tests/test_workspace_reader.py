@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import os
+import subprocess
 import threading
 import time
 
@@ -50,6 +51,49 @@ def read(tree, hook=None):
 def swap_to_link(root, outside):
     (root / "d").rename(root / "moved")
     link_to(root / "d", outside, directory=True)
+
+
+@pytest.mark.skipif(windows, reason="POSIX only: Git blob checks; Windows: test_git_baseline_blob_proof")
+@pytest.mark.parametrize("algorithm", ["sha1", "sha256"])
+@pytest.mark.parametrize("data", [b"", b"hello\n", b"a" * (module._READ_SIZE + 1)])
+def test_git_blob_id_matches_git(tmp_path, algorithm, data):
+    root = tmp_path / "root"
+    root.mkdir()
+    env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+    env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
+    subprocess.run(["git", "init", "-q", f"--object-format={algorithm}", str(root)], check=True, env=env)
+    (root / "file").write_bytes(data)
+    expected = subprocess.check_output(["git", "hash-object", "file"], cwd=root, text=True, env=env).strip()
+    reader = WorkspaceReader(root)
+    try:
+        assert reader.git_blob_id(("file",), algorithm) == expected
+    finally:
+        reader.close()
+
+
+@pytest.mark.skipif(windows, reason="POSIX only: write during the read; Windows: test_change_during_read_writer_opens")
+def test_git_blob_id_refuses_change_during_read(tmp_path, monkeypatch):
+    path = tmp_path / "file"
+    path.write_bytes(b"a" * (module._READ_SIZE + 1))
+    original = os.read
+    changed = False
+
+    def change(fd, size):
+        nonlocal changed
+        data = original(fd, size)
+        if not changed:
+            path.write_bytes(b"changed")
+            changed = True
+        return data
+
+    reader = WorkspaceReader(tmp_path)
+    try:
+        monkeypatch.setattr(module.os, "read", change)
+        with pytest.raises(ReaderError, match="changed_during_capture"):
+            reader.git_blob_id(("file",), "sha1")
+        assert changed
+    finally:
+        reader.close()
 
 
 def test_link_before_stat(tree):

@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import csv
 import ctypes
+import hashlib
 import mmap
 import os
 import struct
@@ -17,6 +18,7 @@ from types import SimpleNamespace
 import pytest
 
 from airedale import nt_files as nt
+from airedale import workspace_capture as capture
 from airedale import workspace_reader as module
 from airedale.workspace_reader import ReaderError, WorkspaceReader
 
@@ -30,6 +32,46 @@ def root(tmp_path):
     (path / "sub").mkdir()
     (path / "sub" / "file").write_bytes(b"original")
     return path
+
+
+def test_write_target_posix_path(root):
+    data = b"original"
+    guard = capture.CopyGuard({(len(data), hashlib.sha256(data).hexdigest())}, set())
+    reader = WorkspaceReader(root)
+    try:
+        guard.remember_write_target(reader, root, "sub/file")
+        assert guard.write_targets == {"sub/file"}
+    finally:
+        reader.close()
+
+
+def test_operator_fingerprint_crlf(root):
+    path = root / "auth.json"
+    data = b"line one\r\nline two\r\n"
+    path.write_bytes(data)
+    assert capture.operator_fingerprint(path) == (len(data), hashlib.sha256(data).hexdigest())
+
+
+def test_operator_link_to_directory(root):
+    from support.windows_links import make_symlink
+
+    link = root / "link"
+    make_symlink(link, root / "sub", directory=True)
+    with pytest.raises(capture.CaptureError, match="guard_incomplete"):
+        capture.operator_fingerprint(link)
+
+
+def test_operator_link_to_remote(root, monkeypatch):
+    original = nt.query_information
+
+    def query(handle, information_class, size, *, volume=False):
+        if volume and information_class == 4:
+            return struct.pack("<II", 7, 0x10)
+        return original(handle, information_class, size, volume=volume)
+
+    monkeypatch.setattr(nt, "query_information", query)
+    with pytest.raises(capture.CaptureError, match="guard_incomplete"):
+        capture.operator_fingerprint(root / "sub" / "file")
 
 
 def test_root_probe_plain_directory(root):

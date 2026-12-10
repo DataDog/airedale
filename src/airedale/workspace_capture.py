@@ -13,6 +13,7 @@ import contextlib
 import hashlib
 import json
 import logging
+import ntpath
 import os
 import re
 import secrets
@@ -30,8 +31,11 @@ from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable
+    from collections.abc import Awaitable, Callable, Iterable, Mapping
 
+from airedale import nt_files as nt
+from airedale import workspace_reader as reader_module
+from airedale.agent_env import WINDOWS_REQUIRED_NAMES
 from airedale.config.experiment import (
     CAPTURE_TEXT_OMISSIONS,
     WorkdirCaptureConfig,
@@ -40,6 +44,7 @@ from airedale.config.experiment import (
 )
 from airedale.private_report import open_private_report
 from airedale.skills import _derive_skill_name
+from airedale.windows_job import WindowsJob
 from airedale.workspace_reader import Directory, Entry, ReaderError, WorkspaceReader, reader_supported
 
 logger = logging.getLogger(__name__)
@@ -125,9 +130,15 @@ def pathspec_entries(exclusions: tuple[str, ...], *, platform: str, precompose: 
 
 
 def refused_storage_roots(workspace: str | Path, cache_root: str | Path) -> tuple[str, ...]:
-    roots = [str(workspace), str(cache_root), tempfile.gettempdir(), "/tmp", "/var/tmp"]
-    if os.environ.get("TMPDIR"):
-        roots.append(os.environ["TMPDIR"])
+    roots = [str(workspace), str(cache_root), tempfile.gettempdir()]
+    if os.name == "nt":
+        roots.extend(os.environ[key] for key in ("TEMP", "TMP", "TMPDIR") if os.environ.get(key))
+        if os.environ.get("SYSTEMROOT"):
+            roots.append(os.path.join(os.environ["SYSTEMROOT"], "Temp"))
+    else:
+        roots.extend(("/tmp", "/var/tmp"))
+        if os.environ.get("TMPDIR"):
+            roots.append(os.environ["TMPDIR"])
     return tuple(os.path.realpath(path) for path in roots)
 
 
@@ -135,8 +146,11 @@ def _inside(path: str, roots: tuple[str, ...]) -> bool:
     normalized = os.path.normcase(path)
     identities: set[tuple[int, int]] = set()
     for root in roots:
-        if os.path.commonpath((normalized, os.path.normcase(root))) == os.path.normcase(root):
-            return True
+        try:
+            if os.path.commonpath((normalized, os.path.normcase(root))) == os.path.normcase(root):
+                return True
+        except ValueError:
+            pass
         try:
             info = os.stat(root)
         except FileNotFoundError:
@@ -187,6 +201,8 @@ def _normalized_fingerprints(data: bytes) -> set[Fingerprint]:
 
 
 def operator_fingerprint(path: Path, *, normalized: set[Fingerprint] | None = None) -> Fingerprint | None:
+    if os.name == "nt":
+        return _operator_fingerprint_windows(path, normalized=normalized)
     try:
         fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0))
         with os.fdopen(fd, "rb") as file:
@@ -214,6 +230,69 @@ def operator_fingerprint(path: Path, *, normalized: set[Fingerprint] | None = No
     if normalized is not None:
         normalized.update(_normalized_fingerprints(data))
     return len(data), hashlib.sha256(data).hexdigest()
+
+
+def _operator_fingerprint_windows(path: Path, *, normalized: set[Fingerprint] | None = None) -> Fingerprint | None:
+    if sys.platform != "win32":
+        raise CaptureError("guard_incomplete")
+    import msvcrt
+
+    given = os.fspath(path)
+    if not nt.valid_root_form(given):
+        raise CaptureError("guard_incomplete")
+    resolved = os.path.abspath(given)
+    drive, tail = ntpath.splitdrive(resolved)
+    parts = tuple(part for part in tail.replace("/", "\\").split("\\") if part)
+    if not nt.valid_root_form(resolved) or not parts or not all(nt.valid_name(part) for part in parts):
+        raise CaptureError("guard_incomplete")
+    try:
+        handle = nt.open_handle(
+            "\\??\\" + drive + "\\" + "\\".join(parts),
+            parent=None,
+            access=0x100081,
+            share=5,
+            disposition=1,
+            options=0x400064,
+        )
+    except nt.NtError as exc:
+        if exc.category == "missing":
+            try:
+                os.lstat(path)
+            except FileNotFoundError:
+                return None
+            except OSError as stat_exc:
+                raise CaptureError("guard_incomplete") from stat_exc
+        raise CaptureError("guard_incomplete") from exc
+    try:
+        before = reader_module._nt_facts(handle)
+        device_type, characteristics = struct.unpack_from("<II", nt.query_information(handle, 4, 8, volume=True))
+        if before.kind != "file" or before.size > FINGERPRINT_LIMIT or device_type != 7 or characteristics & 0x10:
+            raise CaptureError("guard_incomplete")
+        fd = msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY)
+    except (nt.NtError, ReaderError, OSError, struct.error) as exc:
+        nt.close_handle(handle)
+        raise CaptureError("guard_incomplete") from exc
+    except BaseException:
+        nt.close_handle(handle)
+        raise
+    try:
+        data = bytearray()
+        while len(data) < before.size:
+            chunk = os.read(fd, min(65536, before.size - len(data)))
+            if not chunk:
+                break
+            data.extend(chunk)
+        after = reader_module._nt_facts(msvcrt.get_osfhandle(fd))
+        if len(data) != before.size or after.marker != before.marker:
+            raise CaptureError("guard_incomplete")
+    except (ReaderError, OSError) as exc:
+        raise CaptureError("guard_incomplete") from exc
+    finally:
+        os.close(fd)
+    content = bytes(data)
+    if normalized is not None:
+        normalized.update(_normalized_fingerprints(content))
+    return len(content), hashlib.sha256(content).hexdigest()
 
 
 def codex_fingerprint(reader: WorkspaceReader, *, normalized: set[Fingerprint] | None = None) -> Fingerprint | None:
@@ -287,7 +366,7 @@ class CopyGuard:
                     info = os.lstat(original)
                 except FileNotFoundError:
                     break
-                if stat.S_ISLNK(info.st_mode):
+                if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
                     leaf_is_link = index == len(parts) - 1
                     try:
                         os.stat(original)
@@ -325,8 +404,8 @@ class CopyGuard:
             raise CaptureError("guard_incomplete") from exc
         if entry.kind != "file" or entry.reason not in (None, "too_large"):
             raise CaptureError("guard_incomplete")
-        if self.matches(str(target), entry.size, entry.sha256):
-            self.write_targets.add(str(target))
+        if self.matches(target.as_posix(), entry.size, entry.sha256):
+            self.write_targets.add(target.as_posix())
 
 
 def _reserved_entry_length(entry: dict) -> int:
@@ -477,19 +556,59 @@ class ChildProtocol(asyncio.SubprocessProtocol):
         return bytes(data)
 
 
-async def stop_child(transport: asyncio.SubprocessTransport, protocol: ChildProtocol) -> None:
+async def _stop_windows_child(transport: asyncio.SubprocessTransport, job: WindowsJob | None) -> None:
+    terminated = False
+    if job is not None:
+        with contextlib.suppress(OSError):
+            terminated = job.terminate()
+    system_root = os.environ.get("SYSTEMROOT")
+    if not terminated and system_root:
+        executable = os.path.join(system_root, "System32", "taskkill.exe")
+        try:
+            process = await asyncio.create_subprocess_exec(
+                executable,
+                "/PID",
+                str(transport.get_pid()),
+                "/T",
+                "/F",
+                stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.DEVNULL,
+            )
+            try:
+                async with asyncio.timeout(CHILD_STOP_LIMIT_SECONDS):
+                    await process.wait()
+            except TimeoutError:
+                with contextlib.suppress(ProcessLookupError):
+                    process.kill()
+                with contextlib.suppress(TimeoutError):
+                    async with asyncio.timeout(CHILD_STOP_LIMIT_SECONDS):
+                        await process.wait()
+        except OSError:
+            pass
+    if transport.get_returncode() is None:
+        with contextlib.suppress(ProcessLookupError):
+            transport.kill()
+
+
+async def stop_child(
+    transport: asyncio.SubprocessTransport, protocol: ChildProtocol, job: WindowsJob | None = None
+) -> None:
     try:
         stdin = transport.get_pipe_transport(0)
         if stdin is not None:
             with contextlib.suppress(OSError):
                 stdin.close()
         if transport.get_returncode() is None:
-            try:
-                os.killpg(transport.get_pid(), signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            except PermissionError:
-                logger.warning("Workspace capture child could not be signalled")
+            if os.name == "nt":
+                await _stop_windows_child(transport, job)
+            else:
+                try:
+                    os.killpg(transport.get_pid(), signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                except PermissionError:
+                    logger.warning("Workspace capture child could not be signalled")
         try:
             async with asyncio.timeout(CHILD_STOP_LIMIT_SECONDS):
                 while await protocol.read_chunk():
@@ -499,6 +618,14 @@ async def stop_child(transport: asyncio.SubprocessTransport, protocol: ChildProt
             logger.warning("Workspace capture child did not stop within the limit")
     finally:
         transport.close()
+        if job is not None:
+            job.close()
+
+
+def patch_worker_environment(environ: Mapping[str, str], *, windows: bool) -> dict[str, str]:
+    if not windows:
+        return {}
+    return {key: value for key, value in environ.items() if key.upper() in WINDOWS_REQUIRED_NAMES}
 
 
 class PatchWorker:
@@ -517,6 +644,7 @@ class PatchWorker:
         self.transport: asyncio.SubprocessTransport | None = None
         self.protocol: ChildProtocol | None = None
         self.last_pid: int | None = None
+        self.job: WindowsJob | None = None
 
     async def _start(self) -> None:
         loop = asyncio.get_running_loop()
@@ -526,7 +654,7 @@ class PatchWorker:
             "-I",
             self.script,
             cwd=self.cwd,
-            env={},
+            env=patch_worker_environment(os.environ, windows=os.name == "nt"),
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.DEVNULL,
@@ -534,6 +662,8 @@ class PatchWorker:
         )
         self.transport, self.protocol = transport, protocol
         self.last_pid = transport.get_pid()
+        if os.name == "nt":
+            self.job = WindowsJob.attach(self.last_pid, role="workspace capture child")
 
     async def request(
         self, old: bytes | None, new: bytes | None, path: str, limit: int, deadline: float
@@ -582,9 +712,10 @@ class PatchWorker:
 
     async def stop(self) -> None:
         if self.transport is not None and self.protocol is not None:
-            transport, protocol = self.transport, self.protocol
+            transport, protocol, job = self.transport, self.protocol, self.job
             self.transport = self.protocol = None
-            await stop_child(transport, protocol)
+            self.job = None
+            await stop_child(transport, protocol, job)
 
     async def close(self) -> None:
         if self.transport is None or self.protocol is None:
@@ -603,6 +734,9 @@ class PatchWorker:
         else:
             self.transport.close()
             self.transport = self.protocol = None
+            if self.job is not None:
+                self.job.close()
+                self.job = None
 
 
 class FilesCapture:
@@ -927,6 +1061,7 @@ async def run_git_process(
     transport: asyncio.SubprocessTransport | None = None
     protocol: ChildProtocol | None = None
     writer: asyncio.Task[None] | None = None
+    job: WindowsJob | None = None
 
     async def feed(child: ChildProtocol, process: asyncio.SubprocessTransport) -> None:
         try:
@@ -958,6 +1093,8 @@ async def run_git_process(
                 stderr=asyncio.subprocess.DEVNULL,
                 start_new_session=True,
             )
+            if os.name == "nt":
+                job = WindowsJob.attach(transport.get_pid(), role="workspace capture child")
             writer = asyncio.create_task(feed(protocol, transport))
             output = await (consume or collect)(protocol)
             await writer
@@ -973,8 +1110,9 @@ async def run_git_process(
             with contextlib.suppress(asyncio.CancelledError, OSError, EOFError):
                 await writer
         if transport is not None and protocol is not None:
-            await stop_child(transport, protocol)
+            await stop_child(transport, protocol, job)
             transport = None
+            job = None
         if isinstance(exc, TimeoutError):
             raise CaptureError("timeout") from None
         if isinstance(exc, (OSError, EOFError)):
@@ -983,6 +1121,8 @@ async def run_git_process(
     finally:
         if transport is not None:
             transport.close()
+        if job is not None:
+            job.close()
 
 
 _CONVERSION_ATTRIBUTES = ("text", "eol", "crlf", "working-tree-encoding", "ident", "filter")
@@ -1215,7 +1355,7 @@ class PrivateGitDirectory:
             objects_info = os.lstat(self.objects)
         except OSError as exc:
             raise CaptureError("git_failed") from exc
-        if not stat.S_ISDIR(objects_info.st_mode):
+        if not stat.S_ISDIR(objects_info.st_mode) or getattr(objects_info, "st_file_attributes", 0) & 0x400:
             raise CaptureError("git_failed")
         code, result = await self._command(
             ("--no-pager", "config", "--list", "--show-scope", "-z"), env=env, deadline=deadline
@@ -1290,6 +1430,45 @@ class GitRecord:
     mode: str | None = None
     oid: str | None = None
     nested: bool = False
+
+
+def _parse_diff_header(header: bytes, statuses: tuple[bytes, ...]) -> tuple[str, str, str, str, str]:
+    try:
+        old_mode, new_mode, old_oid, new_oid, status = header.removeprefix(b":").split(b" ")
+        if not header.startswith(b":") or status not in statuses:
+            raise ValueError
+        if not re.fullmatch(rb"[0-7]{6}", old_mode) or not re.fullmatch(rb"[0-7]{6}", new_mode):
+            raise ValueError
+        if not re.fullmatch(rb"[0-9a-f]{40}|[0-9a-f]{64}", old_oid):
+            raise ValueError
+        if not re.fullmatch(rb"[0-9a-f]{40}|[0-9a-f]{64}", new_oid):
+            raise ValueError
+        return (
+            old_mode.decode("ascii"),
+            new_mode.decode("ascii"),
+            old_oid.decode("ascii"),
+            new_oid.decode("ascii"),
+            status.decode("ascii"),
+        )
+    except ValueError:
+        raise CaptureError("git_failed") from None
+
+
+def check_baseline_provenance(reader: WorkspaceReader, records: Iterable[GitRecord]) -> None:
+    for record in records:
+        if record.status not in ("A", "M", "T") or record.mode not in ("100644", "100755"):
+            continue
+        if record.oid is None or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", record.oid):
+            raise CaptureError("git_unsafe")
+        parts = tuple(record.native.split("/"))
+        if any(part in ("", ".", "..") for part in parts):
+            raise CaptureError("git_unsafe")
+        try:
+            actual = reader.git_blob_id(parts, "sha1" if len(record.oid) == 40 else "sha256")
+        except (ReaderError, OSError) as exc:
+            raise CaptureError("git_unsafe") from exc
+        if actual != record.oid:
+            raise CaptureError("git_unsafe")
 
 
 @dataclass(frozen=True)
@@ -1408,12 +1587,40 @@ class GitCapture:
                     self.kept_count += 1
 
             await private.command(("ls-files", "-s", "-z"), consume=lambda child: consume_nul(child, count))
+            if os.name == "nt":
+                await self._check_baseline_provenance()
         except ReaderError as exc:
             self.error = exc.reason
         except CaptureError as exc:
             self.error = exc.reason
+            if os.name == "nt" and exc.reason == "git_unsafe" and self.private is not None:
+                with contextlib.suppress(OSError):
+                    self.private.close()
+                self.private = None
         except OSError:
             self.error = "baseline_failed"
+
+    async def _check_baseline_provenance(self) -> None:
+        assert self.private is not None and self.reader is not None
+        reader = self.reader
+        header: bytes | None = None
+
+        def check(raw: bytes) -> None:
+            nonlocal header
+            if header is None:
+                header = raw
+                return
+            _, new_mode, _, new_oid, status = _parse_diff_header(header, (b"A", b"M", b"D", b"T"))
+            native = raw.decode("utf-8", "surrogateescape")
+            check_baseline_provenance(reader, [GitRecord(native, native, status, new_mode, new_oid)])
+            header = None
+
+        await self.private.command(
+            ("diff-index", "--cached", "-z", "--no-renames", "--ignore-submodules=all", self.private.tree, "--"),
+            consume=lambda child: consume_nul(child, check),
+        )
+        if header is not None:
+            raise CaptureError("git_failed")
 
     async def _list_changes(self, deadline: float) -> tuple[list[GitRecord], int]:
         assert self.private is not None
@@ -1460,18 +1667,8 @@ class GitCapture:
                 header = raw
                 return
             try:
-                old_mode, new_mode, old_oid, new_oid, status = header.removeprefix(b":").split(b" ")
-                if not header.startswith(b":") or status not in (b"M", b"D", b"T"):
-                    raise ValueError
-                if not re.fullmatch(rb"[0-7]{6}", old_mode) or not re.fullmatch(rb"[0-7]{6}", new_mode):
-                    raise ValueError
-                if not re.fullmatch(rb"[0-9a-f]{40}|[0-9a-f]{64}", old_oid):
-                    raise ValueError
-                if not re.fullmatch(rb"[0-9a-f]{40}|[0-9a-f]{64}", new_oid):
-                    raise ValueError
-                add(raw, status.decode("ascii"), old_mode.decode("ascii"), old_oid.decode("ascii"))
-            except ValueError:
-                raise CaptureError("git_failed") from None
+                old_mode, _, old_oid, _, status = _parse_diff_header(header, (b"M", b"D", b"T"))
+                add(raw, status, old_mode, old_oid)
             finally:
                 header = None
 
