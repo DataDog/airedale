@@ -114,6 +114,7 @@ class WorkspaceReader:
     def open_directory(self, parts: tuple[str, ...]) -> Directory: ...
     def read_stat(self, parent: Directory, name: str, before: Meta, *, hash_limit: int | None = None) -> Entry: ...
     def read(self, parts: tuple[str, ...], *, hash_limit: int | None = None) -> Entry: ...
+    def git_blob_id(self, parts: tuple[str, ...], algorithm: str) -> str: ...  # Git blob ID of the bytes read
     def close(self) -> None: ...
 ```
 
@@ -307,7 +308,7 @@ Rules:
 | `capture_supported` (`workspace_capture.py:86-87`) | refuses `nt` | returns `reader_supported(os_name)`: POSIX capabilities, or the NT static check; the root probe checks the volume |
 | `FilesCapture._walk` (`:662-736`) | `os.scandir(fd)`, `reader._stat`, `reader._open`, `os.close` | `listing`, `stat_listed`, `open_directory_at`, `read_stat`, `Directory.close` |
 | `GitCapture._read_record` (`:1600-1635`) | `_stat`, `_open`, `os.close` | `stat_at`, `open_directory_at`, `read_stat`, `Directory.close` |
-| `GitCapture.baseline` (`:1374-1427`) | `git add -A`, then the count pass | the same, then the baseline provenance check of "Git baseline provenance on Windows" |
+| `GitCapture.baseline` (`:1374-1427`) | `git add -A`, then the count pass | the same, then, on Windows, the blob proof of "Git baseline provenance on Windows" |
 | `codex_fingerprint` (`:219-246`) | `os.stat(..., dir_fd=...)` to find a missing name | `lookup` returns `None` for a missing name; other failures stay `guard_incomplete` |
 | `CopyGuard.remember_write_target` (`:285-337`) | `os.lstat` and `S_ISLNK`; `dir_fd` walk; `str(target)` in `self.matches(...)` and `self.write_targets.add(...)` | a reparse attribute in `st_file_attributes` also counts as a link; the walk uses `lookup`, `open_directory_at`, `open_file_at`; both `self.matches(...)` and `self.write_targets.add(...)` get `target.as_posix()` (POSIX result unchanged) |
 | `operator_fingerprint` (`:189-216`) | `os.open` with no `O_BINARY`; ctime marker | see "Operator files on Windows" |
@@ -387,29 +388,33 @@ Rules:
 - On Windows, the private configuration also sets `core.longpaths=true`, and the snapshot check expects it. Reason: without it, Git for Windows cannot open paths longer than 260 characters and can skip them with no error code, while the reader has no length limit.
 - A linked worktree's `.git` file is read by Git in `_preflight`, with the operator environment, and never by the reader. Git does not list it.
 - A symbolic link that Git proposes is reported as `symlink` and never entered. Git for Windows does not propose a junction or a volume mount point itself: it lists the paths below them (see "Current behavior"). Such a path fails at the junction with `changed_during_capture`, so the capture is `partial` and no byte below the junction is read.
-- On Windows, a junction or a mount point that is already there at the baseline is refused by the baseline provenance check (see "Git baseline provenance on Windows").
+- On Windows, a file that Git stages through a junction or a mount point at the baseline refuses the baseline, because the reader cannot read it again from the root handle (see "Git baseline provenance on Windows").
 - Submodules and nested repositories stay `other`, as today.
 
 ### Git baseline provenance on Windows
 
-Decision: on Windows, after the baseline `git add -A` and the count pass (`workspace_capture.py:1411-1421`), the capture checks each path of the private index with the NT reader. A path that fails the check refuses the baseline with `git_unsafe`.
+Decision: on Windows, after the baseline `git add -A` and the count pass (`workspace_capture.py:1411-1421`), the capture proves the bytes of each index blob that Git took from the disk. The NT reader reads the file again from the root handle, and the Git blob ID of the bytes that it reads must equal the ID in the index. Otherwise the baseline gives `git_unsafe`.
 
-- The check, for each index path, also of gitlinks and of excluded paths:
-  1. Directories: open each distinct directory of the path from the root handle with the NT directory open, one name at a time, with the same checks as a capture read: name rules, reparse attribute, identity, volume and case flag. A case-sensitive directory fails here.
-  2. Last name: list each opened directory once, and find the last name of the path in that listing. When the listing has no exact match, open the name with the attribute open, which matches names without case, as Git does. The name must pass the name rules, and its kind must match the index mode: `file` for `100644` and `100755`; `symlink` or `file` for `120000`; `directory` with no reparse attribute for a gitlink (`160000`). Reason for `file` with `120000`: with `core.symlinks=false`, which Git for Windows often sets (the repository value is in `_SNAPSHOT_KEYS`, `workspace_capture.py:1002-1011`), Git checks out a tracked link as a plain file that holds the link text, and the index keeps mode `120000`. A plain file is not a reparse point, so Git read only bytes inside the workspace. The rule does not depend on `core.symlinks`, so the check does not need to read Git configuration. A `100644` or `100755` entry whose kind is `other` (an offline, recall or other reparse file) fails here, because Git read bytes that the reader refuses.
-  3. A missing directory or a missing last name is accepted, because Git read nothing there. Any other failure refuses the baseline.
+- The check:
+  1. List the index entries that differ from the HEAD tree: `git diff-index --cached -z --no-renames --ignore-submodules=all <tree> --`, in the private environment. The raw records have the same form as the `diff-files` records that `_list_changes` already parses (`workspace_capture.py:1466-1495`), and status `A` is also possible.
+  2. For each record with status `A`, `M` or `T` and a new mode `100644` or `100755`: read the path with the NT reader from the root handle, with the opens and checks of a capture read (name rules, reparse attribute, identity, volume, case flag, write sharing denied, unchanged marker, byte count equal to `EndOfFile`). Compute the Git blob ID of those bytes, `blob <size>` and a NUL byte, then the bytes, with `sha256` for a 64-character ID and `sha1` for a 40-character ID, as `_old_blobs` does (`:1567`). The read has no size limit and keeps no bytes.
+  3. The ID must equal the new ID of the record. A missing path, a refused path, a file that changes during the read, or another ID refuses the baseline.
 - On a refusal: `GitCapture.baseline` records `git_unsafe`, and closes and removes the private storage at once, because its object store can hold bytes from outside the workspace. The capture then returns `error` / `git_unsafe` with no entries, as for other Git refusals.
 - Reasons:
-  - The deletion patch and the old side of a changed file come from the private index, not from the reader. Only the baseline puts disk bytes into that index, so a check of the baseline index closes the leak for every later record.
-  - The check refuses exactly what Git did: a directory symbolic link that Git stages as a link (`120000`) passes, because the link is the last part of its path; a junction or a mount point that Git entered fails, because its paths have the junction as a directory. The same check also enforces at the baseline the reader's other refusals (case-sensitive directories, offline and other reparse files, unsafe names), so that no deletion patch shows bytes that the reader would not read.
+  - The deletion patch and the old side of a changed file come from the private index, not from the reader. Only the baseline puts disk bytes into that index (`add --refresh` at capture writes no object), so a proof of the baseline blobs closes the leak for every later record.
+  - The check proves content, not the state of a path, so a change between `git add -A` and the check cannot defeat it. A blob from outside the workspace stays in the index only if, at check time, a file that the reader reaches from the root handle has the same bytes; those bytes are then in the workspace, as a copy by any process would put them. If a process removes the junction after `git add -A`, the path is missing and the baseline is refused. If it puts a normal directory and a file with other bytes in its place, the ID differs and the baseline is refused. A check of paths and kinds alone accepted both cases.
+  - An entry that is equal to the HEAD tree needs no read. Its ID is the ID of a repository object, and Git writes an object only when the object store does not have it, so its bytes are repository bytes, whatever Git read from the disk.
+  - An entry with mode `120000` or `160000` needs no read: the capture never shows the bytes of a link or a gitlink (`_old_blobs` reads only entries of kind `file`, `:1511`; `_old_kind`, `:1593-1598`). So a tracked link that `core.symlinks=false` checks out as a plain file passes.
+  - The reader's refusals apply to each blob that the baseline took from the disk: a junction, a mount point, a case-sensitive directory, an offline or other reparse file, and an unsafe name all refuse the baseline.
   - `git_unsafe` is the reason for a Git behavior that the capture cannot accept (README, workspace capture section). No new reason is necessary.
-- Cost: one directory open and one listing for each directory of the index. Inferred: this is small next to `git add -A` itself, which reads every file.
+- The neutral reader interface gets one more method, `git_blob_id(parts, algorithm)`, which uses the shared read loop with no retention. The POSIX backend has it too, so Linux tests can compare it with `git hash-object`.
+- Cost: one more read of each file that the setup added or changed against the HEAD tree, usually a few files. A large file costs one more full read, which is the same order of time that `git add -A` spent on it.
 - POSIX does not change. Git does not follow symbolic links there, and the issue keeps the POSIX contract.
-- At capture, no check of this kind is necessary. Git can read names and bytes below a junction that the agent makes (to list untracked paths, to read `.gitignore` files and to refresh the copied index), but none of them goes to the output: the new side of each record comes from the reader, which refuses a path through a junction, and the old side comes from the checked baseline index. `add --refresh` writes no object. The agent works after the baseline, so it cannot put bytes into the baseline index.
+- At capture, no check of this kind is necessary. Git can read names and bytes below a junction that the agent makes (to list untracked paths, to read `.gitignore` files and to refresh the copied index), but none of them goes to the output: the new side of each record comes from the reader, which refuses a path through a junction, and the old side comes from the checked baseline index. The agent works after the baseline, so it cannot put bytes into the baseline index.
 
 ### Documentation
 
-- `README.md`, workspace capture section: capture runs on Linux, macOS and Windows (local NTFS, build 17763 or later). It lists the Windows refusals and their reasons, the storage location and its access rules, the deny-write read, the refusal of unsafe names and case-sensitive subdirectories, that alternate data streams are not captured, and that an exclusion matches names, so a tracked 8.3 alias path of an excluded entry is not excluded. It also states that, on Windows, git mode refuses a baseline with a junction, a mount point, a case-sensitive directory, or an offline or other reparse file inside the workspace (`git_unsafe`), and that paths below a junction that appears later are refused (`partial`, `changed_during_capture`); a junction to a large tree can make the capture reach its 60-second limit.
+- `README.md`, workspace capture section: capture runs on Linux, macOS and Windows (local NTFS, build 17763 or later). It lists the Windows refusals and their reasons, the storage location and its access rules, the deny-write read, the refusal of unsafe names and case-sensitive subdirectories, that alternate data streams are not captured, and that an exclusion matches names, so a tracked 8.3 alias path of an excluded entry is not excluded. It also states that, on Windows, git mode refuses a baseline (`git_unsafe`) when Git staged a file that differs from the HEAD tree and that the reader cannot read with the same bytes (for example through a junction, a mount point or a case-sensitive directory, or an offline file), and that paths below a junction that appears later are refused (`partial`, `changed_during_capture`); a junction to a large tree can make the capture reach its 60-second limit.
 - `README.md`, private reports: on Windows, a failed run with capture entries reports `not_written`.
 - `README.md`, Windows support: capture uses the real Windows API and `test-windows` tests it.
 - `AGENTS.md`, capture bullet: the same facts in short form.
@@ -434,7 +439,7 @@ Invariants:
 10. No raw path, status or system text goes to an output, a log line or a span.
 11. The budgets (`HASH_LIMIT`, `DIFF_INPUT_LIMIT`, `_READ_SIZE`, the 8000-byte binary prefix), the configured limits and the time limits are the same as on POSIX.
 12. No child process gets an environment name outside its POSIX set, except the Windows names that a Windows program needs to start.
-13. On Windows, each disk byte in the private index comes from a path whose directories the NT reader opened from the root handle (baseline provenance check).
+13. On Windows, each blob that the baseline took from the disk has the Git blob ID of bytes that the NT reader read from the root handle after `git add -A` (baseline provenance check).
 
 Edge cases:
 
@@ -448,7 +453,7 @@ Edge cases:
 - A directory with very many entries uses memory as on POSIX. There is no new limit.
 - A workspace on a `subst` drive resolves to the real volume. It is accepted if that volume is local NTFS.
 - An operator home directory on a network share gives `guard_incomplete` (see "Operator files on Windows").
-- Git mode on Windows: a junction, a mount point, a case-sensitive directory, or an offline or other reparse file inside the workspace at the baseline gives `git_unsafe`. A junction that the agent makes later gives `partial` with `changed_during_capture` for each path below it, and a junction to a large tree can make the capture reach `timeout`.
+- Git mode on Windows: a file that Git stages at the baseline through a junction, a mount point or a case-sensitive directory, or an offline or other reparse file that Git stages, gives `git_unsafe` when it differs from the HEAD tree. A file equal to the HEAD tree is not read again. A junction that the agent makes later gives `partial` with `changed_during_capture` for each path below it, and a junction to a large tree can make the capture reach `timeout`.
 - Python 3.11 to 3.14 on Windows: the NT code uses only `ctypes`, `msvcrt` and `struct`, and no `os` feature of one Python version. CI runs only Python 3.13 on Windows.
 
 ## 4. Alternatives considered
@@ -479,6 +484,8 @@ Edge cases:
 - Before `git add -A`, walk the workspace and refuse any directory reparse point. Rejected: it also refuses a directory symbolic link that Git stages as a link, it checks the disk and not what Git indexed, and it needs a second full walk.
 - Exclude each junction from Git with a pathspec found by a walk. Rejected: it needs the same walk, and it changes which paths Git tracks, while a refusal keeps one rule.
 - Remove the paths below a junction from the private index and go on. Rejected: the object store still holds their bytes, and the baseline would then not match the workspace.
+- Check paths and kinds after `git add -A`, and accept a missing path. Rejected: a process that removes the junction, or puts a normal directory in its place, between `git add -A` and the check leaves the staged bytes in the index (Implementer finding on the earlier check).
+- Build the baseline index from reader bytes (`git hash-object -w --stdin` and `git update-index --index-info`). Rejected: it replaces Git's own staging rules (ignore rules, untracked files, modes, exclusions) with new code. The blob proof gives the same guarantee and keeps Git's rules.
 - Refuse git mode on Windows. Rejected: the provenance check makes it safe, and git mode is the mode of repository workspaces.
 - Refuse 8.3 alias names in git mode, or check the long name of each opened entry. Rejected for the first release: a name rule cannot see a short name set with `SetFileShortName`, a long-name check adds a query to each open, and neither one stops a process that copies excluded bytes (see "Unsafe Windows names").
 
@@ -491,7 +498,7 @@ Edge cases:
 - Assumption: the `FileId` of a listing record equals the `IndexNumber` of `FileInternalInformation` on NTFS. Check: each positive read test. If false: each read fails closed, and CI shows it.
 - Assumption: `EaSize` of a listing record has the reparse tag when the reparse attribute is set. Check: the kind tests for junctions and symbolic links. If false: only the kind label changes (`other` in place of `symlink`). No bytes are read in either case.
 - Assumption: NTFS refuses a long name that equals the short name of another entry in the same directory. The probe passed, but its log does not show whether the runner volume made an 8.3 name, so the check may not have run. Check: the name-uniqueness criterion below. If false: one name can open two objects, and the work stops and returns to design.
-- Assumption: Git for Windows stages a directory symbolic link as one `120000` entry and does not enter it (its "Symbolic Links" page; not probed). Check: the baseline provenance criterion below. If false: the provenance check refuses such baselines with `git_unsafe`, which is safe, but repositories with directory symbolic links lose git-mode capture on Windows; the work stops and returns to design.
+- Assumption: Git for Windows stages a directory symbolic link as one `120000` entry and does not enter it (its "Symbolic Links" page; not probed). Check: the baseline provenance criterion below. If false: Git stages files below such a link, the blob proof cannot read them through it, and the baseline is refused with `git_unsafe`, which is safe, but repositories with directory symbolic links lose git-mode capture on Windows; the work stops and returns to design.
 - Assumption: a relative open needs no specific access on the `RootDirectory` handle. Check: each relative open in `test-windows`. If false: the relative opens fail closed (`changed_during_capture`, `unsafe_storage`), and the plan adds `FILE_TRAVERSE` to the directory handles.
 - Assumption: the `windows-latest` runner can make symbolic links, junctions and volume mount points (the runner user is an administrator). Check: these tests fail, and do not skip, when `GITHUB_ACTIONS` is `true`.
 - Risk: a wrong `argtypes` value or structure layout can crash the process (access violation) in place of an exception. Mitigation: each function has `argtypes` and `restype`, a unit test checks each layout, the PR review has a checklist for the ABI, and `test-windows` runs each call.
@@ -531,7 +538,14 @@ Each criterion has a tag for its check type: `[unit]` runs in the Linux `test` j
 22. `[test-windows]` Fingerprint an operator file with CRLF line ends → expect the same fingerprint as for the same bytes on POSIX.
 23. `[test-windows]` Force `WindowsJob.attach` to return `None`, then time out a fake Git (a Python script started with the required Windows names, which starts a grandchild and sleeps) → expect `taskkill` from `%SystemRoot%\System32` to run, both processes to end within the stop limits, and no "did not stop" warning.
 24. `[test-windows]` Make a directory `sensitive_data` in the temporary directory, read its short name with `GetShortPathNameW`, then create a long name equal to that short name in the same directory → expect `STATUS_OBJECT_NAME_COLLISION`. If the volume makes no 8.3 names, `GetShortPathNameW` gives the long name, the test records that fact, and no alias can exist there.
-25. `[test-windows]` In git mode, put a junction and a volume mount point in the workspace before the baseline, each with a marker file behind it → expect the baseline to give `git_unsafe`, the capture `error` / `git_unsafe` with no entries, no marker bytes in the output, and no private storage directory left after the baseline. Put a case-sensitive subdirectory (flag forced through the query helper) and a file with the offline attribute in the workspace before the baseline → expect `git_unsafe` in each case. Track a symbolic link in a repository with `core.symlinks=false`, so that the worktree has a plain file for it → expect the baseline to pass. Put a directory symbolic link before the baseline and delete it before the capture → expect one deleted `symlink` entry and no marker bytes.
+25. `[test-windows]` In git mode, check the baseline blob proof in each of these cases. A refused case must also give the capture `error` / `git_unsafe` with no entries, no marker bytes in the output, and no private storage directory left after the baseline.
+   - A junction and a volume mount point in the workspace before the baseline, each with a marker file behind it → expect `git_unsafe`.
+   - The same junction, removed by a Git command hook after `git add -A` and before the check (the hook runs at the `diff-index` command) → expect `git_unsafe`.
+   - The same junction, replaced at the same point by a normal directory with a `marker` file that has other bytes → expect `git_unsafe`.
+   - The same junction, replaced at the same point by a normal directory with a `marker` file that has the same bytes → expect the baseline to pass, because the bytes are then in the workspace.
+   - A new file in a case-sensitive subdirectory (flag forced through the query helper), and a new file with the offline attribute → expect `git_unsafe` in each case.
+   - A tracked symbolic link in a repository with `core.symlinks=false`, so that the worktree has a plain file for it → expect the baseline to pass.
+   - A directory symbolic link before the baseline, deleted before the capture → expect one deleted `symlink` entry and no marker bytes.
 26. `[checks]` Run `ruff`, `pyright`, and `pyright --pythonplatform Windows src/airedale/nt_files.py` → expect no error.
 27. `[docs]` Read `README.md` and `AGENTS.md` → expect the facts listed in "Documentation".
 28. `[review]` The Adversarial Reviewer challenges this design, and Romain approves it, before the plan step.
