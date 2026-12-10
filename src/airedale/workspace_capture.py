@@ -563,33 +563,36 @@ async def _stop_windows_child(transport: asyncio.SubprocessTransport, job: Windo
         with contextlib.suppress(OSError):
             terminated = job.terminate()
     system_root = os.environ.get("SYSTEMROOT")
-    if not terminated and system_root:
-        executable = os.path.join(system_root, "System32", "taskkill.exe")
-        try:
-            process = await asyncio.create_subprocess_exec(
-                executable,
-                "/PID",
-                str(transport.get_pid()),
-                "/T",
-                "/F",
-                stdin=asyncio.subprocess.DEVNULL,
-                stdout=asyncio.subprocess.DEVNULL,
-                stderr=asyncio.subprocess.DEVNULL,
-            )
+    try:
+        if not terminated and system_root and transport.get_returncode() is None:
+            executable = os.path.join(system_root, "System32", "taskkill.exe")
+            process = None
             try:
+                process = await asyncio.create_subprocess_exec(
+                    executable,
+                    "/PID",
+                    str(transport.get_pid()),
+                    "/T",
+                    "/F",
+                    stdin=asyncio.subprocess.DEVNULL,
+                    stdout=asyncio.subprocess.DEVNULL,
+                    stderr=asyncio.subprocess.DEVNULL,
+                )
                 async with asyncio.timeout(CHILD_STOP_LIMIT_SECONDS):
                     await process.wait()
-            except TimeoutError:
-                with contextlib.suppress(ProcessLookupError):
-                    process.kill()
-                with contextlib.suppress(TimeoutError):
-                    async with asyncio.timeout(CHILD_STOP_LIMIT_SECONDS):
-                        await process.wait()
-        except OSError:
-            pass
-    if transport.get_returncode() is None:
-        with contextlib.suppress(ProcessLookupError):
-            transport.kill()
+            except (TimeoutError, OSError):
+                pass
+            finally:
+                if process is not None and process.returncode is None:
+                    with contextlib.suppress(ProcessLookupError, OSError):
+                        process.kill()
+                    with contextlib.suppress(TimeoutError):
+                        async with asyncio.timeout(CHILD_STOP_LIMIT_SECONDS):
+                            await process.wait()
+    finally:
+        if transport.get_returncode() is None:
+            with contextlib.suppress(ProcessLookupError):
+                transport.kill()
 
 
 async def stop_child(
@@ -600,16 +603,16 @@ async def stop_child(
         if stdin is not None:
             with contextlib.suppress(OSError):
                 stdin.close()
-        if transport.get_returncode() is None:
-            if os.name == "nt":
+        if os.name == "nt":
+            if job is not None or transport.get_returncode() is None:
                 await _stop_windows_child(transport, job)
-            else:
-                try:
-                    os.killpg(transport.get_pid(), signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-                except PermissionError:
-                    logger.warning("Workspace capture child could not be signalled")
+        elif transport.get_returncode() is None:
+            try:
+                os.killpg(transport.get_pid(), signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            except PermissionError:
+                logger.warning("Workspace capture child could not be signalled")
         try:
             async with asyncio.timeout(CHILD_STOP_LIMIT_SECONDS):
                 while await protocol.read_chunk():

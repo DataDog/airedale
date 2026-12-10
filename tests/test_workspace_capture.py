@@ -103,17 +103,23 @@ def test_fake_executable(tmp_path):
 
 
 class TestWindowsChildStop:
-    async def test_taskkill_timeout_uses_transport_kill(self, monkeypatch):
+    @pytest.mark.parametrize("cancel", [False, True])
+    async def test_taskkill_timeout_or_cancellation(self, monkeypatch, cancel):
         class Process:
             def __init__(self):
                 self.stopped = asyncio.Event()
+                self.started = asyncio.Event()
                 self.killed = False
+                self.returncode = None
 
             async def wait(self):
+                self.started.set()
                 await self.stopped.wait()
+                return self.returncode
 
             def kill(self):
                 self.killed = True
+                self.returncode = -1
                 self.stopped.set()
 
         class Transport:
@@ -140,9 +146,16 @@ class TestWindowsChildStop:
         monkeypatch.setenv("SYSTEMROOT", "windows")
         monkeypatch.setattr(capture, "CHILD_STOP_LIMIT_SECONDS", 0.01)
         monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
-        await capture._stop_windows_child(cast("asyncio.SubprocessTransport", transport), None)
+        task = asyncio.create_task(capture._stop_windows_child(cast("asyncio.SubprocessTransport", transport), None))
+        if cancel:
+            await process.started.wait()
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        else:
+            await task
         assert calls == [(os.path.join("windows", "System32", "taskkill.exe"), "/PID", "123", "/T", "/F")]
-        assert process.killed and transport.killed
+        assert process.killed and process.returncode == -1 and transport.killed
 
 
 class TestPatchWorkerEnvironment:

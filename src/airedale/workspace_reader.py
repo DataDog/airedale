@@ -497,6 +497,7 @@ class NtWorkspaceReader(WorkspaceReader):
             try:
                 if _nt_facts(handle).identity != self.identity:
                     raise ReaderError("changed_during_capture")
+                _nt_case_clear(self.root.fd)
             finally:
                 nt.close_handle(handle)
         except nt.NtError as exc:

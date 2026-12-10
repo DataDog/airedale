@@ -8,7 +8,6 @@ import asyncio
 import csv
 import ctypes
 import hashlib
-import mmap
 import os
 import struct
 import subprocess
@@ -27,6 +26,9 @@ from airedale import nt_storage
 from airedale import workspace_capture as capture
 from airedale import workspace_reader as module
 from airedale.workspace_reader import ReaderError, WorkspaceReader
+
+if sys.platform == "win32":
+    import msvcrt
 
 pytestmark = pytest.mark.skipif(os.name != "nt", reason="Windows NT API required")
 
@@ -260,11 +262,13 @@ async def test_git_runner_stop_windows(root, paused, caplog):
     assert "did not stop" not in caplog.text
 
 
-async def test_stop_child_order_windows():
+@pytest.mark.parametrize("running", [True, False])
+async def test_stop_child_order_windows(running):
     events = []
 
     class Transport:
-        running = True
+        def __init__(self):
+            self.running = running
 
         def get_pipe_transport(self, fd):
             return SimpleNamespace(close=lambda: events.append("stdin"))
@@ -352,7 +356,7 @@ async def test_git_runner_exited_parent_with_open_stdout(root, caplog):
             deadline=asyncio.get_running_loop().time() + 3,
         )
     assert_reaped(int(pidfile.read_text()))
-    assert caplog.text.count("Workspace capture child did not stop within the limit") == 1
+    assert "Workspace capture child did not stop within the limit" not in caplog.text
 
 
 def test_root_probe_plain_directory(root):
@@ -397,15 +401,43 @@ def test_change_during_read_writer_holds_handle(root):
 
 
 def test_change_during_read_mapped_view(root):
+    if sys.platform != "win32":
+        pytest.skip("Windows NT API required")
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    create = kernel.CreateFileMappingW
+    create.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.c_wchar_p,
+    ]
+    create.restype = ctypes.c_void_p
+    map_view = kernel.MapViewOfFile
+    map_view.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_size_t]
+    map_view.restype = ctypes.c_void_p
+    close = kernel.CloseHandle
+    close.argtypes = [ctypes.c_void_p]
+    close.restype = ctypes.c_int
+    unmap = kernel.UnmapViewOfFile
+    unmap.argtypes = [ctypes.c_void_p]
+    unmap.restype = ctypes.c_int
     reader = WorkspaceReader(root)
     try:
         with (root / "sub" / "file").open("r+b") as file:
-            view = mmap.mmap(file.fileno(), 0, access=mmap.ACCESS_WRITE)
+            mapping = create(msvcrt.get_osfhandle(file.fileno()), None, 4, 0, 0, None)
+            assert mapping
+            try:
+                view = map_view(mapping, 2, 0, 0, 0)
+                assert view
+            finally:
+                assert close(mapping)
         try:
             with pytest.raises(ReaderError, match="changed_during_capture"):
                 reader.read(("sub", "file"))
         finally:
-            view.close()
+            assert unmap(view)
     finally:
         reader.close()
 
@@ -477,6 +509,26 @@ def test_case_flag_forced(root, monkeypatch, location, result):
         with pytest.raises(ReaderError, match="changed_during_capture"):
             reader.read(("sub", "file"))
         assert "file" not in opened
+    finally:
+        reader.close()
+
+
+@pytest.mark.parametrize("result", ["case_sensitive", "not_supported", "short_response"])
+def test_root_case_flag_changes_after_open(root, monkeypatch, result):
+    reader = WorkspaceReader(root)
+    original = nt.query_information
+
+    def query(handle, information_class, size, *, volume=False):
+        if information_class == 71 and not volume and handle == reader.root.fd:
+            if result == "not_supported":
+                raise nt.NtError(0xC00000BB)
+            return struct.pack("<I", 1) if result == "case_sensitive" else b""
+        return original(handle, information_class, size, volume=volume)
+
+    monkeypatch.setattr(nt, "query_information", query)
+    try:
+        with pytest.raises(ReaderError, match="changed_during_capture"):
+            reader.check_root()
     finally:
         reader.close()
 
