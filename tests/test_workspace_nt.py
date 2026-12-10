@@ -20,7 +20,7 @@ from typing import cast
 
 import pytest
 from support.processes import assert_reaped
-from support.windows_links import make_junction
+from support.windows_links import make_junction, make_symlink, mount_volume_at
 
 from airedale import nt_files as nt
 from airedale import nt_storage
@@ -486,9 +486,7 @@ def test_case_flag_set_with_fsutil(root, location):
     path = root if location == "root" else root / "sub"
     result = subprocess.run(["fsutil", "file", "setCaseSensitiveInfo", str(path), "enable"], capture_output=True)
     if result.returncode:
-        if os.environ.get("GITHUB_ACTIONS") == "true":
-            pytest.fail(f"cannot set case flag: {result.stderr.decode(errors='replace')}")
-        pytest.skip("case-sensitive directory flag not available")
+        pytest.skip("fsutil cannot set the case flag on this runner")
     try:
         if location == "root":
             with pytest.raises(ReaderError, match="unsafe_platform"):
@@ -648,3 +646,405 @@ async def test_git_baseline_provenance_junction(private_location, tmp_path, case
             assert not list((base / "airedale").iterdir())
     finally:
         recorder.close()
+
+
+def _init_capture_git(workspace):
+    env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+    env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
+
+    def git(*args):
+        return subprocess.run(["git", *args], cwd=workspace, check=True, env=env, capture_output=True)
+
+    git("init", "-q")
+    git("config", "user.name", "Test")
+    git("config", "user.email", "test@example.invalid")
+    git("config", "core.symlinks", "true")
+    (workspace / "tracked").write_bytes(b"initial\n")
+    git("add", "tracked")
+    git("commit", "-qm", "initial")
+    return git
+
+
+def _system_volume(path) -> tuple[Path, str]:
+    if sys.platform != "win32":
+        pytest.skip("Windows NT API required")
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    volume_path = ctypes.create_unicode_buffer(32768)
+    volume_name = ctypes.create_unicode_buffer(32768)
+    get_path = kernel.GetVolumePathNameW
+    get_path.argtypes = [ctypes.c_wchar_p, ctypes.c_wchar_p, ctypes.c_uint32]
+    get_path.restype = ctypes.c_int
+    get_name = kernel.GetVolumeNameForVolumeMountPointW
+    get_name.argtypes = [ctypes.c_wchar_p, ctypes.c_wchar_p, ctypes.c_uint32]
+    get_name.restype = ctypes.c_int
+    assert get_path(str(path), volume_path, len(volume_path))
+    assert get_name(volume_path.value, volume_name, len(volume_name))
+    return Path(volume_path.value), volume_name.value
+
+
+def _set_file_attributes(path, attributes):
+    if sys.platform != "win32":
+        pytest.skip("Windows NT API required")
+    set_attributes = ctypes.WinDLL("kernel32", use_last_error=True).SetFileAttributesW
+    set_attributes.argtypes = [ctypes.c_wchar_p, ctypes.c_uint32]
+    set_attributes.restype = ctypes.c_int
+    assert set_attributes(str(path), attributes)
+
+
+def _allow_mount_marker(workspace, relative_marker):
+    parts = ("link", *relative_marker.parts)
+    lines = []
+    for i in range(1, len(parts)):
+        parent = "/" + "/".join(parts[:i])
+        child = parent + "/" + parts[i]
+        lines.extend((parent + "/*", "!" + child + ("/" if i < len(parts) - 1 else "")))
+    (workspace / ".gitignore").write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
+
+
+@pytest.mark.parametrize("mode", ["files", "git"])
+@pytest.mark.parametrize("kind", ["junction", "directory_symlink", "file_symlink", "mount"])
+async def test_links_not_followed(private_location, tmp_path, mode, kind):
+    _, workspace, clone = private_location
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    marker = outside / "marker"
+    marker.write_bytes(b"outside marker")
+    link = workspace / "link"
+    if mode == "git":
+        _init_capture_git(workspace)
+        if kind == "mount":
+            volume_root, _ = _system_volume(marker)
+            _allow_mount_marker(workspace, marker.relative_to(volume_root))
+    recorder = (
+        capture.FilesCapture(workspace, capture.WorkdirCaptureConfig(), capture.CopyGuard(set(), set()), ())
+        if mode == "files"
+        else capture.GitCapture(workspace, clone, capture.WorkdirCaptureConfig(), capture.CopyGuard(set(), set()), ())
+    )
+    try:
+        await recorder.baseline()
+        assert recorder.error is None
+        if kind == "junction":
+            make_junction(link, outside)
+        elif kind == "directory_symlink":
+            make_symlink(link, outside, directory=True)
+        elif kind == "file_symlink":
+            make_symlink(link, marker)
+        else:
+            _, volume = _system_volume(marker)
+            link.mkdir()
+            mount_volume_at(link, volume)
+        result = await recorder.capture()
+        assert "outside marker" not in str(result)
+        assert not any(entry["path"].startswith("link/") for entry in result["files"])
+        if mode == "files" or kind in ("directory_symlink", "file_symlink"):
+            entry = next(entry for entry in result["files"] if entry["path"] == "link")
+            assert entry["kind"] == "symlink" and entry["text_omitted"] == "not_a_file"
+            assert "content" not in entry and "patch" not in entry
+        else:
+            assert result["status"] == "partial" and result["reason"] == "changed_during_capture"
+    finally:
+        recorder.close()
+        if link.exists() or link.is_symlink():
+            if kind == "file_symlink":
+                link.unlink()
+            else:
+                os.rmdir(link)
+
+
+@pytest.mark.parametrize("kind", ["mount", "case_sensitive", "offline"])
+async def test_git_baseline_provenance_refused(private_location, tmp_path, monkeypatch, kind):
+    base, workspace, clone = private_location
+    _init_capture_git(workspace)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    marker = outside / "marker"
+    marker.write_bytes(b"outside marker")
+    link = workspace / "link"
+    active = False
+    original_query = nt.query_information
+
+    def query(handle, information_class, size, *, volume=False):
+        if active and kind == "case_sensitive" and information_class == 71 and not volume:
+            return struct.pack("<I", 1)
+        return original_query(handle, information_class, size, volume=volume)
+
+    def hook(args):
+        nonlocal active
+        if "diff-index" in args:
+            active = True
+
+    monkeypatch.setattr(nt, "query_information", query)
+    if kind == "mount":
+        volume_root, volume = _system_volume(marker)
+        _allow_mount_marker(workspace, marker.relative_to(volume_root))
+        link.mkdir()
+        mount_volume_at(link, volume)
+    else:
+        link.mkdir()
+        (link / "marker").write_bytes(b"outside marker")
+        if kind == "offline":
+            _set_file_attributes(link / "marker", 0x1000)
+    recorder = capture.GitCapture(
+        workspace, clone, capture.WorkdirCaptureConfig(), capture.CopyGuard(set(), set()), (), command_hook=hook
+    )
+    try:
+        await recorder.baseline()
+        result = await recorder.capture()
+        assert active
+        assert result["status"] == "error" and result["reason"] == "git_unsafe" and not result["files"]
+        assert "outside marker" not in str(result) and recorder.private is None
+        assert not list((base / "airedale").iterdir())
+    finally:
+        recorder.close()
+        if kind == "mount":
+            os.rmdir(link)
+        elif kind == "offline":
+            _set_file_attributes(link / "marker", 0x80)
+
+
+async def test_git_baseline_tracked_link_with_symlinks_disabled(private_location):
+    _, workspace, clone = private_location
+    git = _init_capture_git(workspace)
+    make_symlink(workspace / "link", workspace / "tracked")
+    git("add", "link")
+    git("commit", "-qm", "link")
+    (workspace / "link").unlink()
+    git("config", "core.symlinks", "false")
+    git("checkout", "--", "link")
+    assert not (workspace / "link").is_symlink() and (workspace / "link").is_file()
+    recorder = capture.GitCapture(workspace, clone, capture.WorkdirCaptureConfig(), capture.CopyGuard(set(), set()), ())
+    try:
+        await recorder.baseline()
+        assert recorder.error is None
+    finally:
+        recorder.close()
+
+
+async def test_git_baseline_deleted_directory_symlink(private_location, tmp_path):
+    _, workspace, clone = private_location
+    _init_capture_git(workspace)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "marker").write_bytes(b"outside marker")
+    link = workspace / "link"
+    make_symlink(link, outside, directory=True)
+    recorder = capture.GitCapture(workspace, clone, capture.WorkdirCaptureConfig(), capture.CopyGuard(set(), set()), ())
+    try:
+        await recorder.baseline()
+        assert recorder.error is None
+        os.rmdir(link)
+        result = await recorder.capture()
+        (entry,) = result["files"]
+        assert entry["path"] == "link" and entry["change"] == "deleted" and entry["kind"] == "symlink"
+        assert "outside marker" not in str(result)
+    finally:
+        recorder.close()
+
+
+@pytest.mark.parametrize("kind", ["file", "directory"])
+async def test_listing_replacement_refused(tmp_path, kind):
+    root = tmp_path / "workspace"
+    root.mkdir()
+    path = root / "item"
+    recorder = capture.FilesCapture(root, capture.WorkdirCaptureConfig(), capture.CopyGuard(set(), set()), ())
+    try:
+        await recorder.baseline()
+        if kind == "file":
+            path.write_bytes(b"old")
+        else:
+            path.mkdir()
+            (path / "old").write_bytes(b"old")
+        done = False
+
+        def hook(phase, name):
+            nonlocal done
+            if not done and phase == "before_stat" and name == "item":
+                done = True
+                path.rename(root / "old-item")
+                if kind == "file":
+                    path.write_bytes(b"new marker")
+                else:
+                    path.mkdir()
+                    (path / "marker").write_bytes(b"new marker")
+
+        assert recorder.reader is not None
+        recorder.reader.hook = hook
+        result = await recorder.capture()
+        assert done and result["status"] == "partial" and result["reason"] == "changed_during_capture"
+        assert "new marker" not in str(result)
+    finally:
+        recorder.close()
+
+
+@pytest.mark.parametrize("name", ["CON", "nul.txt", "COM¹", "trail.", "trail "])
+async def test_unsafe_names_refused(tmp_path, monkeypatch, name):
+    root = tmp_path / "workspace"
+    root.mkdir()
+    recorder = capture.FilesCapture(root, capture.WorkdirCaptureConfig(), capture.CopyGuard(set(), set()), ())
+    path = "\\\\?\\" + str(root / name)
+    try:
+        await recorder.baseline()
+        with open(path, "wb") as file:
+            file.write(b"not safe")
+        original_open = nt.open_handle
+        opened = []
+
+        def open_handle(part, **kwargs):
+            opened.append(part)
+            return original_open(part, **kwargs)
+
+        monkeypatch.setattr(nt, "open_handle", open_handle)
+        result = await recorder.capture()
+        assert result["status"] == "partial" and result["reason"] == "changed_during_capture"
+        assert name not in opened and "not safe" not in str(result)
+    finally:
+        recorder.close()
+        if os.path.exists(path):
+            os.unlink(path)
+
+
+async def test_git_capture_writer_opens_during_read(private_location, monkeypatch):
+    _, workspace, clone = private_location
+    _init_capture_git(workspace)
+    path = workspace / "tracked"
+    recorder = capture.GitCapture(workspace, clone, capture.WorkdirCaptureConfig(), capture.CopyGuard(set(), set()), ())
+    original_read = os.read
+    errors = []
+    armed = False
+
+    def read(fd, size):
+        nonlocal armed
+        if armed:
+            armed = False
+            try:
+                path.write_bytes(b"outside writer")
+            except PermissionError as exc:
+                errors.append(getattr(exc, "winerror", None))
+        return original_read(fd, size)
+
+    def hook(phase, name):
+        nonlocal armed
+        if phase == "before_read" and name == "tracked":
+            armed = True
+
+    try:
+        await recorder.baseline()
+        assert recorder.error is None
+        path.write_bytes(b"changed\n")
+        recorder.hook = hook
+        monkeypatch.setattr(module.os, "read", read)
+        result = await recorder.capture()
+        assert errors == [32]
+        assert result["status"] == "ok" and "+changed" in result["files"][0]["patch"]
+        assert "outside writer" not in str(result)
+    finally:
+        recorder.close()
+
+
+async def test_operator_link_in_capture(tmp_path):
+    root = tmp_path / "workspace"
+    root.mkdir()
+    operator = tmp_path / "operator"
+    operator.mkdir()
+    target = tmp_path / "target"
+    target.mkdir()
+    make_symlink(operator / "auth.json", target, directory=True)
+    recorder = capture.FilesCapture(
+        root,
+        capture.WorkdirCaptureConfig(),
+        capture.CopyGuard(set(), set()),
+        (),
+        prepare_guard=lambda reader: capture.CopyGuard.baseline(operator, tmp_path / "no-pi"),
+    )
+    try:
+        await recorder.baseline()
+        result = await recorder.capture()
+        assert result["status"] == "error" and result["reason"] == "guard_incomplete" and not result["files"]
+    finally:
+        recorder.close()
+
+
+async def test_write_target_credential_copy(root):
+    data = b"original"
+    guard = capture.CopyGuard({(len(data), hashlib.sha256(data).hexdigest())}, set())
+    reader = WorkspaceReader(root)
+    try:
+        guard.remember_write_target(reader, root, "sub/file")
+    finally:
+        reader.close()
+    recorder = capture.FilesCapture(root, capture.WorkdirCaptureConfig(), guard, ())
+    try:
+        await recorder.baseline()
+        (root / "sub" / "file").write_bytes(b"changed")
+        result = await recorder.capture()
+        (entry,) = result["files"]
+        assert entry["path"] == "sub/file" and entry["text_omitted"] == "credential_copy"
+        assert entry["size"] is entry["sha256"] is entry["binary"] is None
+        assert "changed" not in str(entry)
+    finally:
+        recorder.close()
+
+
+async def test_long_path_git_mode(private_location):
+    _, workspace, clone = private_location
+    _init_capture_git(workspace)
+    directory = workspace
+    for index in range(8):
+        directory = directory / (f"part{index}-" + "x" * 34)
+        os.mkdir("\\\\?\\" + str(directory))
+    path = directory / "file"
+    assert len(str(path)) > 260
+    with open("\\\\?\\" + str(path), "wb") as file:
+        file.write(b"old\n")
+    recorder = capture.GitCapture(workspace, clone, capture.WorkdirCaptureConfig(), capture.CopyGuard(set(), set()), ())
+    try:
+        await recorder.baseline()
+        assert recorder.error is None
+        with open("\\\\?\\" + str(path), "wb") as file:
+            file.write(b"new\n")
+        result = await recorder.capture()
+        assert result["status"] == "ok", result
+        assert any(entry["path"] == path.relative_to(workspace).as_posix() for entry in result["files"])
+    finally:
+        recorder.close()
+
+
+async def test_handle_count_stable(tmp_path):
+    if sys.platform != "win32":
+        pytest.skip("Windows NT API required")
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    get_process = kernel.GetCurrentProcess
+    get_process.argtypes = []
+    get_process.restype = ctypes.c_void_p
+    get_count = kernel.GetProcessHandleCount
+    get_count.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32)]
+    get_count.restype = ctypes.c_int
+
+    def count():
+        result = ctypes.c_uint32()
+        assert get_count(get_process(), ctypes.byref(result))
+        return result.value
+
+    root = tmp_path / "workspace"
+    root.mkdir()
+    recorder = capture.FilesCapture(root, capture.WorkdirCaptureConfig(), capture.CopyGuard(set(), set()), ())
+    unsafe = "\\\\?\\" + str(root / "CON")
+    try:
+        await recorder.baseline()
+        (root / "dir").mkdir()
+        (root / "dir" / "file").write_bytes(b"file")
+        (root / "locked").write_bytes(b"locked")
+        make_symlink(root / "link", root / "dir", directory=True)
+        with open(unsafe, "wb") as file:
+            file.write(b"unsafe")
+        with (root / "locked").open("r+b"):
+            await recorder.capture()
+            before = count()
+            for _ in range(20):
+                result = await recorder.capture()
+                assert result["status"] == "partial" and result["reason"] == "changed_during_capture"
+            assert count() == before
+    finally:
+        recorder.close()
+        if os.path.exists(unsafe):
+            os.unlink(unsafe)

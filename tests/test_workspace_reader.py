@@ -53,7 +53,6 @@ def swap_to_link(root, outside):
     link_to(root / "d", outside, directory=True)
 
 
-@pytest.mark.skipif(windows, reason="POSIX only: Git blob checks; Windows: test_git_baseline_blob_proof")
 @pytest.mark.parametrize("algorithm", ["sha1", "sha256"])
 @pytest.mark.parametrize("data", [b"", b"hello\n", b"a" * (module._READ_SIZE + 1)])
 def test_git_blob_id_matches_git(tmp_path, algorithm, data):
