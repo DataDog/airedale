@@ -489,6 +489,10 @@ task has more than one check of the same type.
 | `tool_calls` | `forbid`, `require`: lists of tool names; at least one must be non-empty | Fraction of rules that hold. A trailing `*` matches a prefix. |
 | `latency` | `max_ms`: positive integer, or use the task's `latency_threshold_ms` | 1 when agent run time is within the limit; otherwise 0. |
 
+Regex patterns are trusted configuration. Python's regex engine has no timeout;
+a slow pattern can block other cells and delay cancellation, even when it runs
+in a thread.
+
 JSON comparison is recursive and type-sensitive: a Boolean does not equal a
 number. An answer can be JSON or contain exactly one fenced JSON block. A
 non-finite number or a TOML date in `expected` is not allowed.
