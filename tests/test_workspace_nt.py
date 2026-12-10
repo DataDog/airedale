@@ -542,8 +542,12 @@ def test_root_case_flag_changes_after_open(root, monkeypatch, result):
 
 
 @pytest.mark.parametrize("location", ["root", "subdirectory"])
-def test_case_flag_set_with_fsutil(root, location):
+def test_case_flag_set_with_fsutil(tmp_path, location):
+    root = tmp_path / "root"
+    root.mkdir()
     path = root if location == "root" else root / "sub"
+    if location == "subdirectory":
+        path.mkdir()
     result = subprocess.run(["fsutil", "file", "setCaseSensitiveInfo", str(path), "enable"], capture_output=True)
     if result.returncode:
         pytest.skip("fsutil cannot set the case flag on this runner")
@@ -551,7 +555,10 @@ def test_case_flag_set_with_fsutil(root, location):
         query = subprocess.run(["fsutil", "file", "queryCaseSensitiveInfo", str(path)], capture_output=True)
         print(f"fsutil set: {result.stdout!r} {result.stderr!r}")
         print(f"fsutil query ({query.returncode}): {query.stdout!r} {query.stderr!r}")
-        assert query.returncode == 0
+        assert query.returncode == 0 and b"enabled" in query.stdout.lower()
+        if location == "root":
+            (root / "sub").mkdir()
+        (root / "sub" / "file").write_bytes(b"original")
         if location == "root":
             with pytest.raises(ReaderError, match="unsafe_platform"):
                 WorkspaceReader(root)
@@ -563,6 +570,9 @@ def test_case_flag_set_with_fsutil(root, location):
             finally:
                 reader.close()
     finally:
+        (root / "sub" / "file").unlink(missing_ok=True)
+        if location == "root" and (root / "sub").exists():
+            (root / "sub").rmdir()
         subprocess.run(
             ["fsutil", "file", "setCaseSensitiveInfo", str(path), "disable"], check=True, capture_output=True
         )
