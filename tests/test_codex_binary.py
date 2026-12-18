@@ -32,6 +32,7 @@ def fake_responses():
         actions = []
         include_usage = True
         shell_line = ""
+        search_query = "goal"
 
         def log_message(self, format, *args):
             pass
@@ -88,6 +89,15 @@ def fake_responses():
                 }
             elif action == "shell":
                 item = self.shell_call(request, index)
+            elif action == "search":
+                item = {
+                    "type": "tool_search_call",
+                    "id": f"item_{index}",
+                    "call_id": f"call_{index}",
+                    "status": "completed",
+                    "execution": "client",
+                    "arguments": {"query": self.search_query},
+                }
             else:
                 item = {
                     "type": "function_call",
@@ -220,18 +230,73 @@ def run_binary(
     return runner, result
 
 
+def _deferred_namespaces(request: dict) -> set[str]:
+    namespaces = set()
+    for message in request["input"]:
+        if message.get("role") != "developer":
+            continue
+        for part in message.get("content", []):
+            text = part.get("text", "")
+            if "<tools>" not in text:
+                continue
+            block = text.split("<tools>", 1)[1].split("</tools>", 1)[0]
+            assert "Deferred tool namespaces:" in block
+            listing = block.split("Deferred tool namespaces:", 1)[1]
+            namespaces.update(
+                line[2:].split(":", 1)[0].strip() for line in listing.splitlines() if line.startswith("- ")
+            )
+    return namespaces
+
+
 @pytest.mark.parametrize(
-    "allowed,mcp", [(None, False), ([], False), (["Read", "Grep"], False), (["Task"], False), ([], True), (None, True)]
+    "allowed,mcp,expected_namespaces",
+    [
+        (None, False, {"goals", "multi_agent_v1"}),
+        ([], False, set()),
+        (["Read", "Grep"], False, set()),
+        (["Task"], False, {"multi_agent_v1"}),
+        (["get_goal"], False, {"goals"}),
+        ([], True, {"mcp__echo"}),
+        (None, True, {"goals", "mcp__echo", "multi_agent_v1"}),
+    ],
 )
-def test_declared_tools_match_report(tmp_path, fake_responses, allowed, mcp):
+def test_declared_tools_match_report(tmp_path, fake_responses, allowed, mcp, expected_namespaces):
     runner, _ = run_binary(tmp_path, fake_responses, allowed=allowed, mcp=mcp)
-    tools = fake_responses[0].requests[0]["tools"]
+    request = fake_responses[0].requests[0]
+    tools = request["tools"]
     names = {tool.get("name", tool.get("type")) for tool in tools}
     if names & {"exec_command", "write_stdin"}:
         names -= {"exec_command", "write_stdin"}
         names.add("shell")
     assert names == set(runner._effective_builtin_tools())
-    assert "request_user_input" not in names
+    assert all("request_user_input" not in name for name in names)
+    assert all("request_user_input" not in child.get("name", "") for tool in tools for child in tool.get("tools", []))
+    namespaces = _deferred_namespaces(request)
+    assert namespaces == expected_namespaces
+    assert "message_user" not in namespaces
+
+
+@pytest.mark.parametrize(
+    "allowed,expected",
+    [
+        (None, {"create_goal", "get_goal", "update_goal"}),
+        (["get_goal"], {"create_goal", "get_goal", "update_goal"}),
+        (["Task"], set()),
+    ],
+)
+def test_goal_tools_found_by_tool_search(tmp_path, fake_responses, allowed, expected):
+    handler = fake_responses[0]
+    handler.actions = ["search", "answer"]
+    run_binary(tmp_path, fake_responses, allowed=allowed)
+    assert len(handler.requests) == 2
+    [output] = [item for item in handler.requests[1]["input"] if item.get("type") == "tool_search_output"]
+    goal_tools = {
+        tool["name"]
+        for namespace in output["tools"]
+        if namespace.get("name") == "goals"
+        for tool in namespace.get("tools", [])
+    }
+    assert goal_tools == expected
 
 
 def test_slow_mcp_server_reaches_first_request(tmp_path, fake_responses):
