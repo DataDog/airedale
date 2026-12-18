@@ -234,8 +234,12 @@ Notes:
   `request_user_input`; `apply_patch` remains declared, but denied approvals and
   the read-only sandbox (the default `codex_sandbox`) prevent writes when edits
   are not allowed; a writable sandbox lets `apply_patch` and the shell write in
-  the workdir. MCP servers
-  can add `tool_search` and resource tools; other models can declare different
+  the workdir. The report lists the direct tools of the first model request: for
+  a catalog model with tool search, goal and sub-agent tools are deferred and
+  found through `tool_search`. The sub-agent group also declares
+  `list_agent_models`, which does not allow that group; MCP servers add
+  `tool_search` and resource tools. The user-input override also removes the
+  deferred `message_user.request_user_input`. Other models can declare different
   tools. For pi the
   list becomes `--tools` (Claude names such as `Read`/`Glob` are mapped to the pi
   tools `read`/`find`; "all" = `PI_BUILTIN_TOOLS`), plus `mcp__*` when any MCP
@@ -279,7 +283,9 @@ Notes:
   gateway path (DNS and a localhost server reachable; a turn that repeats the
   sandbox preset loses the network). The `CodexRunner` agent-turn check also
   passed with 0.174.0 on macOS, with DNS and a localhost server reachable with
-  network access and blocked without it. The README gives `danger-full-access`
+  network access and blocked without it. With 0.177.4, macOS CI passes
+  `test_agent_turn_network_access`: a local server is reachable with network
+  access and blocked without it; DNS was not checked again. The README gives `danger-full-access`
   as a last resort on an isolated runner if agent commands still cannot reach
   the network, always with `codex_network_access = false` (a `[defaults]`
   value of `true` would otherwise fail validation).

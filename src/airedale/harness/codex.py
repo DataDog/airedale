@@ -121,15 +121,14 @@ CODEX_EFFORTS: tuple[str, ...] = ("none", "minimal", "low", "medium", "high", "x
 CODEX_FRAMEWORK = "OpenAI Codex"
 # Custom model-provider id registered through config overrides for gateway use.
 CODEX_GATEWAY_PROVIDER_ID = "dd_ai_devx_gateway"
-# The default inventory is based on a model in the pinned Codex catalog.
+# Direct tools in the first request for a model in the pinned Codex catalog.
+# Deferred tools are found through tool_search.
 CODEX_BUILTIN_TOOLS: tuple[str, ...] = (
     "shell",
     "apply_patch",
     "web_search",
     "view_image",
-    "get_goal",
-    "create_goal",
-    "update_goal",
+    "list_agent_models",
     "tool_search",
 )
 CODEX_UNREMOVABLE_BUILTIN_TOOLS: tuple[str, ...] = ("apply_patch",)
@@ -235,9 +234,9 @@ def codex_tool_plan(allowed: tuple[str, ...] | None, *, has_mcp_servers: bool) -
         for name in ("shell", "apply_patch", "web_search", "update_plan", "view_image")
         if name in groups or name == "apply_patch"
     ]
-    if "goals" in groups:
-        reported.extend(("get_goal", "create_goal", "update_goal"))
-    if "multi_agent" in groups or has_mcp_servers:
+    if "multi_agent" in groups:
+        reported.append("list_agent_models")
+    if "goals" in groups or "multi_agent" in groups or has_mcp_servers:
         reported.append("tool_search")
     reported.extend(resources)
     unremovable = () if "apply_patch" in groups else CODEX_UNREMOVABLE_BUILTIN_TOOLS
@@ -405,7 +404,7 @@ class CodexRunner(DecoratorSpanAgentRunner):
         return metadata
 
     def _effective_builtin_tools(self) -> tuple[str, ...]:
-        """Report the tools expected for a model in the pinned Codex catalog."""
+        """Report the direct tools of the first model request for the pinned catalog."""
         return codex_tool_plan(self.allowed_builtin_tools, has_mcp_servers=bool(self.mcp_servers)).reported_tools
 
     async def _run_agent(

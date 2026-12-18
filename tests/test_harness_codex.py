@@ -1086,7 +1086,18 @@ class TestCodexToolPlan:
         plan = codex_tool_plan(None, has_mcp_servers=False)
         assert plan.config_overrides == ("tools.experimental_request_user_input.enabled=false",)
         assert plan.approval_mode == ApprovalMode.auto_review
-        assert plan.reported_tools == CODEX_BUILTIN_TOOLS
+        assert (
+            plan.reported_tools
+            == CODEX_BUILTIN_TOOLS
+            == (
+                "shell",
+                "apply_patch",
+                "web_search",
+                "view_image",
+                "list_agent_models",
+                "tool_search",
+            )
+        )
 
     def test_empty_list(self):
         plan = codex_tool_plan((), has_mcp_servers=False)
@@ -1108,7 +1119,26 @@ class TestCodexToolPlan:
     def test_task_turns_on_sub_agents(self):
         plan = codex_tool_plan(("Task",), has_mcp_servers=False)
         assert "features.multi_agent=false" not in plan.config_overrides
+        assert plan.reported_tools == ("apply_patch", "list_agent_models", "tool_search")
+
+    @pytest.mark.parametrize("name", ["get_goal", "create_goal", "update_goal"])
+    def test_goal_names_allow_goals(self, name):
+        plan = codex_tool_plan((name,), has_mcp_servers=False)
+        assert "features.goals=false" not in plan.config_overrides
+        assert "features.multi_agent=false" in plan.config_overrides
         assert plan.reported_tools == ("apply_patch", "tool_search")
+        assert plan.ignored == ()
+
+    def test_task_and_goal_report_search_once(self):
+        plan = codex_tool_plan(("Task", "get_goal"), has_mcp_servers=False)
+        assert plan.reported_tools == ("apply_patch", "list_agent_models", "tool_search")
+        assert plan.reported_tools.count("tool_search") == 1
+
+    def test_list_agent_models_is_ignored(self):
+        plan = codex_tool_plan(("list_agent_models",), has_mcp_servers=False)
+        assert plan.ignored == ("list_agent_models",)
+        assert "features.multi_agent=false" in plan.config_overrides
+        assert plan.reported_tools == ("apply_patch",)
 
     def test_ignored_names(self, fake_codex, tmp_path, caplog):
         fake_codex.handle.events = [_completed()]
