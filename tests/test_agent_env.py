@@ -29,6 +29,27 @@ def test_rules(name, allow, deny, removed, windows, expected):
     assert inherited(name, EnvRules(allow, deny, removed), windows=windows) is expected
 
 
+def test_shell_start_names_follow_parent():
+    result = resolve({}, provider="anthropic")
+    assert {"PWD", "SHLVL"} <= set(result.rules.always_remove)
+
+    parent = {"SHLVL": "3", "PWD": "/w"}
+    result = resolve(parent, provider="anthropic")
+    assert not {"PWD", "SHLVL"} & set(result.rules.always_remove)
+    assert result.env == parent
+
+    result = resolve({"shlvl": "1"}, provider="anthropic", windows=False)
+    assert "PWD" in result.rules.always_remove
+    assert "SHLVL" not in result.rules.always_remove
+    assert result.env == {"shlvl": "1"}
+
+    result = resolve({"PATH": "/bin"}, provider="anthropic")
+    assert result.env == {"PATH": "/bin"}
+    assert result.keep == ()
+    assert result.report.passed == ("PATH",)
+    assert result.report.removed == ()
+
+
 def test_credentials_and_gateway_names():
     parent = {"ANTHROPIC_API_KEY": "a", "OPENAI_API_KEY": "b", "GATEWAY_KEY": "c"}
     native = resolve(parent, provider="anthropic", gateway_names=["gateway_key", "anthropic_api_key"])

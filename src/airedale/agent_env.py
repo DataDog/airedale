@@ -43,6 +43,7 @@ PI_SESSION_NAMES = frozenset(
 )
 CLAUDE_RUNTIME_NAMES = frozenset({"CLAUDE_CODE_ENTRYPOINT", "CLAUDE_AGENT_SDK_VERSION", "PWD"})
 WINDOWS_REQUIRED_NAMES = frozenset({"SYSTEMROOT", "WINDIR", "SYSTEMDRIVE", "COMSPEC", "PATHEXT"})
+SHELL_START_NAMES = frozenset({"PWD", "SHLVL"})
 LAUNCH_VARIABLE = "AIREDALE_ENV_LAUNCH"
 RESERVED_SET_NAMES = frozenset().union(
     *PROVIDER_CREDENTIALS.values(),
@@ -166,6 +167,9 @@ def resolve(
         allow=allow,
         deny=deny,
     )
+    # Shell wrappers for long or spaced interpreter paths add environment names.
+    absent = SHELL_START_NAMES - {name.upper() for name in parent}
+    rules = EnvRules(rules.allow, rules.deny, tuple(sorted({*rules.always_remove, *absent})))
     env = {
         identity(name, windows=windows): value
         for name, value in parent.items()
