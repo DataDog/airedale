@@ -174,6 +174,8 @@ The [CI workflow](./.github/workflows/ci.yml) runs four jobs:
    - `uv run ruff check --no-fix .` — lint.
    - `uv run pyright` — type check of `src` and `tests` against the pinned
      dependency types.
+   - `uv run pyright --pythonplatform Darwin` — the same type check as on
+     macOS, so code that runs only on macOS is also checked.
 2. **test (py3.11 – py3.14):** `uv run pytest` on every supported Python version.
 3. **test-windows (py3.13):** the whole suite on `windows-latest`.
 4. **test-macos (py3.13):** the whole suite on `macos-15`, with one result line
@@ -227,8 +229,9 @@ uv run ruff check . --fix
 uv run ruff format --check .
 uv run ruff check --no-fix .
 
-# Type check
-uv run pyright
+# Type check as on Linux (like CI), then as on macOS
+uv run pyright --pythonplatform Linux
+uv run pyright --pythonplatform Darwin
 
 # Tests
 uv run pytest
