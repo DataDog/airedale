@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 import sys
 import time
@@ -15,11 +16,13 @@ import pytest
 from codex_cli_bin import bundled_path_dir
 from openai_codex.client import CodexClient, CodexConfig
 from support.env_markers import GATEWAY_NAME, assert_hidden, seed
+from support.launcher_wrapper import shell_wrapped_launcher
 
 from airedale.agent_env import find_launcher
 from airedale.config.experiment import EnvConfig
 from airedale.harness import codex
 
+BASH = shutil.which("bash")
 FAKE_CLI = Path(__file__).parent / "support" / "env_record_cli.py"
 
 
@@ -32,6 +35,36 @@ def test_marker_recorder_detects_unfiltered_environment(tmp_path, monkeypatch):
     assert set(markers.values()) <= set(observed["marker_values"])
     with pytest.raises(AssertionError):
         assert_hidden(observed, markers)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX shell wrapper")
+@pytest.mark.skipif(BASH is None, reason="bash not found")
+def test_shell_wrapper_adds_no_codex_names(tmp_path, monkeypatch):
+    assert BASH is not None
+    wrapper = shell_wrapped_launcher(tmp_path, BASH)
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "operator"))
+    monkeypatch.delenv("SHLVL", raising=False)
+    monkeypatch.delenv("PWD", raising=False)
+    record = tmp_path / "env.json"
+    original_spec = codex.launch_spec
+
+    def fake_spec(**kwargs):
+        kwargs["target"] = [sys.executable, str(FAKE_CLI), str(record), "[]", "0"]
+        return original_spec(**kwargs)
+
+    monkeypatch.setattr(codex, "launch_spec", fake_spec)
+    runner = codex.CodexRunner(cwd=tmp_path, env_policy=EnvConfig())
+    client = CodexClient(CodexConfig(codex_bin=str(wrapper), cwd=str(tmp_path), env=runner._codex_env()))
+    try:
+        client.start()
+        deadline = time.monotonic() + 5
+        while not record.exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        observed = json.loads(record.read_text())
+    finally:
+        client.close()
+    assert "SHLVL" not in observed["names"]
+    assert "PWD" not in observed["names"]
 
 
 @pytest.mark.parametrize("path_value", [None, "custom-path", "inherited"])
