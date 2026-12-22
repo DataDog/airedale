@@ -277,18 +277,23 @@ Notes:
   turn policy replaces the thread policy for that turn and the next ones
   (checked against the `openai-codex` 0.172.0 app-server). The span metadata
   records `codex_sandbox` (and `codex_network_access` when on). macOS:
-  openai/codex#10390 (Seatbelt ignores `network_access`, DNS blocked) did not
-  reproduce with 0.172.0 in `workspace-write` with network, in `command/exec`
-  and in a `CodexRunner` agent turn driven by a local fake model through the
-  gateway path (DNS and a localhost server reachable; a turn that repeats the
-  sandbox preset loses the network). The `CodexRunner` agent-turn check also
-  passed with 0.174.0 on macOS, with DNS and a localhost server reachable with
-  network access and blocked without it. With 0.177.4, macOS CI passes
-  `test_agent_turn_network_access`: a local server is reachable with network
-  access and blocked without it; DNS was not checked again. The README gives `danger-full-access`
-  as a last resort on an isolated runner if agent commands still cannot reach
-  the network, always with `codex_network_access = false` (a `[defaults]`
-  value of `true` would otherwise fail validation).
+  openai/codex#10390 reports that, in the Codex CLI, Seatbelt ignores
+  `network_access` and the outbound connections of commands time out. With
+  0.172.0 in `workspace-write` with network, in `command/exec` and in a
+  `CodexRunner` agent turn driven by a local fake model through the gateway
+  path, DNS and a localhost server were reachable (a turn that repeats the
+  sandbox preset loses the network). With 0.177.4 on macOS 27.3, the
+  `CodexRunner` agent-turn check had DNS and a localhost server reachable with
+  network access and blocked without it; macOS CI
+  (`test_agent_turn_network_access`) checks only the localhost server. These
+  checks do not repeat the CLI scenario of openai/codex#10390. Check DNS with
+  the system resolver (`socket.getaddrinfo`), not `dig` or `nslookup`: they
+  send their own queries and do not use the macOS resolver socket, so they can
+  resolve a name that the agent commands cannot. The README gives
+  `danger-full-access` as a last resort on an isolated runner if agent
+  commands still cannot reach the network, always with
+  `codex_network_access = false` (a `[defaults]` value of `true` would
+  otherwise fail validation).
   Re-check on a Codex upgrade.
 - A scenario need not reference any MCP server — scenarios with no MCP servers
   are valid (model answers from skills/builtins only).
