@@ -31,7 +31,7 @@ from ddtrace.llmobs import LLMObs
 from airedale import dataset as dataset_module
 from airedale.agent_env import find_launcher
 from airedale.config import ConfigError
-from airedale.config.experiment import HARNESS_NATIVE, LatencyEvaluatorConfig, WriteStep
+from airedale.config.experiment import HARNESS_NATIVE, CommandEvaluatorConfig, LatencyEvaluatorConfig, WriteStep
 from airedale.harness import (
     check_cell_for_codex,
     check_scenario_for_pi,
@@ -62,6 +62,7 @@ from airedale.workspace_capture import (
     metadata_summary,
     write_failed_run_report,
 )
+from airedale.workspace_checks import command_environment, internal_error_record, run_command_checks
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -416,6 +417,7 @@ async def _run_cell(
         system_prompt = f"{system_prompt}\n\n{scenario.system_prompt}"
 
     cell_mcp_servers = [McpServerSpec.from_config(server) for server in scenario.mcp_servers]
+    commands = [entry for entry in task.evaluators if isinstance(entry, CommandEvaluatorConfig)]
 
     async def _task_body(input_data: dict[str, Any]) -> dict[str, Any]:
         await progress.message(f"running {model.label} / {scenario.name} / {task.id}")
@@ -537,6 +539,20 @@ async def _run_cell(
                         recorder.close()
                     except Exception:
                         logger.warning("Workspace capture cleanup failed")
+            if commands:
+                cell_label = f"{model.label} / {scenario.name} / {task.id}"
+                try:
+                    command_env = command_environment(scenario.env, provider=model.provider, gateway=gateway)
+                except Exception as error:
+                    logger.warning("Command check environment failed inside Airedale (%s)", exception_summary(error))
+                    records = {entry.name: internal_error_record(entry) for entry in commands}
+                    for entry in commands:
+                        await progress.message(f"command check {entry.name} failed inside Airedale: {cell_label}")
+                else:
+                    records = await run_command_checks(
+                        commands, cwd=cwd, env=command_env, cell=cell_label, progress=progress.message
+                    )
+                result.checks = {**(result.checks or {}), "commands": records}
         if capture_config is None:
             _annotate_experiment_usage(result, scenario=scenario.name, model=model.label, task=task.id)
         else:

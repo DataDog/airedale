@@ -12,6 +12,7 @@ from typing import Any
 from ddtrace.llmobs import BaseEvaluator, EvaluatorContext, EvaluatorResult
 
 from airedale.config.experiment import (
+    CommandEvaluatorConfig,
     EvaluatorConfig,
     JsonMatchEvaluatorConfig,
     LatencyEvaluatorConfig,
@@ -201,7 +202,56 @@ class LatencyEvaluator(_Evaluator):
         )
 
 
+class CommandEvaluator(_Evaluator):
+    def _score(self, output: dict[str, Any]) -> tuple[float, str, dict[str, Any]]:
+        checks = output.get("checks")
+        commands = checks.get("commands") if isinstance(checks, dict) else None
+        record = commands.get(self.config.name) if isinstance(commands, dict) else None
+        invalid = "checks.commands entry is missing or invalid"
+        if not isinstance(record, dict):
+            raise DeterministicEvaluatorError(invalid)
+        if "error" in record:
+            reason = record["error"]
+            if reason in ("not_found", "permission_denied", "start_failed"):
+                raise DeterministicEvaluatorError(f"command could not start ({reason})")
+            if reason == "internal_error":
+                raise DeterministicEvaluatorError("command check failed inside Airedale")
+            raise DeterministicEvaluatorError(invalid)
+        exit_code = record.get("exit_code")
+        timed_out = record.get("timed_out")
+        duration = record.get("duration_ms")
+        stdout_bytes = record.get("stdout_bytes")
+        stderr_bytes = record.get("stderr_bytes")
+        report = record.get("report")
+        if (
+            isinstance(exit_code, bool)
+            or not isinstance(exit_code, int)
+            or not isinstance(timed_out, bool)
+            or isinstance(duration, bool)
+            or not isinstance(duration, int | float)
+            or not math.isfinite(duration)
+            or duration < 0
+            or isinstance(stdout_bytes, bool)
+            or not isinstance(stdout_bytes, int)
+            or stdout_bytes < 0
+            or isinstance(stderr_bytes, bool)
+            or not isinstance(stderr_bytes, int)
+            or stderr_bytes < 0
+            or report not in ("none", "written", "not_written")
+        ):
+            raise DeterministicEvaluatorError(invalid)
+        metadata = {
+            key: record[key]
+            for key in ("exit_code", "timed_out", "duration_ms", "stdout_bytes", "stderr_bytes", "report")
+        }
+        if timed_out:
+            return 0.0, "The command timed out.", metadata
+        return float(exit_code == 0), f"The command exited with code {exit_code}.", metadata
+
+
 def build_evaluator(config: EvaluatorConfig) -> BaseEvaluator:
+    if isinstance(config, CommandEvaluatorConfig):
+        return CommandEvaluator(config)
     if isinstance(config, RegexEvaluatorConfig):
         return RegexEvaluator(config)
     if isinstance(config, JsonMatchEvaluatorConfig):
