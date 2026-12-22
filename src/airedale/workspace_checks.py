@@ -136,9 +136,18 @@ async def _clean_process(
         for task in readers:
             if not task.done():
                 task.cancel()
-        await asyncio.gather(*readers, *([exit_task] if exit_task is not None else []), return_exceptions=True)
-        if job is not None:
-            job.close()
+        try:
+            await asyncio.gather(*readers, *([exit_task] if exit_task is not None else []), return_exceptions=True)
+        finally:
+            try:
+                # StreamReader has no public method to close its pipe.
+                for fd in (1, 2):
+                    pipe = process._transport.get_pipe_transport(fd)  # type: ignore[attr-defined]
+                    if pipe is not None:
+                        pipe.close()
+            finally:
+                if job is not None:
+                    job.close()
 
 
 async def _spawn(entry: CommandEvaluatorConfig, cwd: Path, env: Mapping[str, str]) -> asyncio.subprocess.Process:

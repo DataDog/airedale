@@ -219,6 +219,83 @@ async def test_child_sees_filtered_environment(tmp_path):
     assert "AIREDALE_CHECK_SET" in names
 
 
+async def _assert_pipes_closed(pipes):
+    async def wait_closed(pipe):
+        handle = pipe.get_extra_info("pipe")
+        while True:
+            try:
+                handle.fileno()
+            except ValueError:
+                return
+            await asyncio.sleep(0.01)
+
+    await asyncio.wait_for(asyncio.gather(*(wait_closed(pipe) for pipe in pipes)), timeout=5)
+
+
+async def test_cleanup_closes_pipes_without_eof(tmp_path, monkeypatch):
+    process = await checks._spawn(_entry("import time; time.sleep(60)"), tmp_path, os.environ)
+    transport = process._transport  # type: ignore[attr-defined]
+    pipes = [transport.get_pipe_transport(fd) for fd in (1, 2)]
+    assert all(pipe is not None and not pipe.is_closing() for pipe in pipes)
+    assert process.stdout is not None and process.stderr is not None
+    readers = [
+        asyncio.create_task(checks._read(process.stdout, checks._CountingTail())),
+        asyncio.create_task(checks._read(process.stderr, checks._CountingTail())),
+    ]
+    original_stop = checks._stop_process_group
+
+    async def no_stop(process, job):
+        pass
+
+    monkeypatch.setattr(checks, "_stop_process_group", no_stop)
+    monkeypatch.setattr(checks, "COMMAND_DRAIN_SECONDS", 0.01)
+    try:
+        await checks._clean_process(process, None, readers, None)
+        assert process.returncode is None
+        assert all(pipe is not None and pipe.is_closing() for pipe in pipes)
+        assert all(reader.done() for reader in readers)
+        await _assert_pipes_closed(pipes)
+    finally:
+        await _finish_cleanup(original_stop(process, None))
+
+
+async def test_spawn_cancellation_closes_pipes(tmp_path, monkeypatch):
+    created, release = asyncio.Event(), asyncio.Event()
+    processes = []
+    original_spawn, original_stop = checks._spawn, checks._stop_process_group
+
+    async def delayed_spawn(*args, **kwargs):
+        process = await original_spawn(*args, **kwargs)
+        processes.append(process)
+        created.set()
+        await release.wait()
+        return process
+
+    async def no_stop(process, job):
+        pass
+
+    monkeypatch.setattr(checks, "_spawn", delayed_spawn)
+    monkeypatch.setattr(checks, "_stop_process_group", no_stop)
+    task = asyncio.create_task(_run([_entry("import time; time.sleep(60)")], tmp_path))
+    try:
+        await asyncio.wait_for(created.wait(), timeout=15)
+        process = processes[0]
+        transport = process._transport  # type: ignore[attr-defined]
+        pipes = [transport.get_pipe_transport(fd) for fd in (1, 2)]
+        assert all(pipe is not None and not pipe.is_closing() for pipe in pipes)
+        task.cancel()
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert process.returncode is None
+        assert all(pipe is not None and pipe.is_closing() for pipe in pipes)
+        await _assert_pipes_closed(pipes)
+    finally:
+        release.set()
+        for process in processes:
+            await _finish_cleanup(original_stop(process, None))
+
+
 async def test_tails_default_off(tmp_path):
     result = (await _run([_entry("print('output')")], tmp_path))["test"]
     assert result["exit_code"] == 0 and result["report"] == "none"

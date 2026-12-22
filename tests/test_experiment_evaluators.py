@@ -9,6 +9,8 @@ from __future__ import annotations
 import asyncio
 import os
 import sys
+from dataclasses import replace
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -187,9 +189,7 @@ async def test_no_command_after_failed_run(run_cell, ddtrace_experiment, monkeyp
     ddtrace_experiment.use_cell_evaluators = True
     ddtrace_experiment.max_retries = 0
 
-    def no_run(*args, **kwargs):
-        raise AssertionError("commands must not run")
-
+    no_run = AsyncMock(side_effect=AssertionError("commands must not run"))
     monkeypatch.setattr(experiment_module, "run_command_checks", no_run)
 
     class FailedRunner:
@@ -198,18 +198,18 @@ async def test_no_command_after_failed_run(run_cell, ddtrace_experiment, monkeyp
 
     result = await run_cell(lambda cwd: FailedRunner(), task=_task(_command()))
     assert result.rows[0]["output"] is None
+    no_run.assert_not_called()
 
 
 async def test_no_command_after_run_timeout(run_cell, ddtrace_experiment, monkeypatch):
     ddtrace_experiment.use_cell_evaluators = True
     ddtrace_experiment.max_retries = 0
 
-    def no_run(*args, **kwargs):
-        raise AssertionError("commands must not run")
-
+    no_run = AsyncMock(side_effect=AssertionError("commands must not run"))
     monkeypatch.setattr(experiment_module, "run_command_checks", no_run)
     result = await run_cell(lambda cwd: SlowRunner(), task=_task(_command()), timeout_seconds=0.01)
     assert result.rows[0]["output"] is None
+    no_run.assert_not_called()
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX only: workspace capture")
@@ -226,13 +226,30 @@ async def test_commands_run_after_capture_error(run_cell, ddtrace_experiment, mo
     assert result.rows[0]["evaluations"]["command"]["value"] == 1.0
 
 
-async def test_command_output_stays_private(run_cell, ddtrace_experiment, caplog):
+@pytest.mark.parametrize("tail", [0, 16384])
+async def test_command_output_stays_private(run_cell, ddtrace_experiment, caplog, monkeypatch, tail):
     ddtrace_experiment.use_cell_evaluators = True
+    messages = []
+
+    async def record_message(self, message):
+        messages.append(message)
+
+    monkeypatch.setattr(experiment_module.ProgressReporter, "message", record_message)
     marker = "private-output-marker"
-    task = _task(_command(script=f"print({marker!r})"))
+    command = _command(script=f"import sys; print({marker!r}); print({marker!r}, file=sys.stderr)")
+    task = _task(replace(command, output_tail_bytes=tail))
     result = await run_cell(lambda cwd: SlowRunner(), task=task)
-    assert marker not in str(result.rows)
+    row = result.rows[0]
+    record = row["output"]["checks"]["commands"]["command"]
+    if tail:
+        assert marker in record["stdout_tail"] and marker in record["stderr_tail"]
+    else:
+        assert marker not in str(row)
+        assert "stdout_tail" not in record and "stderr_tail" not in record
+    assert marker not in str(row["evaluations"])
     assert marker not in caplog.text
+    assert any("command check command exited with 0" in message for message in messages)
+    assert marker not in str(messages)
 
 
 async def test_python_evaluator_real_ddtrace(run_cell, ddtrace_experiment, tmp_path):

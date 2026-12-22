@@ -526,7 +526,8 @@ the names for each engine before writing a `forbid` rule:
 
 A command runs after a successful agent run and after workspace capture, but before
 workspace removal. Commands run in configuration order. `run` is an argument list,
-not a shell command; use an explicit shell only when needed.
+not a shell command; use an explicit shell only when needed. On Windows, `.cmd`
+and `.bat` files can run through `cmd.exe` even with an argument list.
 
 ```toml
 evaluators = [{ type = "command", name = "tests", run = ["python", "-m", "pytest"], timeout_seconds = 300 }]
@@ -553,9 +554,9 @@ command with output writes a mode `0600` private report on POSIX; Windows writes
 no file and reports `not_written`.
 
 A timeout stops the process tree. Allow up to 12 seconds after the timeout for
-cleanup, or up to 17 seconds after a normal exit when a child holds a pipe open,
-plus report-write time. A POSIX child that leaves the process group with `setsid`
-can survive. On Windows, a child started before Job Object assignment can survive;
+cleanup (up to 17 seconds on Windows without a Job Object), or up to 7 seconds
+after a normal exit when a child holds a pipe open, plus report-write time. A
+POSIX child that leaves the process group with `setsid` can survive. On Windows, a child started before Job Object assignment can survive;
 if the job is unavailable, the `taskkill` fallback cannot find children after the
 command has already exited.
 
@@ -924,7 +925,7 @@ for Claude. Press Ctrl+C a second time to force the process to quit.
 |---|---|
 | `0` | Success. With `--min-score`, all cell means meet the threshold and no score is missing. |
 | `1` | Runtime error, including the first error with `--fail-fast`. |
-| `2` | Configuration error or invalid flag value, including a Python evaluator import failure or unsupported Codex effort even with `--dry-run`. Earlier versions failed each Codex cell instead (exit `0`, or `1` with `--fail-fast`). |
+| `2` | Configuration error or invalid flag value, including unsupported Codex effort (even with `--dry-run`) or a Python evaluator import failure (not on `--dry-run`). Earlier versions failed each Codex cell instead (exit `0`, or `1` with `--fail-fast`). |
 | `3` | The score gate failed. |
 | `130` | The run was interrupted, including during cleanup. |
 

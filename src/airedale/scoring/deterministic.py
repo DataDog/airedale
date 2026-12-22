@@ -313,13 +313,18 @@ def load_python_functions(tasks: Sequence[TaskConfig]) -> dict[tuple[Path, str],
                         detail += f", line {error.lineno}"
                     raise ConfigError(f"{prefix}: cannot load '{entry.file}' ({detail})") from None
                 modules[entry.path] = module
-            function = getattr(modules[entry.path], entry.function, None)
+            try:
+                function = getattr(modules[entry.path], entry.function, None)
+            except Exception as error:
+                raise ConfigError(f"{prefix}: cannot load '{entry.file}' ({exception_summary(error)})") from None
             if not callable(function):
                 raise ConfigError(f"{prefix}: '{entry.file}' has no callable '{entry.function}'")
             try:
                 signature = inspect.signature(function)
             except (TypeError, ValueError):
                 pass
+            except Exception as error:
+                raise ConfigError(f"{prefix}: cannot load '{entry.file}' ({exception_summary(error)})") from None
             else:
                 try:
                     signature.bind(None)
@@ -357,6 +362,7 @@ def _normalize_python_result(value: Any, threshold: float) -> EvaluatorResult:
             raise _unsupported("metadata") from None
         if len(serialized) > 65536:
             raise _unsupported("metadata")
+        metadata = json.loads(serialized)
     tags = result.tags
     if tags is not None and (
         not isinstance(tags, dict) or any(not isinstance(k, str) or not isinstance(v, str) for k, v in tags.items())

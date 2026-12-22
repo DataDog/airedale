@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import sys
 import threading
@@ -72,6 +73,16 @@ async def test_return_values(tmp_path, value, score, assessment):
 async def test_unsupported_values(tmp_path, value, part):
     with pytest.raises(PythonEvaluatorError, match=rf"unsupported value \({part}\)"):
         await _evaluator(tmp_path, lambda ctx: value).evaluate(EvaluatorContext(input_data={}, output_data={}))
+
+
+async def test_metadata_is_a_detached_validated_snapshot(tmp_path):
+    metadata: Any = {"nested": {"values": [1, 2]}}
+    result = await _evaluator(tmp_path, lambda ctx: EvaluatorResult(value=1, metadata=metadata)).evaluate(
+        EvaluatorContext(input_data={}, output_data={})
+    )
+    metadata["nested"]["values"].append(float("nan"))
+    assert result.metadata == {"nested": {"values": [1, 2]}}
+    json.dumps(result.metadata, allow_nan=False)
 
 
 async def test_tags_merge_does_not_mutate(tmp_path):
@@ -152,6 +163,11 @@ async def test_cancellation_passes_through(tmp_path):
         ("other = 1", "has no callable"),
         ("score = 1", "has no callable"),
         ("def score(a, b): return 1", "must take one argument"),
+        ("def __getattr__(name): raise RuntimeError('private-marker')", "cannot load"),
+        (
+            "class Score:\n @property\n def __signature__(self): raise RuntimeError('private-marker')\n def __call__(self, ctx): return 1\nscore = Score()",
+            "cannot load",
+        ),
     ],
 )
 def test_load_errors(tmp_path, source, match):
