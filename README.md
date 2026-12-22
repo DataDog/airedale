@@ -88,7 +88,9 @@ of that file.
 - **File name:** `pi-run-<time>-<id>.log` for a pi run, `claude-run-<time>-<id>.log`
   for a Claude run, and `codex-run-<time>-<id>.log` for a Codex run. When
   workspace capture is on, a failed run with captured entries also writes `workspace-run-<time>-<id>.json`. Each file has mode `0600`.
-  The workspace report can contain source code and other workspace data.
+  A failed or timed-out command check with output writes `command-check-<time>-<id>.log`
+  on POSIX. The workspace and command reports can contain source code, credentials,
+  and other private data.
 - **Directory:** `$AIREDALE_OUTPUT_DIR` if it is set, else `airedale-<uid>` in the
   temporary directory of the system. The directory must belong to you, and it must
   have mode `0700`. If it does not, no file is written, and Airedale logs a fixed
@@ -98,7 +100,7 @@ of that file.
   Airedale does not delete the file. Remove it yourself when you no longer need it.
 - **Windows:** raw-text and workspace reports are not written. Airedale logs a
   fixed warning. A Codex error then ends with `; no private file was written`.
-  A failed run with captured entries reports `not_written`.
+  A failed run with captured entries and a failed command check with output report `not_written`.
 - **Claude runs:** the error that the run raises in the process still has raw
   text, and so do the native `ddtrace` Claude spans (child spans). Romain
   accepted this. The `ddtrace` experiment records (the experiment span, the row,
@@ -115,7 +117,8 @@ of that file.
 
 Windows is **not a supported platform yet**. Some code is written for it: the
 lookup and start of pi, the Windows Job Object that stops a run's process tree,
-and workspace capture. Workspace capture uses the real Windows API.
+workspace capture, and command checks. Workspace capture uses the real Windows API;
+command checks use a Job Object to stop the process tree when available.
 
 A separate CI job, `test-windows (py3.13)`, runs the test suite on
 `windows-latest`. Like every CI job, it runs on pull requests, in the merge
@@ -342,6 +345,7 @@ Configuration validation rejects unknown keys, non-string values, empty names, `
 |---|---|
 | Pi, Claude and Codex CLI | Filtered by these rules. |
 | Agent shell tools | Inherit the filtered CLI environment. |
+| Workspace `command` checks | Use scenario environment rules, with all provider credentials, gateway key names, and pi session names removed. Inherited Datadog names require an exact `allow`. Explicit `env.set` values apply as for the agent CLI. |
 | Stdio MCP servers started by an agent | Inherit the CLI environment or a subset, plus the server's `env`. |
 | MCP tool-list probe | MCP SDK defaults plus the server's `env`; these rules do not apply. |
 | Managed HTTP MCP server | Operator environment; shared across scenarios, not filtered. |
@@ -498,6 +502,8 @@ task has more than one check of the same type.
 | `json_match` | `expected`: JSON-compatible TOML value; `mode`: `subset` (default) or `exact` | Fraction of matching leaf paths. Arrays and empty nested objects are leaves. Exact mode also counts extra paths. |
 | `tool_calls` | `forbid`, `require`: lists of tool names; at least one must be non-empty | Fraction of rules that hold. A trailing `*` matches a prefix. |
 | `latency` | `max_ms`: positive integer, or use the task's `latency_threshold_ms` | 1 when agent run time is within the limit; otherwise 0. |
+| `command` | `run`: non-empty argument list; `timeout_seconds`: greater than 0 and at most 3600 (default 300); `output_tail_bytes`: 0–16384 (default 0) | 1 on exit 0; 0 on a nonzero exit or timeout. |
+| `python` | `file`: Python file relative to the experiment file or an absolute path; `function`: callable name | Boolean or number in [0, 1], or an `EvaluatorResult`. |
 
 Regex patterns are trusted configuration. Python's regex engine has no timeout;
 a slow pattern can block other cells and delay cancellation, even when it runs
@@ -516,6 +522,67 @@ the names for each engine before writing a `forbid` rule:
 | Claude | `Write`, `Bash`, `mcp.<server>.<tool>` |
 | Codex | `apply_patch`, `shell`, `mcp.<server>.<tool>` |
 | Pi | `write`, `bash` |
+
+##### Workspace command checks
+
+A command runs after a successful agent run and after workspace capture, but before
+workspace removal. Commands run in configuration order. `run` is an argument list,
+not a shell command; use an explicit shell only when needed. On Windows, `.cmd`
+and `.bat` files can run through `cmd.exe` even with an argument list.
+
+```toml
+evaluators = [{ type = "command", name = "tests", run = ["python", "-m", "pytest"], timeout_seconds = 300 }]
+```
+
+**Trust:** The command runs as the same OS user, without a sandbox, in the
+workspace that the agent changed. It can execute files the agent wrote, such as
+`conftest.py`, tests, or build scripts. Trust it as you trust the agent's own
+commands. It can read every file the user can read, including `~/.codex/auth.json`,
+the pi `auth.json`, and the Codex `auth.json` copy in the workspace.
+
+The scenario `env` rules apply. Provider credentials, gateway `api_key_env` names,
+and pi session names are removed. Inherited `DD_*`, `DATADOG_*`, and `_DD_*`
+names pass only with an exact `allow`; explicit scenario `env.set` values apply
+unchanged as for the agent CLI. On Windows, `SYSTEMROOT`, `WINDIR`, `SYSTEMDRIVE`,
+`COMSPEC`, and `PATHEXT` pass. Airedale adds no gateway token or `CODEX_HOME`.
+Other parent secrets can still pass under `allow = ["*"]`.
+
+By default, only the exit code, timeout, duration, byte counts, and report status
+leave the machine. `output_tail_bytes` sends the last N bytes of stdout and stderr
+to LLM Observability without redaction. Bytes are decoded as UTF-8, with replacement
+characters for invalid bytes. A failed or timed-out
+command with output writes a mode `0600` private report on POSIX; Windows writes
+no file and reports `not_written`.
+
+A timeout stops the process tree. Allow up to 12 seconds after the timeout for
+cleanup (up to 17 seconds on Windows without a Job Object), or up to 7 seconds
+after a normal exit when a child holds a pipe open, plus report-write time. A
+POSIX child that leaves the process group with `setsid` can survive. On Windows, a child started before Job Object assignment can survive;
+if the job is unavailable, the `taskkill` fallback cannot find children after the
+command has already exited.
+
+##### Python checks
+
+```toml
+evaluators = [{ type = "python", name = "custom", file = "checks.py", function = "score" }]
+```
+
+The function takes one `EvaluatorContext` and returns a Boolean, a finite number in
+[0, 1], or an `EvaluatorResult`. It can be `async def`; synchronous functions run
+in a worker thread. Functions must support concurrent calls. Each call receives a
+copy of the input, output, expected output, and metadata. Result metadata must be
+JSON-safe, tags must map strings to strings, and reasoning, metadata JSON, and
+tags JSON are each limited to 65,536 characters. A score at or above
+`pass_threshold` passes unless the result sets an assessment.
+
+**Trust:** Python checks run inside Airedale with its full environment, including
+Datadog and provider keys. They can read and change everything Airedale can. Each
+file is imported once before LLM Observability starts, never on `--dry-run`. The
+loader does not add the file's directory to `sys.path`, so it cannot import sibling
+files through that directory. A later experiment call loads fresh source. A hanging
+synchronous function keeps its thread after Ctrl+C cancels the cell. At exit,
+`asyncio.run` waits without a limit on Python 3.11 and up to 300 seconds on Python
+3.12 and later; a second Ctrl+C force-quits.
 
 A latency check adds `checks.run_ms` to task output. It measures the agent run,
 not workspace setup or capture. Each check reports a separate score and
@@ -859,7 +926,7 @@ for Claude. Press Ctrl+C a second time to force the process to quit.
 |---|---|
 | `0` | Success. With `--min-score`, all cell means meet the threshold and no score is missing. |
 | `1` | Runtime error, including the first error with `--fail-fast`. |
-| `2` | Configuration error or invalid flag value, including unsupported Codex effort even with `--dry-run`. Earlier versions failed each Codex cell instead (exit `0`, or `1` with `--fail-fast`). |
+| `2` | Configuration error or invalid flag value, including unsupported Codex effort (even with `--dry-run`) or a Python evaluator import failure (not on `--dry-run`). Earlier versions failed each Codex cell instead (exit `0`, or `1` with `--fail-fast`). |
 | `3` | The score gate failed. |
 | `130` | The run was interrupted, including during cleanup. |
 

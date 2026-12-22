@@ -1361,8 +1361,24 @@ class TestTaskEvaluators:
     @pytest.mark.parametrize(
         "entry, message",
         [
-            ('{type = "command"}', "unknown evaluator type"),
-            ('{type = "python"}', "unknown evaluator type"),
+            ('{type = "command"}', "run"),
+            ('{type = "python"}', "file"),
+            ('{type = "command", run = "cmd"}', "run"),
+            ('{type = "command", run = []}', "run"),
+            ('{type = "command", run = [""]}', "run"),
+            ('{type = "command", run = ["\\u0000"]}', "run"),
+            ('{type = "command", run = [1]}', "run"),
+            ('{type = "command", run = ["x"], timeout_seconds = 0}', "timeout_seconds"),
+            ('{type = "command", run = ["x"], timeout_seconds = -1}', "timeout_seconds"),
+            ('{type = "command", run = ["x"], timeout_seconds = 3601}', "timeout_seconds"),
+            ('{type = "command", run = ["x"], timeout_seconds = true}', "timeout_seconds"),
+            ('{type = "command", run = ["x"], timeout_seconds = nan}', "timeout_seconds"),
+            ('{type = "command", run = ["x"], timeout_seconds = "10"}', "timeout_seconds"),
+            ('{type = "command", run = ["x"], output_tail_bytes = -1}', "output_tail_bytes"),
+            ('{type = "command", run = ["x"], output_tail_bytes = 16385}', "output_tail_bytes"),
+            ('{type = "command", run = ["x"], output_tail_bytes = 1.5}', "output_tail_bytes"),
+            ('{type = "command", run = ["x"], output_tail_bytes = true}', "output_tail_bytes"),
+            ('{type = "command", run = ["x"], extra = true}', "unknown keys"),
             ('{type = "unknown"}', "unknown evaluator type"),
             ('{type = "regex", pattern = "x", extra = true}', "unknown keys"),
             ('{type = "regex", pattern = "["}', "pattern"),
@@ -1387,6 +1403,69 @@ class TestTaskEvaluators:
         with pytest.raises(ConfigError, match=message) as exc:
             load_experiment(write_toml(tmp_path, content))
         assert "Task 'task1' evaluator 1" in str(exc.value)
+
+    def test_command_entry_defaults_and_safe_dict(self, tmp_path):
+        entry = (
+            load_experiment(
+                write_toml(tmp_path, MINIMAL + '\nevaluators = [{type = "command", run = ["python", "-V"]}]')
+            )
+            .tasks[0]
+            .evaluators[0]
+        )
+        assert entry.to_safe_dict() == {
+            "type": "command",
+            "name": "command",
+            "pass_threshold": 1.0,
+            "report_only": False,
+            "run": ["python", "-V"],
+            "timeout_seconds": 300.0,
+            "output_tail_bytes": 0,
+        }
+
+    def test_python_entry_paths(self, tmp_path):
+        from airedale.config.experiment import PythonEvaluatorConfig
+
+        script = tmp_path / "check.py"
+        script.touch()
+        for file in ("check.py", script.as_posix()):
+            entry = (
+                load_experiment(
+                    write_toml(
+                        tmp_path, MINIMAL + f'\nevaluators = [{{type = "python", file = "{file}", function = "check"}}]'
+                    )
+                )
+                .tasks[0]
+                .evaluators[0]
+            )
+            assert isinstance(entry, PythonEvaluatorConfig)
+            assert entry.path == script.resolve()
+            assert entry.to_safe_dict()["file"] == file
+            assert "path" not in entry.to_safe_dict()
+
+    @pytest.mark.parametrize(
+        "file,function,key",
+        [
+            ("", "check", "file"),
+            ("missing.py", "check", "file"),
+            ("check.txt", "check", "file"),
+            ("directory.py", "check", "file"),
+            ("check.py", "1x", "function"),
+            ("check.py", "a.b", "function"),
+            ("check.py", "class", "function"),
+        ],
+    )
+    def test_invalid_python_entry(self, tmp_path, file, function, key):
+        (tmp_path / "check.py").touch()
+        (tmp_path / "check.txt").touch()
+        (tmp_path / "directory.py").mkdir()
+        content = MINIMAL + f'\nevaluators = [{{type = "python", file = "{file}", function = "{function}"}}]'
+        with pytest.raises(ConfigError, match=key):
+            load_experiment(write_toml(tmp_path, content))
+
+    def test_python_defaults_checked(self, tmp_path):
+        content = _with_defaults('evaluators = [{type = "python", file = "missing.py", function = "f"}]')
+        with pytest.raises(ConfigError, match=r"\[defaults\].*file"):
+            load_experiment(write_toml(tmp_path, content))
 
     def test_duplicate_and_report_only_refused(self, tmp_path):
         entry = '{type = "regex", pattern = "x"}'

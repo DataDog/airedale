@@ -7,6 +7,7 @@ from __future__ import annotations
 import ctypes
 import os
 import sys
+import time
 
 import pytest
 
@@ -38,3 +39,22 @@ def assert_reaped(pid: int) -> None:
         assert exit_code.value != 259
     finally:
         kernel.CloseHandle(handle)
+
+
+def assert_gone(pid: int, *, within: float = 5.0) -> None:
+    if os.name == "nt":
+        try:
+            assert_reaped(pid)
+        except AssertionError:
+            pytest.fail(f"process {pid} still runs")
+        return
+
+    deadline = time.monotonic() + within
+    while True:
+        try:
+            os.kill(pid, 0)
+        except (ProcessLookupError, PermissionError):
+            return
+        if time.monotonic() >= deadline:
+            pytest.fail(f"process {pid} still runs")
+        time.sleep(0.05)

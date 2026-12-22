@@ -10,6 +10,7 @@ import pytest
 from ddtrace.llmobs import EvaluatorContext, EvaluatorResult
 
 from airedale.config.experiment import (
+    CommandEvaluatorConfig,
     JsonMatchEvaluatorConfig,
     LatencyEvaluatorConfig,
     RegexEvaluatorConfig,
@@ -147,3 +148,44 @@ def test_no_marker_in_reasoning_metadata_or_error():
     with pytest.raises(DeterministicEvaluatorError) as exc:
         evaluate(regex, {"answer": {"value": marker}})
     assert marker not in str(exc.value)
+
+
+@pytest.mark.parametrize("code,timed_out,score", [(0, False, 1.0), (1, False, 0.0), (0, True, 0.0)])
+def test_command_evaluator(code, timed_out, score):
+    config = CommandEvaluatorConfig(type="command", name="cmd", run=("check",))
+    record = {
+        "exit_code": code,
+        "timed_out": timed_out,
+        "duration_ms": 1.0,
+        "stdout_bytes": 2,
+        "stderr_bytes": 3,
+        "report": "none",
+        "stdout_tail": "secret",
+    }
+    result = evaluate(config, {"checks": {"commands": {"cmd": record}}})
+    assert result.value == score and result.assessment == ("pass" if score else "fail")
+    assert "secret" not in str(result.metadata) and "secret" not in str(result.reasoning)
+    assert evaluate(config, None).value == 0.0
+
+
+@pytest.mark.parametrize(
+    "error,message",
+    [
+        ("not_found", "command could not start"),
+        ("permission_denied", "command could not start"),
+        ("start_failed", "command could not start"),
+        ("internal_error", "command check failed inside Airedale"),
+        ("unknown", "checks.commands entry is missing or invalid"),
+    ],
+)
+def test_command_evaluator_reads_error_first(error, message):
+    config = CommandEvaluatorConfig(type="command", name="cmd", run=("check",))
+    with pytest.raises(DeterministicEvaluatorError, match=message):
+        evaluate(config, {"checks": {"commands": {"cmd": {"error": error, "timed_out": True, "exit_code": 0}}}})
+
+
+def test_command_evaluator_invalid_record():
+    config = CommandEvaluatorConfig(type="command", name="cmd", run=("check",))
+    for output in ({}, {"checks": {"commands": {"cmd": []}}}, {"checks": {"commands": {"cmd": {"exit_code": True}}}}):
+        with pytest.raises(DeterministicEvaluatorError, match="checks.commands entry is missing or invalid"):
+            evaluate(config, output)

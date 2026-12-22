@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import json
+import keyword
 import math
 import re
 from dataclasses import dataclass, field
@@ -333,6 +334,31 @@ class LatencyEvaluatorConfig(EvaluatorConfig):
 
     def to_safe_dict(self) -> dict[str, Any]:
         return {**super().to_safe_dict(), "max_ms": self.max_ms}
+
+
+@dataclass(frozen=True, kw_only=True)
+class CommandEvaluatorConfig(EvaluatorConfig):
+    run: tuple[str, ...]
+    timeout_seconds: float = 300.0
+    output_tail_bytes: int = 0
+
+    def to_safe_dict(self) -> dict[str, Any]:
+        return {
+            **super().to_safe_dict(),
+            "run": list(self.run),
+            "timeout_seconds": self.timeout_seconds,
+            "output_tail_bytes": self.output_tail_bytes,
+        }
+
+
+@dataclass(frozen=True, kw_only=True)
+class PythonEvaluatorConfig(EvaluatorConfig):
+    file: str
+    path: Path
+    function: str
+
+    def to_safe_dict(self) -> dict[str, Any]:
+        return {**super().to_safe_dict(), "file": self.file, "function": self.function}
 
 
 @dataclass(frozen=True)
@@ -882,7 +908,7 @@ _TASK_KEYS = {"prompt", "criteria", "description", "context", "latency_threshold
 
 
 def _parse_evaluators(
-    raw: Any, where: str, *, latency_limit: Any = None, defaults: bool = False
+    raw: Any, where: str, *, config_dir: Path, latency_limit: Any = None, defaults: bool = False
 ) -> tuple[EvaluatorConfig, ...]:
     if not isinstance(raw, list):
         raise ConfigError(f"{where} evaluators must be an array of tables")
@@ -897,10 +923,13 @@ def _parse_evaluators(
             "json_match": {"expected", "mode"},
             "tool_calls": {"forbid", "require"},
             "latency": {"max_ms"},
+            "command": {"run", "timeout_seconds", "output_tail_bytes"},
+            "python": {"file", "function"},
         }
         if not isinstance(kind, str) or kind not in kinds:
             raise ConfigError(
-                f"{prefix}: unknown evaluator type {kind!r} (supported: json_match, latency, regex, tool_calls)"
+                f"{prefix}: unknown evaluator type {kind!r} "
+                "(supported: command, json_match, latency, python, regex, tool_calls)"
             )
         label = item.get("name", kind)
         if (
@@ -952,6 +981,34 @@ def _parse_evaluators(
             if not any(rules):
                 raise ConfigError(f"{prefix}: forbid or require must be non-empty")
             entries.append(ToolCallsEvaluatorConfig(**common, forbid=rules[0], require=rules[1]))
+        elif kind == "command":
+            run = item.get("run")
+            if not isinstance(run, list) or not run or any(not isinstance(v, str) or not v or "\0" in v for v in run):
+                raise ConfigError(f"{prefix}: run must be a non-empty array of non-empty strings without NUL")
+            timeout = item.get("timeout_seconds", 300.0)
+            if isinstance(timeout, bool) or not isinstance(timeout, int | float) or not 0 < timeout <= 3600:
+                raise ConfigError(f"{prefix}: timeout_seconds must be a number in (0, 3600]")
+            tail = item.get("output_tail_bytes", 0)
+            if isinstance(tail, bool) or not isinstance(tail, int) or not 0 <= tail <= 16384:
+                raise ConfigError(f"{prefix}: output_tail_bytes must be an integer in [0, 16384]")
+            entries.append(
+                CommandEvaluatorConfig(**common, run=tuple(run), timeout_seconds=float(timeout), output_tail_bytes=tail)
+            )
+        elif kind == "python":
+            file = item.get("file")
+            if not isinstance(file, str) or not file or not file.endswith(".py"):
+                raise ConfigError(f"{prefix}: file must name an existing .py file")
+            try:
+                path = (config_dir / file).resolve()
+                valid_file = path.is_file()
+            except (OSError, ValueError, RuntimeError):
+                raise ConfigError(f"{prefix}: file must name an existing .py file") from None
+            if not valid_file:
+                raise ConfigError(f"{prefix}: file must name an existing .py file")
+            function = item.get("function")
+            if not isinstance(function, str) or not function.isidentifier() or keyword.iskeyword(function):
+                raise ConfigError(f"{prefix}: function must be a Python identifier that is not a keyword")
+            entries.append(PythonEvaluatorConfig(**common, file=file, path=path, function=function))
         else:
             limit = item.get("max_ms", latency_limit)
             if limit is None and defaults:
@@ -962,7 +1019,7 @@ def _parse_evaluators(
     return tuple(entries)
 
 
-def _parse_task(task_id: str, config: dict[str, Any], defaults: dict[str, Any]) -> TaskConfig:
+def _parse_task(task_id: str, config: dict[str, Any], defaults: dict[str, Any], *, config_dir: Path) -> TaskConfig:
     """Parse one ``[tasks.<id>]`` block; the table key supplies the task id."""
     unknown = set(config.keys()) - _TASK_KEYS
     if unknown:
@@ -972,6 +1029,7 @@ def _parse_task(task_id: str, config: dict[str, Any], defaults: dict[str, Any]) 
     evaluators = _parse_evaluators(
         config.get("evaluators", defaults.get("evaluators", [])),
         f"Task '{task_id}'",
+        config_dir=config_dir,
         latency_limit=config.get("latency_threshold_ms"),
     )
     if not config.get("criteria") and not evaluators:
@@ -1033,7 +1091,7 @@ def load_experiment(path: str | Path) -> ExperimentConfig:
     if unknown_defaults:
         raise ConfigError(f"Unknown [defaults] keys: {', '.join(sorted(unknown_defaults))}")
     _parse_env_table(defaults.get("env", {}), "[defaults]")
-    _parse_evaluators(defaults.get("evaluators", []), "[defaults]", defaults=True)
+    _parse_evaluators(defaults.get("evaluators", []), "[defaults]", config_dir=config_dir, defaults=True)
     defaults.setdefault("max_turns", 64)
     defaults.setdefault("effort", "medium")
     if "timeout_seconds" in defaults:
@@ -1072,7 +1130,7 @@ def load_experiment(path: str | Path) -> ExperimentConfig:
         raise ConfigError("'tasks' must be a table keyed by id ([tasks.<id>]), not an array of tables")
     tasks = []
     for task_id, task_config in data["tasks"].items():
-        tasks.append(_parse_task(task_id, task_config, defaults))
+        tasks.append(_parse_task(task_id, task_config, defaults, config_dir=config_dir))
 
     dataset_name = data.get("dataset_name")
     if dataset_name is None:

@@ -31,7 +31,7 @@ from ddtrace.llmobs import LLMObs
 from airedale import dataset as dataset_module
 from airedale.agent_env import find_launcher
 from airedale.config import ConfigError
-from airedale.config.experiment import HARNESS_NATIVE, LatencyEvaluatorConfig, WriteStep
+from airedale.config.experiment import HARNESS_NATIVE, CommandEvaluatorConfig, LatencyEvaluatorConfig, WriteStep
 from airedale.harness import (
     check_cell_for_codex,
     check_scenario_for_pi,
@@ -45,7 +45,7 @@ from airedale.mcp import McpServerSpec, managed_servers
 from airedale.observability import enable_llmobs
 from airedale.progress import ProgressReporter
 from airedale.safe_log import exception_summary, safe_error
-from airedale.scoring import RubricEvaluator, build_evaluator
+from airedale.scoring import RubricEvaluator, build_evaluator, load_python_functions
 from airedale.scoring.decisions import DECISIONS_MODEL, DecisionsRubricEvaluator
 from airedale.summary import ExperimentSummary, print_summary
 from airedale.types import ModelSpec, slugify
@@ -62,6 +62,7 @@ from airedale.workspace_capture import (
     metadata_summary,
     write_failed_run_report,
 )
+from airedale.workspace_checks import command_environment, internal_error_record, run_command_checks
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -69,6 +70,7 @@ if TYPE_CHECKING:
 
     from airedale.config.experiment import ExperimentConfig, ScenarioConfig, TaskConfig, WorkdirConfig
     from airedale.config.gateway import GatewayConfig
+    from airedale.scoring.deterministic import PythonFunction
     from airedale.workspace_reader import WorkspaceReader
 
 logger = logging.getLogger(__name__)
@@ -266,6 +268,7 @@ async def run_experiments(
     for scenario in selected_scenarios:
         check_scenario_for_pi(scenario)
 
+    python_functions = load_python_functions(selected_tasks)
     progress = ProgressReporter(enabled=show_progress)
 
     summaries: list[ExperimentRunSummary] = []
@@ -327,6 +330,7 @@ async def run_experiments(
                             progress=progress,
                             workspace_manager=workspace_manager,
                             timeout_seconds=_effective_timeout(cell[1], run_timeout),
+                            python_functions=python_functions,
                         )
 
                 if not shutdown_requested:
@@ -398,6 +402,7 @@ async def _run_cell(
     progress: ProgressReporter,
     workspace_manager: WorkspaceManager,
     timeout_seconds: float | None = None,
+    python_functions: Mapping[tuple[Path, str], PythonFunction] | None = None,
 ) -> ExperimentRunSummary:
     """Run one matrix cell as a single LLMObs experiment.
 
@@ -416,6 +421,7 @@ async def _run_cell(
         system_prompt = f"{system_prompt}\n\n{scenario.system_prompt}"
 
     cell_mcp_servers = [McpServerSpec.from_config(server) for server in scenario.mcp_servers]
+    commands = [entry for entry in task.evaluators if isinstance(entry, CommandEvaluatorConfig)]
 
     async def _task_body(input_data: dict[str, Any]) -> dict[str, Any]:
         await progress.message(f"running {model.label} / {scenario.name} / {task.id}")
@@ -537,6 +543,20 @@ async def _run_cell(
                         recorder.close()
                     except Exception:
                         logger.warning("Workspace capture cleanup failed")
+            if commands:
+                cell_label = f"{model.label} / {scenario.name} / {task.id}"
+                try:
+                    command_env = command_environment(scenario.env, provider=model.provider, gateway=gateway)
+                except Exception as error:
+                    logger.warning("Command check environment failed inside Airedale (%s)", exception_summary(error))
+                    records = {entry.name: internal_error_record(entry) for entry in commands}
+                    for entry in commands:
+                        await progress.message(f"command check {entry.name} failed inside Airedale: {cell_label}")
+                else:
+                    records = await run_command_checks(
+                        commands, cwd=cwd, env=command_env, cell=cell_label, progress=progress.message
+                    )
+                result.checks = {**(result.checks or {}), "commands": records}
         if capture_config is None:
             _annotate_experiment_usage(result, scenario=scenario.name, model=model.label, task=task.id)
         else:
@@ -571,7 +591,7 @@ async def _run_cell(
             if config.judge_type == "decisions"
             else RubricEvaluator(judge_model=judge_model, gateway=gateway)
         )
-    evaluators.extend(build_evaluator(entry) for entry in task.evaluators)
+    evaluators.extend(build_evaluator(entry, functions=python_functions) for entry in task.evaluators)
     scored_labels = ((judge_label,) if task.criteria else ()) + tuple(
         entry.name for entry in task.evaluators if not entry.report_only
     )

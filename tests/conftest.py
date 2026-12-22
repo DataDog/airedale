@@ -444,6 +444,7 @@ def run_cell(ddtrace_experiment, monkeypatch, tmp_path):
         scenario: ScenarioConfig | None = None,
         task: TaskConfig | None = None,
         config: ExperimentConfig | None = None,
+        python_functions: Any = None,
     ) -> Any:
         monkeypatch.setattr(
             experiment_module, "create_runner", lambda model, *, scenario, gateway, cwd: make_runner(Path(cwd))
@@ -464,6 +465,7 @@ def run_cell(ddtrace_experiment, monkeypatch, tmp_path):
                 progress=ProgressReporter(enabled=False),
                 workspace_manager=workspace_manager,
                 timeout_seconds=timeout_seconds,
+                python_functions=python_functions,
             )
 
     return run

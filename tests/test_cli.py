@@ -103,6 +103,54 @@ def test_cli_deterministic_gate(tmp_path, monkeypatch, capsys, ddtrace_experimen
             assert line == "score gate: FAIL anthropic/claude-3-haiku-20240307 / s / t: mean 0.50 < 0.80 (2 scored)"
 
 
+def test_python_import_failure_exits_2_before_llmobs(tmp_path, monkeypatch, capsys):
+    from airedale import experiment as exp
+
+    path = tmp_path / "check.py"
+    path.write_text("raise ValueError('private-marker')\n")
+    config = write_experiment_toml(tmp_path)
+    config.write_text(
+        config.read_text() + '\nevaluators = [{type = "python", file = "check.py", function = "score"}]\n'
+    )
+    enable = Mock()
+    monkeypatch.setattr(exp, "find_launcher", lambda: "launcher")
+    monkeypatch.setattr(exp, "enable_llmobs", enable)
+    assert main([str(config), "--no-progress"]) == 2
+    assert "cannot load" in capsys.readouterr().err
+    enable.assert_not_called()
+
+
+def test_python_lazy_lookup_failure_exits_2_before_llmobs(tmp_path, monkeypatch, capsys):
+    from airedale import experiment as exp
+
+    path = tmp_path / "check.py"
+    path.write_text("def __getattr__(name): raise RuntimeError('private-marker')\n")
+    config = write_experiment_toml(tmp_path)
+    config.write_text(
+        config.read_text() + '\nevaluators = [{type = "python", file = "check.py", function = "score"}]\n'
+    )
+    enable = Mock()
+    monkeypatch.setattr(exp, "find_launcher", lambda: "launcher")
+    monkeypatch.setattr(exp, "enable_llmobs", enable)
+    assert main([str(config), "--no-progress"]) == 2
+    output = capsys.readouterr()
+    assert "cannot load 'check.py' (RuntimeError at check.py:" in output.err
+    assert "private-marker" not in output.err + output.out
+    enable.assert_not_called()
+
+
+def test_dry_run_does_not_import_python_file(tmp_path):
+    path = tmp_path / "check.py"
+    marker = tmp_path / "marker"
+    path.write_text(f"from pathlib import Path\nPath({str(marker)!r}).touch()\ndef score(ctx): return True\n")
+    config = write_experiment_toml(tmp_path)
+    config.write_text(
+        config.read_text() + '\nevaluators = [{type = "python", file = "check.py", function = "score"}]\n'
+    )
+    assert main([str(config), "--dry-run"]) == 0
+    assert not marker.exists()
+
+
 # ---------------------------------------------------------------------------
 # build_arg_parser
 # ---------------------------------------------------------------------------
