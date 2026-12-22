@@ -323,7 +323,7 @@ async def test_attach_not_called_on_posix(tmp_path, monkeypatch):
 
 def _tree_script(tmp_path, *, exit_parent=False):
     start, child_ready, pidfile = (tmp_path / name for name in ("start", "child-ready", "pids"))
-    child_script = f"'airedale-command-check-test'; import pathlib, time; pathlib.Path({str(child_ready)!r}).touch(); time.sleep(60)"
+    child_script = f"'airedale-command-check-test'; import os, pathlib, time; p = pathlib.Path({str(child_ready)!r}); tmp = p.with_suffix('.tmp'); tmp.write_text(str(os.getpid())); tmp.replace(p); time.sleep(60)"
     return f"""import os, pathlib, subprocess, sys, time
 start = pathlib.Path({str(start)!r})
 while not start.exists(): time.sleep(0.01)
@@ -367,15 +367,32 @@ async def _wait_pids(tmp_path):
     return tuple(map(int, (tmp_path / "pids").read_text().split()))
 
 
-async def test_timeout_stops_tree(tmp_path, monkeypatch):
+@pytest.fixture
+def spawned_commands(monkeypatch):
+    processes = []
+    original = checks._spawn
+
+    async def spawn(*args, **kwargs):
+        process = await original(*args, **kwargs)
+        processes.append(process)
+        return process
+
+    monkeypatch.setattr(checks, "_spawn", spawn)
+    return processes
+
+
+async def test_timeout_stops_tree(tmp_path, monkeypatch, spawned_commands):
     _tree_setup(tmp_path, monkeypatch)
     started = time.monotonic()
     task = asyncio.create_task(_run([_entry(_tree_script(tmp_path), timeout=0.5)], tmp_path))
     parent, child = await _wait_pids(tmp_path)
     result = (await task)["test"]
     assert result["timed_out"] is True
-    assert_reaped(parent)
+    assert len(spawned_commands) == 1
+    assert_reaped(spawned_commands[0].pid)
+    assert_gone(parent)
     assert_gone(child)
+    assert_gone(int((tmp_path / "child-ready").read_text()))
     assert time.monotonic() - started < 5
 
 
@@ -437,24 +454,31 @@ async def test_sigterm_exit_zero_is_timeout(tmp_path, monkeypatch):
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows only: Job Object")
-async def test_windows_job_role(tmp_path, monkeypatch):
+async def test_windows_job_role(tmp_path, monkeypatch, spawned_commands):
     calls = _tree_setup(tmp_path, monkeypatch)
     task = asyncio.create_task(_run([_entry(_tree_script(tmp_path), timeout=0.5)], tmp_path))
     parent, child = await _wait_pids(tmp_path)
     result = (await task)["test"]
     assert result["timed_out"] is True
-    assert len(calls) == 1 and calls[0][:2] == (parent, "command check process") and calls[0][2] is not None
-    assert_reaped(parent)
+    assert len(spawned_commands) == 1
+    assert len(calls) == 1 and calls[0][:2] == (spawned_commands[0].pid, "command check process")
+    assert calls[0][2] is not None
+    assert_reaped(spawned_commands[0].pid)
+    assert_gone(parent)
     assert_gone(child)
+    assert_gone(int((tmp_path / "child-ready").read_text()))
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows only: taskkill fallback")
-async def test_windows_taskkill_fallback(tmp_path, monkeypatch):
+async def test_windows_taskkill_fallback(tmp_path, monkeypatch, spawned_commands):
     calls = _tree_setup(tmp_path, monkeypatch, fallback=True)
     task = asyncio.create_task(_run([_entry(_tree_script(tmp_path), timeout=0.5)], tmp_path))
     parent, child = await _wait_pids(tmp_path)
     result = (await task)["test"]
     assert result["timed_out"] is True
-    assert calls == [(parent, "command check process", None)]
-    assert_reaped(parent)
+    assert len(spawned_commands) == 1
+    assert calls == [(spawned_commands[0].pid, "command check process", None)]
+    assert_reaped(spawned_commands[0].pid)
+    assert_gone(parent)
     assert_gone(child)
+    assert_gone(int((tmp_path / "child-ready").read_text()))
