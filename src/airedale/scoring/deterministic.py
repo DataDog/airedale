@@ -4,21 +4,39 @@
 
 from __future__ import annotations
 
+import asyncio
+import copy
+import hashlib
+import importlib.machinery
+import importlib.util
+import inspect
 import json
 import math
 import re
-from typing import Any
+import sys
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any
 
-from ddtrace.llmobs import BaseEvaluator, EvaluatorContext, EvaluatorResult
+from ddtrace.llmobs import BaseAsyncEvaluator, BaseEvaluator, EvaluatorContext, EvaluatorResult
 
+from airedale.config import ConfigError
 from airedale.config.experiment import (
     CommandEvaluatorConfig,
     EvaluatorConfig,
     JsonMatchEvaluatorConfig,
     LatencyEvaluatorConfig,
+    PythonEvaluatorConfig,
     RegexEvaluatorConfig,
     ToolCallsEvaluatorConfig,
 )
+from airedale.safe_log import exception_summary, safe_error
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Mapping, Sequence
+    from pathlib import Path
+    from types import CodeType, ModuleType
+
+    from airedale.config.experiment import TaskConfig
 
 
 class DeterministicEvaluatorError(RuntimeError):
@@ -249,7 +267,161 @@ class CommandEvaluator(_Evaluator):
         return float(exit_code == 0), f"The command exited with code {exit_code}.", metadata
 
 
-def build_evaluator(config: EvaluatorConfig) -> BaseEvaluator:
+class PythonEvaluatorError(RuntimeError):
+    """A Python evaluator failed or returned an unsupported value."""
+
+
+@dataclass(frozen=True)
+class PythonFunction:
+    call: Callable[[EvaluatorContext], Any]
+    is_async: bool
+
+
+class _SourceOnlyLoader(importlib.machinery.SourceFileLoader):
+    def get_code(self, fullname: str) -> CodeType:
+        source = self.get_source(fullname)
+        if source is None:
+            raise ImportError("source is unavailable")
+        return self.source_to_code(source, self.get_filename(fullname))
+
+
+def load_python_functions(tasks: Sequence[TaskConfig]) -> dict[tuple[Path, str], PythonFunction]:
+    modules: dict[Path, ModuleType] = {}
+    functions: dict[tuple[Path, str], PythonFunction] = {}
+    for task in tasks:
+        for index, entry in enumerate(task.evaluators, 1):
+            if not isinstance(entry, PythonEvaluatorConfig):
+                continue
+            prefix = f"Task '{task.id}' evaluator {index} ('{entry.name}')"
+            if entry.path not in modules:
+                name = "_airedale_python_check_" + hashlib.sha256(str(entry.path).encode("utf-8")).hexdigest()[:16]
+                loader = _SourceOnlyLoader(name, str(entry.path))
+                try:
+                    spec = importlib.util.spec_from_file_location(name, entry.path, loader=loader)
+                    if spec is None or spec.loader is None:
+                        raise ImportError("module spec is unavailable")
+                    module = importlib.util.module_from_spec(spec)
+                    sys.modules[name] = module
+                    try:
+                        spec.loader.exec_module(module)
+                    except BaseException:
+                        sys.modules.pop(name, None)
+                        raise
+                except Exception as error:
+                    detail = exception_summary(error)
+                    if isinstance(error, SyntaxError) and error.lineno is not None:
+                        detail += f", line {error.lineno}"
+                    raise ConfigError(f"{prefix}: cannot load '{entry.file}' ({detail})") from None
+                modules[entry.path] = module
+            function = getattr(modules[entry.path], entry.function, None)
+            if not callable(function):
+                raise ConfigError(f"{prefix}: '{entry.file}' has no callable '{entry.function}'")
+            try:
+                signature = inspect.signature(function)
+            except (TypeError, ValueError):
+                pass
+            else:
+                try:
+                    signature.bind(None)
+                except TypeError:
+                    raise ConfigError(
+                        f"{prefix}: '{entry.function}' must take one argument (the evaluator context)"
+                    ) from None
+            functions[(entry.path, entry.function)] = PythonFunction(function, inspect.iscoroutinefunction(function))
+    return functions
+
+
+def _unsupported(part: str) -> PythonEvaluatorError:
+    return PythonEvaluatorError(f"python evaluator returned an unsupported value ({part})")
+
+
+def _normalize_python_result(value: Any, threshold: float) -> EvaluatorResult:
+    result = value if isinstance(value, EvaluatorResult) else EvaluatorResult(value=value)
+    score = result.value
+    if not isinstance(score, int | float) or not 0 <= score <= 1:
+        raise _unsupported("value")
+    score = float(score)
+    assessment = result.assessment
+    if assessment not in (None, "pass", "fail"):
+        raise _unsupported("assessment")
+    reasoning = result.reasoning
+    if reasoning is not None and (not isinstance(reasoning, str) or len(reasoning) > 65536):
+        raise _unsupported("reasoning")
+    metadata = result.metadata
+    if metadata is not None:
+        if not isinstance(metadata, dict):
+            raise _unsupported("metadata")
+        try:
+            serialized = json.dumps(metadata, allow_nan=False)
+        except (TypeError, ValueError, OverflowError, RecursionError):
+            raise _unsupported("metadata") from None
+        if len(serialized) > 65536:
+            raise _unsupported("metadata")
+    tags = result.tags
+    if tags is not None and (
+        not isinstance(tags, dict) or any(not isinstance(k, str) or not isinstance(v, str) for k, v in tags.items())
+    ):
+        raise _unsupported("tags")
+    tags = {**(tags or {}), "evaluator_type": "python"}
+    if len(json.dumps(tags, allow_nan=False)) > 65536:
+        raise _unsupported("tags")
+    return EvaluatorResult(
+        value=score,
+        assessment=assessment or ("pass" if score >= threshold else "fail"),
+        reasoning=reasoning,
+        metadata=metadata,
+        tags=tags,
+    )
+
+
+class PythonEvaluator(BaseAsyncEvaluator):
+    def __init__(self, config: PythonEvaluatorConfig, function: PythonFunction) -> None:
+        super().__init__(name=config.name)
+        self.config = config
+        self.function = function
+
+    async def evaluate(self, context: EvaluatorContext) -> EvaluatorResult:
+        if context.output_data is None:
+            return EvaluatorResult(
+                value=0.0,
+                assessment="fail",
+                reasoning="The run failed: there is no output to check.",
+                tags={"evaluator_type": "python"},
+            )
+        try:
+            cloned = EvaluatorContext(
+                input_data=copy.deepcopy(context.input_data),
+                output_data=copy.deepcopy(context.output_data),
+                expected_output=copy.deepcopy(context.expected_output),
+                metadata=copy.deepcopy(context.metadata),
+                span_id=context.span_id,
+                trace_id=context.trace_id,
+            )
+            if self.function.is_async:
+                value = await self.function.call(cloned)
+            else:
+                value = await asyncio.to_thread(self.function.call, cloned)
+        except BaseException as error:
+            caught = error
+        else:
+            if inspect.isawaitable(value):
+                if inspect.iscoroutine(value):
+                    value.close()
+                raise _unsupported("value")
+            return _normalize_python_result(value, self.config.pass_threshold)
+        safe = safe_error(caught, PythonEvaluatorError)
+        del caught
+        raise safe
+
+
+def build_evaluator(
+    config: EvaluatorConfig, *, functions: Mapping[tuple[Path, str], PythonFunction] | None = None
+) -> BaseEvaluator | BaseAsyncEvaluator:
+    if isinstance(config, PythonEvaluatorConfig):
+        key = (config.path, config.function)
+        if functions is None or key not in functions:
+            raise ValueError("python evaluator function was not loaded")
+        return PythonEvaluator(config, functions[key])
     if isinstance(config, CommandEvaluatorConfig):
         return CommandEvaluator(config)
     if isinstance(config, RegexEvaluatorConfig):

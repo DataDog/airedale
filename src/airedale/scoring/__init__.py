@@ -6,7 +6,7 @@
 
 from __future__ import annotations
 
-from airedale.scoring.deterministic import build_evaluator
+from airedale.scoring.deterministic import build_evaluator, load_python_functions
 from airedale.scoring.rubric import DEFAULT_JUDGE_MODEL, CriterionJudgement, RubricEvaluator
 
 __all__ = [
@@ -14,4 +14,5 @@ __all__ = [
     "CriterionJudgement",
     "RubricEvaluator",
     "build_evaluator",
+    "load_python_functions",
 ]

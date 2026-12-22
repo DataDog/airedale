@@ -16,6 +16,7 @@ from airedale import experiment as experiment_module
 from airedale.config.experiment import (
     CommandEvaluatorConfig,
     LatencyEvaluatorConfig,
+    PythonEvaluatorConfig,
     RegexEvaluatorConfig,
     ScenarioConfig,
     TaskConfig,
@@ -23,6 +24,7 @@ from airedale.config.experiment import (
     WorkdirCaptureConfig,
     WorkdirConfig,
 )
+from airedale.scoring.deterministic import load_python_functions
 from airedale.types import HarnessResult
 
 
@@ -231,3 +233,36 @@ async def test_command_output_stays_private(run_cell, ddtrace_experiment, caplog
     result = await run_cell(lambda cwd: SlowRunner(), task=task)
     assert marker not in str(result.rows)
     assert marker not in caplog.text
+
+
+async def test_python_evaluator_real_ddtrace(run_cell, ddtrace_experiment, tmp_path):
+    ddtrace_experiment.use_cell_evaluators = True
+    path = tmp_path / "check.py"
+    path.write_text("def score(ctx): return 0.8\n")
+    entry = PythonEvaluatorConfig(type="python", name="python", file="check.py", path=path, function="score")
+    task = _task(entry)
+    functions = load_python_functions([task])
+    result = await run_cell(lambda cwd: SlowRunner(), task=task, python_functions=functions)
+    assert result.rows[0]["evaluations"]["python"]["value"] == 0.8
+    assert ddtrace_experiment.experiment_kwargs["config"]["evaluators"][0]["file"] == "check.py"
+    ddtrace_experiment.max_retries = 0
+
+    class FailedRunner:
+        async def run(self, **kwargs):
+            raise ValueError("failed")
+
+    result = await run_cell(lambda cwd: FailedRunner(), task=task, python_functions=functions)
+    assert result.rows[0]["evaluations"]["python"]["value"] == 0.0
+    assert result.rows[0]["evaluations"]["python"]["assessment"] == "fail"
+
+
+async def test_python_mutation_does_not_reach_row(run_cell, ddtrace_experiment, tmp_path):
+    ddtrace_experiment.use_cell_evaluators = True
+    path = tmp_path / "check.py"
+    path.write_text("def score(ctx):\n    ctx.output_data['answer'] = 'changed'\n    return True\n")
+    entry = PythonEvaluatorConfig(type="python", name="python", file="check.py", path=path, function="score")
+    regex = RegexEvaluatorConfig(type="regex", name="regex", pattern="^answer$")
+    task = _task(entry, regex)
+    result = await run_cell(lambda cwd: SlowRunner(), task=task, python_functions=load_python_functions([task]))
+    assert result.rows[0]["output"]["answer"] == "answer"
+    assert result.rows[0]["evaluations"]["regex"]["value"] == 1.0
