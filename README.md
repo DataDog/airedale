@@ -501,7 +501,7 @@ task has more than one check of the same type.
 | `json_match` | `expected`: JSON-compatible TOML value; `mode`: `subset` (default) or `exact` | Fraction of matching leaf paths. Arrays and empty nested objects are leaves. Exact mode also counts extra paths. |
 | `tool_calls` | `forbid`, `require`: lists of tool names; at least one must be non-empty | Fraction of rules that hold. A trailing `*` matches a prefix. |
 | `latency` | `max_ms`: positive integer, or use the task's `latency_threshold_ms` | 1 when agent run time is within the limit; otherwise 0. |
-| `command` | `run`: non-empty argument list; `timeout_seconds`: 1–3600 (default 300); `output_tail_bytes`: 0–16384 (default 0) | 1 on exit 0; 0 on a nonzero exit or timeout. |
+| `command` | `run`: non-empty argument list; `timeout_seconds`: greater than 0 and at most 3600 (default 300); `output_tail_bytes`: 0–16384 (default 0) | 1 on exit 0; 0 on a nonzero exit or timeout. |
 | `python` | `file`: Python file relative to the experiment file or an absolute path; `function`: callable name | Boolean or number in [0, 1], or an `EvaluatorResult`. |
 
 Regex patterns are trusted configuration. Python's regex engine has no timeout;
@@ -547,7 +547,8 @@ Other parent secrets can still pass under `allow = ["*"]`.
 
 By default, only the exit code, timeout, duration, byte counts, and report status
 leave the machine. `output_tail_bytes` sends the last N bytes of stdout and stderr
-to LLM Observability without redaction or other changes. A failed or timed-out
+to LLM Observability without redaction. Bytes are decoded as UTF-8, with replacement
+characters for invalid bytes. A failed or timed-out
 command with output writes a mode `0600` private report on POSIX; Windows writes
 no file and reports `not_written`.
 
