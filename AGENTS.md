@@ -220,7 +220,8 @@ Notes:
   sandbox: trust the evaluated repo and model commands.
 - `system_prompt` is optional on both scenarios and `[defaults]`; when present it
   is appended to the base system prompt.
-- Tasks can set `evaluators`, an array of deterministic output checks (`regex`, `json_match`, `tool_calls`, `latency`). `[defaults].evaluators` applies to tasks that omit the field; a task list replaces it. Labels are unique and cannot use judge labels. A task needs criteria or at least one scored check. `report_only` checks do not affect the score.
+- Tasks can set `evaluators`, an array of deterministic output checks (`regex`, `json_match`, `tool_calls`, `latency`, `command`, `python`). `[defaults].evaluators` applies to tasks that omit the field; a task list replaces it. Labels are unique and cannot use judge labels. A task needs criteria or at least one scored check. `report_only` checks do not affect the score.
+- `command` checks run an argument list in the changed workspace after capture; they use scenario environment rules with provider credentials, gateway key names, and pi session names removed. They are not sandboxed. `python` checks import a trusted file before LLMObs starts and run in the Airedale process with its full environment. See the README for output, cleanup, and security limits.
 - Tasks are a table keyed by id (`[tasks.<id>]`), not an array of tables. The id
   comes from the table key, so it is unique by construction (TOML rejects
   duplicate keys); an array-of-tables `[[tasks]]` form is a `ConfigError`, and an
@@ -579,6 +580,7 @@ src/airedale/
   pi_frontmatter.py      reads the YAML frontmatter of pi skills like pi does (core schema, unique keys, tabs exact or refused)
   skills.py              cross-provider skill staging (Claude + Codex) + collision guard;
                          discover_claude_skill_names (project skills allow-list)
+  workspace_checks.py    command checks: process cleanup, filtered environment, output tails and private reports
   workdir.py             WorkspaceManager: clone-cache + git-worktree per-run workspaces;
                          restore/remove/write step application; cache-confined teardown
 
@@ -598,7 +600,7 @@ src/airedale/
   scoring/
     __init__.py
     rubric.py            RubricEvaluator(BaseAsyncEvaluator): per-criterion LLM-as-judge
-    deterministic.py     deterministic output evaluators: regex, JSON, tool calls, latency
+    deterministic.py     deterministic evaluators: regex, JSON, tool calls, latency, command, Python
 
   dataset.py             build/sync an LLMObs Dataset from tasks; single-record views
   experiment.py          build & run the matrix; parallelism; ties harness+scoring+dataset together
@@ -699,7 +701,7 @@ def slugify(value: str) -> str: ...
   - For Decisions with criteria, `config` and `tags` record `judge_type = "decisions"` and
     `judge_model = "gpt-6-luna"`; `config` also records `decisions_threshold`.
   - `config["evaluators"]` records task checks when configured; the dataset does not store them.
-  - A criteria-free task has no judge. The task output has `checks.run_ms` only when a latency check is configured.
+  - A criteria-free task has no judge. The task output has `checks.run_ms` only when a latency check is configured. `checks.commands` records command outcomes after workspace capture and before workspace removal.
   - `runs` = configured runs
 - **Prefer native integrations** (`integrations_enabled=True`); only add manual
   spans where a provider has no native integration. Concretely: Claude runs emit
@@ -784,7 +786,7 @@ cells run at once, and each cell runs its `runs` repetitions sequentially, so
 |---|---|
 | `0` | Success; with `--min-score`, all cell means meet the threshold and no score is missing. |
 | `1` | Runtime error, including the first error with `--fail-fast`. |
-| `2` | Configuration error or invalid flag value. |
+| `2` | Configuration error, Python evaluator import failure, or invalid flag value. |
 | `3` | The score gate failed. |
 | `130` | The run was interrupted, including during cleanup. |
 
