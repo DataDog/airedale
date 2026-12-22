@@ -8,6 +8,7 @@ import asyncio
 import importlib.metadata
 import json
 import os
+import shutil
 import sys
 from pathlib import Path
 
@@ -15,12 +16,14 @@ import pytest
 from claude_agent_sdk import ClaudeSDKClient
 from claude_agent_sdk._internal.transport.subprocess_cli import SubprocessCLITransport
 from support.env_markers import GATEWAY_NAME, assert_hidden, seed
+from support.launcher_wrapper import shell_wrapped_launcher
 
 from airedale.agent_env import LAUNCH_VARIABLE, WINDOWS_REQUIRED_NAMES
 from airedale.config.experiment import EnvConfig
 from airedale.harness import claude
 from airedale.types import ModelSpec
 
+BASH = shutil.which("bash")
 MODEL = ModelSpec.parse("anthropic/claude-test")
 FAKE_CLI = Path(__file__).parent / "support" / "claude_env_cli.py"
 
@@ -87,7 +90,26 @@ def test_windows_set_name_is_normalized_before_sdk_merge(tmp_path, monkeypatch):
     assert "tz" not in options.env
 
 
-def test_sdk_adds_no_unlisted_environment_names(tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    "launcher",
+    [
+        "installed",
+        pytest.param("/bin/sh", marks=pytest.mark.skipif(os.name == "nt", reason="POSIX shell wrapper")),
+        pytest.param(
+            "bash",
+            marks=[
+                pytest.mark.skipif(os.name == "nt", reason="POSIX shell wrapper"),
+                pytest.mark.skipif(BASH is None, reason="bash not found"),
+            ],
+        ),
+    ],
+)
+def test_sdk_adds_no_unlisted_environment_names(tmp_path, monkeypatch, launcher):
+    if launcher != "installed":
+        shell = BASH if launcher == "bash" else launcher
+        assert shell is not None
+        wrapper = shell_wrapped_launcher(tmp_path, shell)
+        monkeypatch.setattr(claude, "find_launcher", lambda: (wrapper, "distribution"))
     for name in list(os.environ):
         if name.upper() not in WINDOWS_REQUIRED_NAMES:
             monkeypatch.delenv(name, raising=False)
