@@ -131,6 +131,30 @@ async def _run(entries, tmp_path, *, env=None, progress=None):
     )
 
 
+@pytest.mark.parametrize("exit_code", [0, 7])
+async def test_exit_before_deadline_with_pending_exit_poll(tmp_path, monkeypatch, exit_code):
+    exited = asyncio.Event()
+    original_wait = asyncio.wait
+
+    async def delayed_poll(process):
+        await process.wait()
+        exited.set()
+        await asyncio.Event().wait()
+
+    async def wait(tasks, *, timeout=None, return_when=asyncio.ALL_COMPLETED):
+        if timeout == 0.05:
+            await asyncio.wait_for(exited.wait(), timeout=15)
+            assert len(tasks) == 1 and not next(iter(tasks)).done()
+            return set(), set(tasks)
+        return await original_wait(tasks, timeout=timeout, return_when=return_when)
+
+    monkeypatch.setattr(checks, "_wait_for_exit", delayed_poll)
+    monkeypatch.setattr(checks.asyncio, "wait", wait)
+    result = (await _run([_entry(f"raise SystemExit({exit_code})", timeout=0.05)], tmp_path))["test"]
+    assert result["exit_code"] == exit_code
+    assert result["timed_out"] is False
+
+
 async def test_commands_run_in_order(tmp_path):
     first = _entry("from pathlib import Path; Path('marker').write_text('yes'); raise SystemExit(3)", name="first")
     second = _entry("from pathlib import Path; assert Path('marker').read_text() == 'yes'", name="second")

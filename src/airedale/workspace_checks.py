@@ -200,8 +200,8 @@ async def _one_command(entry: CommandEvaluatorConfig, cwd: Path, env: Mapping[st
                 ]
                 exit_task = asyncio.create_task(_wait_for_exit(process))
                 done, _ = await asyncio.wait({exit_task}, timeout=entry.timeout_seconds)
-                timed_out = not done
-                if done:
+                timed_out = not done and process.returncode is None
+                if not timed_out:
                     duration = (time.monotonic() - start) * 1000
                     await asyncio.wait(readers, timeout=COMMAND_PIPE_GRACE_SECONDS)
             finally:
