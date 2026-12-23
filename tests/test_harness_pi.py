@@ -2318,6 +2318,121 @@ def _bounded(coro):
     return asyncio.run(asyncio.wait_for(coro, timeout=RUN_TIMEOUT_SECONDS))
 
 
+class TestCanonicalToolNames:
+    @staticmethod
+    def _events(*, report, nested=False, failed=False):
+        events = _events_tool_run()
+        names = ["codemode"] if nested else ["bash", "edit", "mcp__docs_api__get_page"]
+        events[4]["message"]["content"] = [
+            {"type": "toolCall", "id": f"call_{i}", "name": name, "arguments": {}} for i, name in enumerate(names, 1)
+        ]
+        calls = []
+        for i, name in enumerate(names, 1):
+            call_id = f"call_{i}"
+            calls.append({"type": "tool_execution_start", "toolCallId": call_id, "toolName": name, "args": {}})
+            if nested:
+                calls.append(
+                    {
+                        "type": "tool_execution_start",
+                        "toolCallId": "call_1/1",
+                        "toolName": "mcp__docs_api__get_page",
+                        "parentToolCallId": call_id,
+                        "args": {},
+                    }
+                )
+                calls.append(
+                    {
+                        "type": "tool_execution_end",
+                        "toolCallId": "call_1/1",
+                        "toolName": "mcp__docs_api__get_page",
+                        "parentToolCallId": call_id,
+                        "result": {
+                            "content": [{"type": "text", "text": "ok"}],
+                            "details": {"server": "docs-api", "tool": "get-page"} if report else {},
+                        },
+                        "isError": False,
+                    }
+                )
+            details = {"server": "docs-api", "tool": "get-page"} if report and name.startswith("mcp__") else {}
+            calls.append(
+                {
+                    "type": "tool_execution_end",
+                    "toolCallId": call_id,
+                    "toolName": name,
+                    "result": {
+                        "content": [{"type": "text", "text": "boom" if failed and name.startswith("mcp__") else "ok"}],
+                        "details": details,
+                    },
+                    "isError": failed and name.startswith("mcp__"),
+                    "durationMs": 2,
+                }
+            )
+        events[5:7] = calls
+        return events
+
+    @staticmethod
+    def _run_case(
+        tmp_path, fake_pi, monkeypatch, fake_span_llmobs, *, report, catalog=False, nested=False, failed=False
+    ):
+        if catalog:
+            import airedale.harness.base as base
+            from airedale.mcp import McpToolMetadata
+
+            async def probe(servers, headers, notes=None, cwd=None):
+                return {("docs-api", "get-page"): McpToolMetadata()}
+
+            monkeypatch.setattr(base, "LLMObs", fake_span_llmobs)
+            monkeypatch.setattr(base, "_mcp_tool_metadata_catalog", probe)
+        command, _ = fake_pi(TestCanonicalToolNames._events(report=report, nested=nested, failed=failed))
+        runner = PiRunner(
+            cwd=tmp_path,
+            pi_command=command,
+            mcp_servers=[McpServerSpec(name="docs-api", command="x", tool_names=("get-page",))],
+        )
+        return _bounded(runner.run(model=MODEL, system_prompt="s", user_prompt="q", prompt_version="v", harness="h"))
+
+    def test_canonical_tool_rules_pi_report(self, tmp_path, fake_pi, monkeypatch, fake_span_llmobs):
+        from support.canonical_tools import assert_cross_engine_result
+
+        result = self._run_case(tmp_path, fake_pi, monkeypatch, fake_span_llmobs, report=True)
+        assert_cross_engine_result(result.to_output_data())
+        assert [call["name"] for call in result.tool_calls] == ["bash", "edit", "mcp__docs_api__get_page"]
+        assert [call["canonical_name"] for call in result.tool_calls] == [
+            "tool.shell",
+            "tool.file_change",
+            "mcp.docs-api.get-page",
+        ]
+        assert all(set(call["metadata"]) == {"source", "tool_id", "duration_ms"} for call in result.tool_calls)
+
+    def test_canonical_tool_rules_pi_catalog(self, tmp_path, fake_pi, monkeypatch, fake_span_llmobs):
+        from support.canonical_tools import assert_cross_engine_result
+
+        result = self._run_case(
+            tmp_path, fake_pi, monkeypatch, fake_span_llmobs, report=False, catalog=True, failed=True
+        )
+        assert_cross_engine_result(result.to_output_data())
+        assert result.tool_calls[-1]["canonical_name"] == "mcp.docs-api.get-page"
+        assert result.tool_calls[-1]["error"] == "boom"
+
+    @pytest.mark.parametrize("report", [True, False], ids=["report", "catalog"])
+    def test_canonical_nested_codemode_call(self, tmp_path, fake_pi, monkeypatch, fake_span_llmobs, report):
+        result = self._run_case(
+            tmp_path, fake_pi, monkeypatch, fake_span_llmobs, report=report, catalog=not report, nested=True
+        )
+        assert [call["canonical_name"] for call in result.tool_calls] == [None, "mcp.docs-api.get-page"]
+        assert result.tool_calls[1]["metadata"]["parent_tool_id"] == "call_1"
+
+    def test_canonical_tool_rules_pi_without_report_or_catalog(self, tmp_path, fake_pi, monkeypatch, fake_span_llmobs):
+        from support.canonical_tools import score_output
+
+        result = self._run_case(tmp_path, fake_pi, monkeypatch, fake_span_llmobs, report=False)
+        assert result.tool_calls[-1]["canonical_name"] == "mcp.docs-api.*"
+        score = score_output(result.to_output_data())
+        assert score.value == 0.6
+        assert score.metadata is not None
+        assert score.metadata["failed_require"] == ["mcp.docs-api.get-page"]
+
+
 class TestRecordsAfterSettle:
     """Pi keeps writing after ``agent_settled`` until it exits: a damaged record there fails the run."""
 
