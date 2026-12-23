@@ -77,6 +77,16 @@ def llmobs(monkeypatch):
     return fake
 
 
+def test_readme_lists_every_tool_error_marker():
+    from pathlib import Path
+
+    readme = (Path(__file__).resolve().parents[1] / "README.md").read_text(encoding="utf-8")
+    section = readme.split("### Tool output and tool errors", 1)[1].split("\n#", 1)[0]
+    for marker in [*base.TOOL_ERROR_MARKERS, "exit_code=<n>"]:
+        assert f"`{marker}`" in section
+    assert "MCP tool error text can still appear" not in readme
+
+
 def test_tool_error_markers_are_the_documented_list():
     expected = {
         "tool_error",

@@ -71,13 +71,15 @@ failed run (stderr, error messages, request IDs) can hold credentials. A failed
 run writes it to one private file, and the error (or the log line) gives the name
 of that file.
 
-- **Pi:** the raw text never goes to an error message, a log line or a span.
+- **Pi:** the raw text about a failed run never goes to an error message, a log line or a
+  span. Tool output and tool errors follow [Tool output and tool errors](#tool-output-and-tool-errors).
 - **Claude:** the Airedale log line of the failed run, the logs of the Claude
   Agent SDK, and the progress text of an error result and of an `api_retry`
   message are protected. The raw text of the other outputs stays: see
   "Claude runs" below.
 - **Codex:** as for pi, raw run-failure diagnostics never go to an error message,
-  a log line or a span. MCP tool error text can still appear in tool spans.
+  a log line or a span. Tool output and tool errors follow
+  [Tool output and tool errors](#tool-output-and-tool-errors).
   The error names the step that failed and the type and place of the
   Codex error, for example
   `codex could not create the thread (InternalRpcError at client.py:384)`. One
@@ -103,7 +105,8 @@ of that file.
   A failed run with captured entries and a failed command check with output report `not_written`.
 - **Claude runs:** the error that the run raises in the process still has raw
   text, and so do the native `ddtrace` Claude spans (child spans). Romain
-  accepted this. The `ddtrace` experiment records (the experiment span, the row,
+  accepted this. The native Claude spans can also show raw tool output and raw tool error text
+  (see [Tool output and tool errors](#tool-output-and-tool-errors)). The `ddtrace` experiment records (the experiment span, the row,
   the status, the retry summary, and the `--fail-fast` error) get only the type
   and the place of the error, for example `ValueError at claude.py:512`. The one
   exception is the message text of a cancellation error (`CancelledError`,
@@ -112,6 +115,39 @@ of that file.
   progress lines can also show raw text: the description and summary of a nested
   agent, and tool inputs. The progress text of an error result and of an
   `api_retry` message shows only fixed values, numbers and counts.
+
+### Tool output and tool errors
+
+Each tool call of a run is in the `tool_calls` list of the experiment row. Codex and pi runs
+also get one `tool` span for each tool call. Airedale uses the same rule for Claude, Codex and
+pi, for successful and for failed runs:
+
+- **Tool output** (`result` in the row, the output of the `tool` span): the output that the
+  agent got from the tool, for a successful call and for a failed call. It is experiment
+  content, as the answer is. Airedale sends it without change and does not make it shorter.
+  It can contain data that the agent read (for example a file with a credential) and error
+  text that the tool or the engine wrote. `ddtrace` drops the input and the output of a span
+  event of 5 MB or more (`DD_LLMOBS_EVENT_SIZE_BYTES`).
+- **Tool error** (`error` in the row, `metadata.error` of the `tool` span, and the error
+  tag of a pi `tool` span): empty for a successful call. For a failed call, one fixed marker from the table below. It
+  never contains text that a tool, an MCP server, an SDK or a provider wrote. Airedale sends
+  any other value as `tool_error`.
+- **Codex MCP calls:** when Codex reports an error message for an MCP call (for example for
+  a transport failure or a timeout), Airedale does not send the message, and the call gets
+  `mcp_tool_failed`. When the MCP server returned an error result, that result stays in
+  `result`.
+- **Transcripts** (the output of the `agent` span, and the input of the pi `llm` spans)
+  copy the tool output as it is in `result`. So the output of a failed call can contain
+  error text that the tool or the engine wrote. Transcripts never copy the `error` field.
+- **Python checks** get the same `tool_calls` as the row.
+- **Claude:** Airedale makes no `tool` span for Claude. The native `ddtrace` Claude spans do
+  not follow this rule: they can contain raw tool output and raw tool error text.
+
+| Engine | Markers in `error` |
+|--------|--------------------|
+| Claude | `tool_error` (a tool result marked as an error), `task_failed` (a nested agent that failed) |
+| Codex | `failed`, `declined` and `exit_code=<n>` (shell); `failed` and `declined` (`apply_patch`); `mcp_tool_failed`; `collab_agent_failed`; `dynamic_tool_failed` |
+| Pi | `tool call failed` and `tool did not finish` (rows and spans); `tool did not run` (rows); `tool started again before it ended` (spans) |
 
 ### Windows support
 
