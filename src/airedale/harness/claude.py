@@ -72,6 +72,7 @@ from airedale.skills import (
     exclude_staged_skills_from_git,
     stage_skills_for_claude,
 )
+from airedale.tool_names import claude_recorded_mcp_name
 from airedale.tracing import current_trace_headers
 from airedale.types import HarnessResult, ModelSpec, UsageMetrics, coerce_int
 
@@ -1089,11 +1090,7 @@ def _truncate_progress_detail(value: str, *, max_length: int = 180) -> str:
 
 
 def _normalize_tool_name(name: str) -> str:
-    if name.startswith("mcp__"):
-        parts = name.split("__", 2)
-        if len(parts) == 3:
-            return f"mcp.{parts[1]}.{parts[2]}"
-    return name
+    return claude_recorded_mcp_name(name)
 
 
 def _claude_effort(effort: str | None) -> EffortLevel | None:
