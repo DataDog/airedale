@@ -220,7 +220,7 @@ Notes:
   sandbox: trust the evaluated repo and model commands.
 - `system_prompt` is optional on both scenarios and `[defaults]`; when present it
   is appended to the base system prompt.
-- Tasks can set `evaluators`, an array of deterministic output checks (`regex`, `json_match`, `tool_calls`, `latency`, `command`, `python`). `[defaults].evaluators` applies to tasks that omit the field; a task list replaces it. Labels are unique and cannot use judge labels. A task needs criteria or at least one scored check. `report_only` checks do not affect the score.
+- Tasks can set `evaluators`, an array of deterministic output checks (`regex`, `json_match`, `tool_calls`, `latency`, `command`, `python`). `[defaults].evaluators` applies to tasks that omit the field; a task list replaces it. Labels are unique and cannot use judge labels. A task needs criteria or at least one scored check. `report_only` checks do not affect the score. `tool_calls` rules match raw or canonical names; MCP names can be `mcp.<server>.*` when the tool is not known.
 - `command` checks run an argument list in the changed workspace after capture; they use scenario environment rules with provider credentials, gateway key names, and pi session names removed. They are not sandboxed. `python` checks import a trusted file before LLMObs starts and run in the Airedale process with its full environment. See the README for output, cleanup, and security limits.
 - Tasks are a table keyed by id (`[tasks.<id>]`), not an array of tables. The id
   comes from the table key, so it is unique by construction (TOML rejects
@@ -563,6 +563,7 @@ src/airedale/
   cli.py                 argparse CLI; parses flags, loads config, runs matrix
 
   types.py               ModelSpec, UsageMetrics, HarnessResult, slugify
+  tool_names.py          canonical tool names and per-engine MCP resolution
   config/
     __init__.py          ConfigError; shared TOML helpers
     experiment.py        ExperimentConfig, ScenarioConfig, McpServerConfig, TaskConfig,
@@ -677,7 +678,7 @@ class UsageMetrics:
 class HarnessResult:
     answer: str
     usage: UsageMetrics
-    tool_calls: list[dict]
+    tool_calls: list[dict]  # name, canonical_name, arguments, result, error, metadata
     harness: str  # scenario name
     workspace: dict | None = None  # optional bounded capture
 

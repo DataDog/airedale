@@ -154,7 +154,7 @@ criteria = [
 latency_threshold_ms = 30000
 evaluators = [
     { type = "json_match", expected = { product = "APM" } },
-    { type = "tool_calls", forbid = ["Write", "write", "apply_patch"] },
+    { type = "tool_calls", forbid = ["tool.file_change"] },
     # { type = "command", name = "tests", run = ["python", "-m", "pytest"] },
     # { type = "python", name = "custom", file = "checks.py", function = "score" },
 ]
