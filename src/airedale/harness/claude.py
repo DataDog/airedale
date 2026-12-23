@@ -62,6 +62,7 @@ from airedale.harness.base import (
     _notify,
     json_dumps_compact,
     json_safe,
+    tool_call_records,
 )
 from airedale.harness.pi_spans import OTHER_VALUE
 from airedale.mcp import McpServerSpec, configured_tool_names
@@ -72,7 +73,7 @@ from airedale.skills import (
     exclude_staged_skills_from_git,
     stage_skills_for_claude,
 )
-from airedale.tool_names import claude_recorded_mcp_name
+from airedale.tool_names import ToolNameResolver, claude_recorded_mcp_name
 from airedale.tracing import current_trace_headers
 from airedale.types import HarnessResult, ModelSpec, UsageMetrics, coerce_int
 
@@ -160,6 +161,9 @@ class ClaudeRunner(AgentRunner):
         self._uses_custom_claude_query = claude_query_func is not None
         self._claude_client_factory = claude_client_factory or ClaudeSDKClient
 
+    def _tool_name_resolver(self, run_result: AgentRunResult) -> ToolNameResolver:
+        return ToolNameResolver("claude", {server.name: None for server in self.mcp_servers})
+
     async def run(
         self,
         *,
@@ -195,7 +199,7 @@ class ClaudeRunner(AgentRunner):
         return HarnessResult(
             answer=run_result.answer,
             usage=run_result.usage,
-            tool_calls=[tool_call.to_record() for tool_call in run_result.tool_calls],
+            tool_calls=tool_call_records(run_result.tool_calls, self._tool_name_resolver(run_result)),
             harness=harness,
         )
 

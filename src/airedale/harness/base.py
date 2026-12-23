@@ -603,6 +603,9 @@ class AgentRunner(ABC):
         #: Raw stderr tails of MCP servers whose metadata probe failed (for the private report of a failed run).
         self._mcp_probe_notes: list[str] = []
 
+    def _tool_name_resolver(self, run_result: AgentRunResult) -> ToolNameResolver:
+        raise NotImplementedError(f"{type(self).__name__} must define _tool_name_resolver")
+
     @abstractmethod
     async def run(
         self,
@@ -722,7 +725,7 @@ class DecoratorSpanAgentRunner(AgentRunner):
         return HarnessResult(
             answer=run_result.answer,
             usage=run_result.usage,
-            tool_calls=[tool_call.to_record() for tool_call in run_result.tool_calls],
+            tool_calls=tool_call_records(run_result.tool_calls, self._tool_name_resolver(run_result)),
             harness=harness,
         )
 

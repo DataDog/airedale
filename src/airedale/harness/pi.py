@@ -141,6 +141,7 @@ from airedale.mcp import pi_literal, pi_possible_tool_name_collisions
 from airedale.pi_mcp import discover_pi_project_mcp_servers, merge_project_mcp_config, validate_server_config
 from airedale.private_report import PI_OUTPUT_DIR_ENV, open_private_report  # noqa: F401 - the old import path
 from airedale.skills import pi_skill_dirs
+from airedale.tool_names import ToolNameResolver
 from airedale.types import ModelSpec, UsageMetrics, is_valid_pi_usage
 from airedale.windows_job import WindowsJob
 
@@ -251,6 +252,17 @@ class PiRunner(DecoratorSpanAgentRunner):
         #: True when the repo ``.pi/mcp.json`` turns ``autoEnableCodemode`` on over the scenario's setting (``False``).
         self._project_enables_codemode = False
         self.pi_command = list(pi_command) if pi_command is not None else _default_pi_command()
+
+    def _tool_name_resolver(self, run_result: AgentRunResult) -> ToolNameResolver:
+        tools: dict[str, list[str] | None] = {server.name: None for server in self._reported_mcp_servers()}
+        for server, tool in run_result.mcp_tool_metadata:
+            if server in tools:
+                if tools[server] is None:
+                    tools[server] = []
+                catalog = tools[server]
+                if catalog is not None:
+                    catalog.append(tool)
+        return ToolNameResolver("pi", tools)
 
     def _effective_builtin_tools(self) -> tuple[str, ...]:
         if self.allowed_builtin_tools is None:

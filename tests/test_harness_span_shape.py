@@ -306,6 +306,11 @@ class _ScriptedRunner(base.DecoratorSpanAgentRunner):
         super().__init__(cwd="/tmp", **kwargs)
         self.result = result
 
+    def _tool_name_resolver(self, run_result: base.AgentRunResult):
+        from airedale.tool_names import ToolNameResolver
+
+        return ToolNameResolver("codex")
+
     async def _run_agent(self, **kwargs: Any) -> base.AgentRunResult:
         return self.result
 

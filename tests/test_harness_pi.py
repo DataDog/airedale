@@ -1402,6 +1402,23 @@ class TestEventCollector:
 # Runner configuration
 # --------------------------------------------------------------------------- #
 class TestRunnerConfig:
+    def test_tool_name_resolver_inputs(self, tmp_path):
+        from airedale.harness.base import AgentRunResult
+        from airedale.mcp import McpToolMetadata
+
+        (tmp_path / ".pi").mkdir()
+        (tmp_path / ".pi" / "mcp.json").write_text(json.dumps({"mcpServers": {"repo-docs": {"command": "x"}}}))
+        runner = PiRunner(
+            cwd=tmp_path,
+            mcp_servers=[McpServerSpec(name="docs-api", command="x", tool_names=("get-page",))],
+        )
+        result = AgentRunResult(answer="", usage=UsageMetrics(), tool_calls=[])
+        resolver = runner._tool_name_resolver(result)
+        assert resolver.canonical("mcp__docs_api__get_page") == "mcp.docs-api.*"
+        assert resolver.canonical("mcp__repo_docs__get_page") == "mcp.repo-docs.*"
+        result.mcp_tool_metadata = {("docs-api", "get-page"): McpToolMetadata()}
+        assert runner._tool_name_resolver(result).canonical("mcp__docs_api__get_page") == "mcp.docs-api.get-page"
+
     def test_models_config_bearer_token(self, tmp_path):
         runner = PiRunner(
             cwd=tmp_path,
