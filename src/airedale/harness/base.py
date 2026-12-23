@@ -24,6 +24,7 @@ from __future__ import annotations
 import contextlib
 import json
 import logging
+import re
 from abc import ABC, abstractmethod
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
@@ -57,6 +58,37 @@ ProgressCallback = Callable[[str], Awaitable[None] | None]
 
 # Identifier carried in the LLMObs prompt annotation; domain-neutral.
 LLMOBS_PROMPT_ID = "dd-ai-devx-eval"
+
+TOOL_ERROR_MARKERS: frozenset[str] = frozenset(
+    {
+        "tool_error",
+        "task_failed",
+        "failed",
+        "declined",
+        "mcp_tool_failed",
+        "collab_agent_failed",
+        "dynamic_tool_failed",
+        "tool call failed",
+        "tool did not run",
+        "tool did not finish",
+        "tool started again before it ended",
+    }
+)
+TOOL_ERROR_FALLBACK: str = "tool_error"
+_EXIT_CODE_MARKER = re.compile(r"exit_code=-?[0-9]{1,20}", re.ASCII)
+
+
+def tool_error_marker(error: object) -> str | None:
+    """Return a fixed marker that rows and spans can show."""
+    if error is None:
+        return None
+    if type(error) is not str:
+        return TOOL_ERROR_FALLBACK
+    if not error:
+        return None
+    if error in TOOL_ERROR_MARKERS or _EXIT_CODE_MARKER.fullmatch(error):
+        return error
+    return TOOL_ERROR_FALLBACK
 
 
 def json_safe(value: Any) -> Any:
@@ -111,8 +143,8 @@ class AgentToolCall:
             "name": self.name,
             "arguments": json_safe(self.arguments),
             "result": json_safe(self.result),
-            "error": self.error,
-            "metadata": json_safe(self.metadata),
+            "error": tool_error_marker(self.error),
+            "metadata": json_safe({key: value for key, value in self.metadata.items() if key != "error"}),
         }
 
 
@@ -551,8 +583,10 @@ def _emit_tool_span(tool_call: AgentToolCall) -> None:
     tool_id = _tool_call_id(tool_call)
     if tool_id:
         metadata.setdefault("tool_id", tool_id)
-    if tool_call.error:
-        metadata.setdefault("error", tool_call.error)
+    metadata.pop("error", None)
+    marker = tool_error_marker(tool_call.error)
+    if marker is not None:
+        metadata["error"] = marker
     with LLMObs.tool(name=tool_call.name) as span:
         LLMObs.annotate(
             span=span,
