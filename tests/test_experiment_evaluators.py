@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import sys
 from dataclasses import replace
@@ -250,6 +251,35 @@ async def test_command_output_stays_private(run_cell, ddtrace_experiment, caplog
     assert marker not in caplog.text
     assert any("command check command exited with 0" in message for message in messages)
     assert marker not in str(messages)
+
+
+async def test_python_check_gets_the_fixed_tool_error_marker(run_cell, ddtrace_experiment, tmp_path):
+    from airedale.harness.base import AgentRunResult, AgentToolCall, DecoratorSpanAgentRunner
+    from airedale.types import UsageMetrics
+
+    class Runner(DecoratorSpanAgentRunner):
+        def _tool_name_resolver(self, run_result):
+            from airedale.tool_names import ToolNameResolver
+
+            return ToolNameResolver("codex")
+
+        async def _run_agent(self, **kwargs):
+            call = AgentToolCall(name="test", result="OUT", error="RAW-ERROR-SECRET")
+            return AgentRunResult(
+                answer="answer", usage=UsageMetrics(total_tokens=1), tool_calls=[call], segments=[call]
+            )
+
+    ddtrace_experiment.use_cell_evaluators = True
+    path = tmp_path / "check.py"
+    path.write_text('def score(ctx): return ctx.output_data["tool_calls"][0]["error"] == "tool_error"\n')
+    entry = PythonEvaluatorConfig(type="python", name="python", file="check.py", path=path, function="score")
+    task = _task(entry)
+    result = await run_cell(lambda cwd: Runner(cwd=cwd), task=task, python_functions=load_python_functions([task]))
+    row = result.rows[0]
+    assert row["evaluations"]["python"]["value"] == 1.0
+    assert row["output"]["tool_calls"][0]["error"] == "tool_error"
+    assert row["output"]["tool_calls"][0]["result"] == "OUT"
+    assert "RAW-ERROR-SECRET" not in json.dumps(row)
 
 
 async def test_python_evaluator_real_ddtrace(run_cell, ddtrace_experiment, tmp_path):

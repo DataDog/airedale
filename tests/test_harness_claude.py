@@ -342,6 +342,51 @@ def _claude_runner(tmp_path, *, path: int, messages: list[dict[str, Any]] | None
     return ClaudeRunner(cwd=tmp_path, claude_client_factory=client_factory), transport
 
 
+@pytest.mark.parametrize("status", ["failed", "completed"])
+async def test_claude_rows_keep_tool_output_and_fixed_markers(tmp_path, status):
+    messages = [
+        {
+            "type": "assistant",
+            "message": {
+                "model": "claude-3-haiku-20240307",
+                "content": [
+                    {"type": "tool_use", "id": "t1", "name": "mcp__apm__search", "input": {}},
+                    {"type": "tool_use", "id": "t2", "name": "Bash", "input": {}},
+                ],
+            },
+        },
+        {
+            "type": "user",
+            "message": {
+                "content": [
+                    {"type": "tool_result", "tool_use_id": "t1", "is_error": True, "content": "MCP-FAILED-OUTPUT"},
+                    {"type": "tool_result", "tool_use_id": "t2", "is_error": False, "content": "BASH-OUTPUT"},
+                ]
+            },
+        },
+        {
+            "type": "system",
+            "subtype": "task_notification",
+            "task_id": "task",
+            "status": status,
+            "summary": "SUB-SUMMARY",
+            "output_file": "out",
+            "uuid": "u",
+            "session_id": "s",
+        },
+        _result_dict(subtype="success", is_error=False, result="done", usage={"input_tokens": 1, "output_tokens": 2}),
+    ]
+    runner, _ = _claude_runner(tmp_path, path=2, messages=messages)
+    result = await runner.run(
+        model=ANTHROPIC_MODEL, system_prompt="S", user_prompt="Q", prompt_version="v", harness="h"
+    )
+    assert [(call["name"], call["result"], call["error"]) for call in result.tool_calls] == [
+        ("mcp.apm.search", "MCP-FAILED-OUTPUT", "tool_error"),
+        ("Bash", "BASH-OUTPUT", None),
+        ("claude.nested_agent", "SUB-SUMMARY", "task_failed" if status == "failed" else None),
+    ]
+
+
 class TestClaudeDeadlineCancel:
     async def test_client_path_closes_transport_at_deadline(self, tmp_path, monkeypatch, private_report_dir):
         await self._check(tmp_path, monkeypatch, private_report_dir, path=2)

@@ -326,7 +326,8 @@ class TestEventCollector:
         events[4]["message"]["content"].append({"type": "toolCall", "id": "call_2", "name": "bash", "arguments": {}})
         result = _collect(events).result(model=MODEL, returncode=0, stderr_tail="")
         ls_call, bash_call = result.tool_calls
-        assert ls_call.error == "boom"
+        assert ls_call.error == "tool call failed"
+        assert ls_call.result == "boom"
         assert bash_call.error == "tool did not run"
 
     def test_model_mismatch_is_an_error(self):
@@ -692,7 +693,8 @@ class TestEventCollector:
         model_call, search, read, unfinished, orphan = result.tool_calls
         assert model_call.metadata == {"source": "pi", "tool_id": "call_1", "duration_ms": 2}
         assert search.arguments == {"q": "x"}
-        assert search.error == "boom"
+        assert search.error == "tool call failed"
+        assert search.result == "boom"
         assert search.metadata == {
             "source": "pi",
             "tool_id": "call_1/1",
@@ -1324,7 +1326,17 @@ class TestEventCollector:
         events[6]["result"] = {"content": [{"type": "text", "text": "boom"}]}
         collector = _collect(events)
         assert collector.invalid_lines == 0
-        assert collector.result(model=MODEL, returncode=0, stderr_tail="").tool_calls[0].error == "boom"
+        call = collector.result(model=MODEL, returncode=0, stderr_tail="").tool_calls[0]
+        assert call.error == "tool call failed"
+        assert call.result == "boom"
+
+    def test_failed_tool_with_no_output_gets_the_marker(self):
+        events = _events_tool_run()
+        events[6]["isError"] = True
+        events[6]["result"] = {"content": []}
+        call = _collect(events).result(model=MODEL, returncode=0, stderr_tail="").tool_calls[0]
+        assert call.error == "tool call failed"
+        assert call.result == ""
 
     def test_duration_is_optional_on_a_tool_end(self):
         events = _events_tool_run()
@@ -2412,7 +2424,8 @@ class TestCanonicalToolNames:
         )
         assert_cross_engine_result(result.to_output_data())
         assert result.tool_calls[-1]["canonical_name"] == "mcp.docs-api.get-page"
-        assert result.tool_calls[-1]["error"] == "boom"
+        assert result.tool_calls[-1]["error"] == "tool call failed"
+        assert result.tool_calls[-1]["result"] == "boom"
 
     @pytest.mark.parametrize("report", [True, False], ids=["report", "catalog"])
     def test_canonical_nested_codemode_call(self, tmp_path, fake_pi, monkeypatch, fake_span_llmobs, report):
@@ -4620,6 +4633,40 @@ class TestNoRawValues:
         assert secret not in shown and "NAME-ONE-SECRET" not in shown and "NAME-TWO-SECRET" not in shown
         report = _the_report(private_report_dir)
         assert secret in report.read_text()
+
+    @pytest.mark.parametrize("name", ["ls", "mcp__apm__search"])
+    @pytest.mark.parametrize("is_error", [True, False])
+    def test_rows_and_spans_of_a_tool_call_agree(
+        self, name, is_error, tmp_path, fake_pi, fake_span_llmobs, private_report_dir, monkeypatch
+    ):
+        import airedale.harness.base as base
+
+        monkeypatch.setattr(base, "LLMObs", fake_span_llmobs)
+        monkeypatch.setattr(base, "agent", lambda **kwargs: lambda func: func)
+
+        async def no_catalog(servers, headers, notes=None, cwd=None):
+            return {}
+
+        monkeypatch.setattr(base, "_mcp_tool_metadata_catalog", no_catalog)
+        events = _events_tool_run()
+        events[4]["message"]["content"][2]["name"] = name
+        events[5]["toolName"] = name
+        events[6]["toolName"] = name
+        events[6]["isError"] = is_error
+        events[6]["result"] = {"content": [{"type": "text", "text": "TOOL-OUTPUT"}]}
+        command, _ = fake_pi(events, FAKE_PI_EXIT="0")
+        result = _bounded(
+            PiRunner(cwd=tmp_path, pi_command=command).run(
+                model=MODEL, system_prompt="S", user_prompt="Q", prompt_version="v", harness="h"
+            )
+        )
+        (tool,) = [span for span in fake_span_llmobs.spans if span.kind == "tool"]
+        marker = "tool call failed" if is_error else None
+        assert result.tool_calls[0]["error"] == marker
+        assert tool.tags.get("error.message") == marker
+        assert tool.annotations["metadata"].get("error") == marker
+        assert result.tool_calls[0]["result"] == tool.annotations["output_data"] == "TOOL-OUTPUT"
+        assert tool.error == int(is_error)
 
     @staticmethod
     def _failed_tool_events(output):

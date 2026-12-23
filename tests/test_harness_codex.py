@@ -15,6 +15,7 @@ global config).
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
 import traceback
@@ -28,7 +29,7 @@ from openai_codex.types import ReasoningEffort, TurnError
 
 from airedale.config.experiment import CODEX_SANDBOXES, ScenarioConfig
 from airedale.harness import ClaudeRunner, PiRunner, create_runner, runner_engine
-from airedale.harness.base import AgentThought, AgentToolCall
+from airedale.harness.base import TOOL_ERROR_MARKERS, AgentThought, AgentToolCall
 from airedale.harness.codex import (
     CODEX_BUILTIN_TOOLS,
     CODEX_EFFORTS,
@@ -1027,6 +1028,57 @@ class TestCodexOutputSegments:
         assert isinstance(call, AgentToolCall)
         assert call.mcp_identity == ("docs-api", "get-page")
         assert "mcp_identity" not in call.to_record()
+
+    def test_mcp_call_error_message_is_not_copied(self):
+        (call,) = _codex_output_segments(
+            [
+                _item(
+                    type="mcpToolCall",
+                    server="apm",
+                    tool="search",
+                    status="failed",
+                    result=None,
+                    error=SimpleNamespace(message="MCP-RAW-ERROR"),
+                )
+            ]
+        )
+        assert isinstance(call, AgentToolCall)
+        assert call.error == "mcp_tool_failed"
+        assert call.result is None
+        assert "MCP-RAW-ERROR" not in json.dumps(call.to_record())
+
+    def test_mcp_error_result_gets_the_marker_and_keeps_the_output(self):
+        result = {"content": ["ISERR-OUTPUT"]}
+        (call,) = _codex_output_segments([_item(type="mcpToolCall", status="failed", error=None, result=result)])
+        assert isinstance(call, AgentToolCall)
+        assert call.error == "mcp_tool_failed"
+        assert call.result == result
+
+    def test_successful_mcp_call_has_no_error(self):
+        result = {"content": ["OUTPUT"]}
+        (call,) = _codex_output_segments([_item(type="mcpToolCall", status="completed", error=None, result=result)])
+        assert isinstance(call, AgentToolCall)
+        assert call.error is None
+        assert call.result == result
+
+    @pytest.mark.parametrize(
+        ("fields", "marker"),
+        [
+            ({"type": "commandExecution", "status": "failed"}, "failed"),
+            ({"type": "commandExecution", "status": "declined"}, "declined"),
+            ({"type": "commandExecution", "status": "completed", "exit_code": 2}, "exit_code=2"),
+            ({"type": "fileChange", "status": "failed"}, "failed"),
+            ({"type": "fileChange", "status": "declined"}, "declined"),
+            ({"type": "collabAgentToolCall", "status": "failed"}, "collab_agent_failed"),
+            ({"type": "dynamicToolCall", "success": False}, "dynamic_tool_failed"),
+            ({"type": "mcpToolCall", "status": "failed"}, "mcp_tool_failed"),
+        ],
+    )
+    def test_every_codex_failure_marker_survives_the_row(self, fields, marker):
+        (call,) = _codex_output_segments([_item(**fields)])
+        assert isinstance(call, AgentToolCall)
+        assert call.error == marker == call.to_record()["error"]
+        assert marker in TOOL_ERROR_MARKERS or marker == "exit_code=2"
 
     def test_command_execution_becomes_shell_tool_call(self):
         item = _item(
