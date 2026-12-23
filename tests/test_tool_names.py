@@ -6,10 +6,13 @@
 
 from __future__ import annotations
 
+import json
+from pathlib import Path
 from typing import Literal
 
 import pytest
 
+from airedale.mcp import _pi_hashed_tool_name
 from airedale.tool_names import ToolNameResolver, claude_recorded_mcp_name, is_valid_tool_rule
 
 
@@ -79,6 +82,60 @@ def test_claude_mcp_names(servers, name, expected):
 def test_codex_mcp_identity():
     assert ToolNameResolver("codex").canonical("mcp.docs-api.get-page", ("docs-api", "get-page")) == (
         "mcp.docs-api.get-page"
+    )
+
+
+def test_pi_report_gives_the_exact_name():
+    resolver = ToolNameResolver("pi")
+    assert resolver.canonical("mcp__docs_api__get_page", ("docs-api", "get-page")) == "mcp.docs-api.get-page"
+
+
+def test_pi_report_that_disagrees_is_ignored():
+    resolver = ToolNameResolver("pi", {"docs-api": None})
+    assert resolver.canonical("mcp__docs_api__get_page", ("docs-api", "other")) == "mcp.docs-api.*"
+
+
+def test_pi_report_with_a_hash_name():
+    name = _pi_hashed_tool_name("docs-api", "get-page")
+    assert ToolNameResolver("pi").canonical(name, ("docs-api", "get-page")) == "mcp.docs-api.get-page"
+
+
+def test_pi_reference_names_never_name_another_pair():
+    fixture = json.loads((Path(__file__).parent / "fixtures/pi_reference/names.json").read_text())
+    for request, versions in fixture["cases"].items():
+        case = json.loads(request)
+        resolver = ToolNameResolver("pi", dict(case["servers"]))
+        for records in versions.values():
+            for record in records:
+                server, tool = record["server"], record["tool"]
+                assert resolver.canonical(record["name"]) in {f"mcp.{server}.{tool}", f"mcp.{server}.*", "mcp.*"}
+
+
+def test_pi_owners_on_two_servers():
+    catalog = {"a": ["b__c", "b--c"], "a__b": ["c_01b8a75b"]}
+    resolver = ToolNameResolver("pi", catalog)
+    assert resolver.canonical("mcp__a__b__c_01b8a75b") == "mcp.*"
+    assert resolver.canonical(_pi_hashed_tool_name("a", "b--c")) == "mcp.a.b--c"
+    resolver = ToolNameResolver("pi", {"a": catalog["a"], "a__b": None})
+    assert resolver.canonical("mcp__a__b__c_01b8a75b") == "mcp.*"
+
+
+def test_pi_server_known_tool_not_known():
+    assert ToolNameResolver("pi", {"docs-api": None}).canonical("mcp__docs_api__get_page") == "mcp.docs-api.*"
+
+
+def test_pi_catalog_match():
+    name = "mcp__docs_api__get_page"
+    assert ToolNameResolver("pi", {"docs-api": ["get-page"]}).canonical(name) == "mcp.docs-api.get-page"
+    assert ToolNameResolver("pi", {"docs-api": ["get-page", "get_page"]}).canonical(name) == "mcp.docs-api.*"
+
+
+def test_pi_fallbacks():
+    assert ToolNameResolver("pi").canonical("mcp__docs.x") == "mcp.*"
+    assert ToolNameResolver("pi", {"a": None, "a__b": None}).canonical("mcp__a__b__c") == "mcp.*"
+    server = "x" * 70
+    assert ToolNameResolver("pi", {server: ["tool"]}).canonical(_pi_hashed_tool_name(server, "tool")) == (
+        f"mcp.{server}.tool"
     )
 
 
