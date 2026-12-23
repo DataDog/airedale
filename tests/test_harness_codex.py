@@ -160,6 +160,47 @@ def _run_fake(runner):
     )
 
 
+def test_canonical_tool_rules_codex(tmp_path, fake_codex):
+    from support.canonical_tools import assert_cross_engine_result
+
+    fake_codex.handle.events = [
+        _event(
+            "item/completed",
+            turn_id="turn-1",
+            item=_item(type="commandExecution", id="a", command="true", status="completed"),
+        ),
+        _event(
+            "item/completed", turn_id="turn-1", item=_item(type="fileChange", id="b", changes=[], status="completed")
+        ),
+        _event(
+            "item/completed",
+            turn_id="turn-1",
+            item=_item(type="mcpToolCall", id="c", server="docs-api", tool="get-page", status="completed"),
+        ),
+        _event("item/completed", turn_id="turn-1", item=_item(type="agentMessage", text="ok", phase="final_answer")),
+        _usage_event(5, input_tokens=2, output_tokens=3),
+        _completed(),
+    ]
+    runner = CodexRunner(cwd=tmp_path, codex_factory=fake_codex.factory)
+    result = asyncio.run(
+        runner.run(
+            model=ModelSpec.parse("openai/gpt-5.5"), system_prompt="s", user_prompt="q", prompt_version="v", harness="h"
+        )
+    )
+    assert_cross_engine_result(result.to_output_data())
+    assert [call["name"] for call in result.tool_calls] == ["shell", "apply_patch", "mcp.docs-api.get-page"]
+    assert [call["canonical_name"] for call in result.tool_calls] == [
+        "tool.shell",
+        "tool.file_change",
+        "mcp.docs-api.get-page",
+    ]
+    assert [set(call["metadata"]) for call in result.tool_calls] == [
+        {"source", "tool_id", "status", "exit_code", "duration_ms", "command_source"},
+        {"source", "tool_id", "status", "file_count"},
+        {"source", "tool_id", "server", "tool", "status", "duration_ms"},
+    ]
+
+
 class TestCodexTurnReader:
     def test_completed_turn_gives_answer_usage_and_items(self, fake_codex, tmp_path):
         usage = SimpleNamespace(total=SimpleNamespace(input_tokens=2, output_tokens=3, total_tokens=5))
@@ -980,6 +1021,13 @@ class TestCodexOutputSegments:
     Regression: a Codex run that only shelled into a checkout previously reported
     zero tool usage because ``commandExecution`` items were dropped.
     """
+
+    def test_mcp_tool_call_sets_the_identity(self):
+        item = _item(type="mcpToolCall", id="m1", server="docs-api", tool="get-page", status="completed")
+        (call,) = _codex_output_segments([item])
+        assert isinstance(call, AgentToolCall)
+        assert call.mcp_identity == ("docs-api", "get-page")
+        assert "mcp_identity" not in call.to_record()
 
     def test_mcp_call_error_message_is_not_copied(self):
         (call,) = _codex_output_segments(

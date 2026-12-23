@@ -180,9 +180,21 @@ class ToolCallsEvaluator(_Evaluator):
         if not isinstance(calls, list):
             raise DeterministicEvaluatorError("tool_calls is missing or not a list")
         names = {call["name"] for call in calls if isinstance(call, dict) and isinstance(call.get("name"), str)}
+        canonical_names = {
+            call["canonical_name"]
+            for call in calls
+            if isinstance(call, dict)
+            and isinstance(call.get("name"), str)
+            and isinstance(call.get("canonical_name"), str)
+        }
 
         def matches(rule: str) -> bool:
-            return any(name.startswith(rule[:-1]) if rule.endswith("*") else name == rule for name in names)
+            if rule.endswith("*"):
+                prefix = rule[:-1]
+                return any(name.startswith(prefix) for name in names) or any(
+                    name.startswith(prefix) for name in canonical_names
+                )
+            return rule in names or rule in canonical_names
 
         failed_forbid = [rule for rule in self.forbid if matches(rule)]
         failed_require = [rule for rule in self.require if not matches(rule)]
@@ -195,6 +207,7 @@ class ToolCallsEvaluator(_Evaluator):
                 "failed_forbid": failed_forbid,
                 "failed_require": failed_require,
                 "tool_names": sorted(names)[:50],
+                "canonical_names": sorted(canonical_names)[:50],
             },
         )
 

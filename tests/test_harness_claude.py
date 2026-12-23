@@ -39,6 +39,46 @@ from airedale.mcp import McpServerSpec
 from airedale.types import ModelSpec
 
 
+def test_canonical_tool_rules_claude(tmp_path):
+    from support.canonical_tools import assert_cross_engine_result
+
+    names = ["Bash", "Edit", "mcp__docs-api__get-page"]
+
+    async def stream(*, prompt, options):
+        yield claude_agent_sdk.AssistantMessage(
+            content=[claude_agent_sdk.ToolUseBlock(id=str(i), name=name, input={}) for i, name in enumerate(names)],
+            model="test",
+        )
+        yield claude_agent_sdk.UserMessage(
+            content=[claude_agent_sdk.ToolResultBlock(tool_use_id=str(i), content="ok") for i in range(3)]
+        )
+        yield claude_agent_sdk.ResultMessage(
+            subtype="success",
+            duration_ms=1,
+            duration_api_ms=1,
+            is_error=False,
+            num_turns=1,
+            session_id="s",
+            usage={"input_tokens": 2, "output_tokens": 3},
+            result="ok",
+        )
+
+    runner = ClaudeRunner(
+        cwd=tmp_path, claude_query_func=stream, mcp_servers=[McpServerSpec(name="docs-api", command="x")]
+    )
+    result = asyncio.run(
+        runner.run(model=ANTHROPIC_MODEL, system_prompt="s", user_prompt="q", prompt_version="v", harness="h")
+    )
+    assert_cross_engine_result(result.to_output_data())
+    assert [call["name"] for call in result.tool_calls] == ["Bash", "Edit", "mcp.docs-api.get-page"]
+    assert [call["canonical_name"] for call in result.tool_calls] == [
+        "tool.shell",
+        "tool.file_change",
+        "mcp.docs-api.*",
+    ]
+    assert all(set(call["metadata"]) == {"tool_use_id", "source"} for call in result.tool_calls)
+
+
 class TestClaudeAvailableTools:
     def test_unset_allows_all_builtins(self, tmp_path):
         runner = ClaudeRunner(cwd=tmp_path, allowed_builtin_tools=None)

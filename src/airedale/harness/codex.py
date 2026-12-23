@@ -103,6 +103,7 @@ from airedale.harness.base import (
 from airedale.private_report import open_private_report
 from airedale.safe_log import exception_summary, safe_error
 from airedale.skills import exclude_paths_from_git, stage_skills_for_codex
+from airedale.tool_names import ToolNameResolver
 from airedale.types import ModelSpec, UsageMetrics
 
 if TYPE_CHECKING:
@@ -350,6 +351,9 @@ class CodexRunner(DecoratorSpanAgentRunner):
 
     sdk_name = SDK_NAME
     framework = CODEX_FRAMEWORK
+
+    def _tool_name_resolver(self, run_result: AgentRunResult) -> ToolNameResolver:
+        return ToolNameResolver("codex")
 
     def __init__(
         self,
@@ -848,6 +852,7 @@ def _codex_mcp_tool_call(item: Any) -> AgentToolCall:
     failed = getattr(item, "error", None) is not None or _enum_value(getattr(item, "status", None)) == "failed"
     return AgentToolCall(
         name=f"mcp.{server}.{tool}",
+        mcp_identity=(server, tool) if server and tool else None,
         arguments=getattr(item, "arguments", {}) or {},
         result=getattr(item, "result", None),
         error="mcp_tool_failed" if failed else None,

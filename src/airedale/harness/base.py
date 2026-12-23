@@ -47,9 +47,10 @@ from airedale.tracing import current_trace_headers
 from airedale.types import HarnessResult
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable
+    from collections.abc import Iterable, Sequence
     from pathlib import Path
 
+    from airedale.tool_names import ToolNameResolver
     from airedale.types import ModelSpec, UsageMetrics
 
 logger = logging.getLogger(__name__)
@@ -136,6 +137,7 @@ class AgentToolCall:
     result: Any = ""
     error: str | None = None
     metadata: dict[str, Any] = field(default_factory=dict)
+    mcp_identity: tuple[str, str] | None = None
 
     def to_record(self) -> dict[str, Any]:
         """Return a JSON-serializable tool-call record for experiment output."""
@@ -146,6 +148,11 @@ class AgentToolCall:
             "error": tool_error_marker(self.error),
             "metadata": json_safe({key: value for key, value in self.metadata.items() if key != "error"}),
         }
+
+
+def tool_call_records(calls: Sequence[AgentToolCall], resolver: ToolNameResolver) -> list[dict[str, Any]]:
+    """Keep raw records available for existing rules."""
+    return [call.to_record() | {"canonical_name": resolver.canonical(call.name, call.mcp_identity)} for call in calls]
 
 
 @dataclass
@@ -630,6 +637,9 @@ class AgentRunner(ABC):
         #: Raw stderr tails of MCP servers whose metadata probe failed (for the private report of a failed run).
         self._mcp_probe_notes: list[str] = []
 
+    def _tool_name_resolver(self, run_result: AgentRunResult) -> ToolNameResolver:
+        raise NotImplementedError(f"{type(self).__name__} must define _tool_name_resolver")
+
     @abstractmethod
     async def run(
         self,
@@ -749,7 +759,7 @@ class DecoratorSpanAgentRunner(AgentRunner):
         return HarnessResult(
             answer=run_result.answer,
             usage=run_result.usage,
-            tool_calls=[tool_call.to_record() for tool_call in run_result.tool_calls],
+            tool_calls=tool_call_records(run_result.tool_calls, self._tool_name_resolver(run_result)),
             harness=harness,
         )
 

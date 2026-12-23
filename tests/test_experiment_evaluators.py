@@ -258,6 +258,11 @@ async def test_python_check_gets_the_fixed_tool_error_marker(run_cell, ddtrace_e
     from airedale.types import UsageMetrics
 
     class Runner(DecoratorSpanAgentRunner):
+        def _tool_name_resolver(self, run_result):
+            from airedale.tool_names import ToolNameResolver
+
+            return ToolNameResolver("codex")
+
         async def _run_agent(self, **kwargs):
             call = AgentToolCall(name="test", result="OUT", error="RAW-ERROR-SECRET")
             return AgentRunResult(

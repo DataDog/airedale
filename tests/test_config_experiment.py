@@ -1394,6 +1394,8 @@ class TestTaskEvaluators:
             ('{type = "json_match", expected = 1, mode = "bad"}', "mode"),
             ('{type = "tool_calls", forbid = []}', "forbid"),
             ('{type = "tool_calls", require = ["a*b"]}', "require"),
+            ('{type = "tool_calls", forbid = ["tool.file_write"]}', "not a canonical tool name"),
+            ('{type = "tool_calls", require = ["tool.x*"]}', "not a canonical tool name"),
             ('{type = "latency"}', "max_ms"),
             ('{type = "latency", max_ms = true}', "max_ms"),
         ],
@@ -1403,6 +1405,23 @@ class TestTaskEvaluators:
         with pytest.raises(ConfigError, match=message) as exc:
             load_experiment(write_toml(tmp_path, content))
         assert "Task 'task1' evaluator 1" in str(exc.value)
+
+    def test_canonical_tool_rule_error_text(self, tmp_path):
+        content = MINIMAL + '\nevaluators = [{type = "tool_calls", forbid = ["tool.file_write"]}]\n'
+        with pytest.raises(ConfigError) as exc:
+            load_experiment(write_toml(tmp_path, content))
+        assert str(exc.value) == (
+            "Task 'task1' evaluator 1 ('tool_calls'): forbid entry 'tool.file_write' is not a canonical tool name "
+            "(canonical names: tool.file_change, tool.file_read, tool.file_search, tool.shell, tool.subagent, tool.web)"
+        )
+
+    def test_tool_rules_accept_raw_and_canonical_names(self, tmp_path):
+        content = MINIMAL + (
+            '\nevaluators = [{type = "tool_calls", require = '
+            '["tool.shell", "tool.*", "tool.file_*", "Write", "mcp__*", "t*", "*"]}]\n'
+        )
+        entry = load_experiment(write_toml(tmp_path, content)).tasks[0].evaluators[0]
+        assert entry.to_safe_dict()["require"] == ["tool.shell", "tool.*", "tool.file_*", "Write", "mcp__*", "t*", "*"]
 
     def test_command_entry_defaults_and_safe_dict(self, tmp_path):
         entry = (

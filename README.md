@@ -521,7 +521,7 @@ one scored check or a non-empty `criteria` list is required. An empty task list
 prompt = "Return a count as JSON."
 evaluators = [
   { type = "json_match", expected = { count = 12 } },
-  { type = "tool_calls", forbid = ["Write", "write", "apply_patch"] },
+  { type = "tool_calls", forbid = ["tool.file_change"] },
   { type = "latency", max_ms = 30000, report_only = true },
 ]
 ```
@@ -536,7 +536,7 @@ task has more than one check of the same type.
 |------|----------|-------|
 | `regex` | `pattern`: Python regular expression | 1 when the pattern occurs in the answer; otherwise 0. |
 | `json_match` | `expected`: JSON-compatible TOML value; `mode`: `subset` (default) or `exact` | Fraction of matching leaf paths. Arrays and empty nested objects are leaves. Exact mode also counts extra paths. |
-| `tool_calls` | `forbid`, `require`: lists of tool names; at least one must be non-empty | Fraction of rules that hold. A trailing `*` matches a prefix. |
+| `tool_calls` | `forbid`, `require`: lists of raw or canonical tool names; at least one must be non-empty | Fraction of rules that hold. A trailing `*` matches a prefix. |
 | `latency` | `max_ms`: positive integer, or use the task's `latency_threshold_ms` | 1 when agent run time is within the limit; otherwise 0. |
 | `command` | `run`: non-empty argument list; `timeout_seconds`: greater than 0 and at most 3600 (default 300); `output_tail_bytes`: 0–16384 (default 0) | 1 on exit 0; 0 on a nonzero exit or timeout. |
 | `python` | `file`: Python file relative to the experiment file or an absolute path; `function`: callable name | Boolean or number in [0, 1], or an `EvaluatorResult`. |
@@ -549,15 +549,60 @@ JSON comparison is recursive and type-sensitive: a Boolean does not equal a
 number. An answer can be JSON or contain exactly one fenced JSON block. A
 non-finite number or a TOML date in `expected` is not allowed.
 
-Tool names match exactly and are case-sensitive. Nested and failed calls also
-count. The result metadata lists up to 50 distinct names seen in the run. Check
-the names for each engine before writing a `forbid` rule:
+A rule matches the raw name or the canonical name of a recorded call. Matching
+is case-sensitive; a trailing `*` matches a prefix. Unknown names remain
+matchable by their raw name. Rules starting with `tool.` must match a known
+canonical name or configuration fails. The result metadata lists up to 50
+sorted, distinct raw names in `tool_names` and canonical names in
+`canonical_names`.
 
-| Engine | Examples |
-|--------|----------|
-| Claude | `Write`, `Bash`, `mcp.<server>.<tool>` |
-| Codex | `apply_patch`, `shell`, `mcp.<server>.<tool>` |
-| Pi | `write`, `bash` |
+| Canonical name | Claude | Codex | Pi |
+|---|---|---|---|
+| `tool.shell` | `Bash`, `BashOutput`, `KillShell` | `shell` | `bash`, `powershell` |
+| `tool.file_read` | `Read`, `NotebookRead` | none | `read` |
+| `tool.file_change` | `Write`, `Edit`, `MultiEdit`, `NotebookEdit` | `apply_patch` | `write`, `edit` |
+| `tool.file_search` | `Grep`, `Glob`, `LS` | none | `grep`, `find`, `ls` |
+| `tool.web` | `WebSearch`, `WebFetch` | `web_search` | none |
+| `tool.subagent` | `Task`, `Agent`, `claude.nested_agent` | `codex.collab_agent.*` | none |
+
+MCP calls use `mcp.<server>.<tool>` when the server and tool are known,
+`mcp.<server>.*` when only the server is known, or `mcp.*` otherwise. The `*`
+in the latter two names is literal. An exact rule never matches these forms;
+a prefix rule matches only when it is at least as wide. For example,
+`mcp.docs-api.*` matches `mcp.docs-api.*`, but `mcp.docs-api.get*` does not.
+Each output record retains `name` and adds `canonical_name` (or `null`).
+
+**Limits:**
+
+1. This check runs after the agent run. It does not stop a call; pre-execution
+   guards are tracked in [#41](https://github.com/DataDog/airedale/issues/41).
+2. A match says which tool was called, not what it did. A shell can read,
+   change or delete files, or use the network. `forbid = ["tool.file_change"]`
+   does not prove that files stayed unchanged. Use workspace capture and a
+   `command` check for that.
+3. Codex uses `shell` for reading and searching. `require = ["tool.file_read"]`
+   cannot hold for Codex built-ins.
+4. Pi has no built-in web or sub-agent tool. `require = ["tool.web"]` cannot
+   hold for Pi built-ins.
+5. Failed, declined and nested calls count.
+6. A call the engine does not report is not in `tool_calls`.
+7. Pi's exact MCP name comes from its call result report, or from a probe
+   catalog when the report is absent. Both are inferred: an extension hook can
+   replace the report, and the probe and Pi sessions can list different tools.
+   A wrong name can change a `forbid` or `require` result. Pi 1.4.0–1.5.1 and
+   1.10.0–1.11.0 write the report for model and nested calls. Without a report
+   or catalog, the name has at most the server. Repository `.pi/mcp.json`
+   servers are not probed; a failed probe also gives no catalog. An allow-list
+   in `tool_names` is not a complete catalog.
+8. Claude's canonical MCP name has at most the server; an exact rule matches
+   only the raw name. For server names with `__` or characters outside letters,
+   digits, `_` and `-`, use `mcp.<server>.*`. For the second kind the server
+   is inferred and can be wrong if Claude sanitizes names differently.
+
+Existing raw matches remain. Results can change when Pi calls match `mcp.`
+rules through canonical names, when Claude calls match server-prefix rules for
+names with `__` or special characters, or when `t*`, `to*`, `too*`, `tool*`
+or `tool.` rules match built-in canonical names.
 
 ##### Workspace command checks
 
