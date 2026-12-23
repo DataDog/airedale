@@ -127,7 +127,22 @@ def test_pi_owners_on_two_servers():
 
 
 def test_pi_server_known_tool_not_known():
-    assert ToolNameResolver("pi", {"docs-api": None}).canonical("mcp__docs_api__get_page") == "mcp.docs-api.*"
+    from ddtrace.llmobs import EvaluatorContext, EvaluatorResult
+
+    from airedale.config.experiment import ToolCallsEvaluatorConfig
+    from airedale.scoring.deterministic import build_evaluator
+
+    name = "mcp__docs_api__get_page"
+    canonical = ToolNameResolver("pi", {"docs-api": None}).canonical(name)
+    assert canonical == "mcp.docs-api.*"
+    rules = ("mcp.docs-api.get-page", "mcp.docs-api.get_page", "mcp.docs-api.get*", "mcp.docs-api.*")
+    config = ToolCallsEvaluatorConfig(type="tool_calls", name="tool_calls", require=rules)
+    result = build_evaluator(config).evaluate(
+        EvaluatorContext(input_data={}, output_data={"tool_calls": [{"name": name, "canonical_name": canonical}]})
+    )
+    assert isinstance(result, EvaluatorResult)
+    assert result.metadata is not None
+    assert result.metadata["failed_require"] == list(rules[:3])
 
 
 def test_pi_catalog_match():

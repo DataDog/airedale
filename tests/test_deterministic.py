@@ -93,12 +93,61 @@ def test_tool_rules_and_metadata():
         {"tool_calls": [{"name": "Write", "error": True}, {"name": "mcp.x", "parent_tool_id": "1"}, {"name": None}]},
     )
     assert result.value == 0.5
-    assert result.metadata == {"failed_forbid": ["Write"], "failed_require": [], "tool_names": ["Write", "mcp.x"]}
+    assert result.metadata == {
+        "failed_forbid": ["Write"],
+        "failed_require": [],
+        "tool_names": ["Write", "mcp.x"],
+        "canonical_names": [],
+    }
     result = evaluate(config, {"tool_calls": [{"name": str(i)} for i in range(60)]})
     assert result.metadata is not None
     names = result.metadata["tool_names"]
     assert isinstance(names, list)
     assert len(names) == 50
+
+
+def test_tool_rules_match_canonical_names():
+    config = ToolCallsEvaluatorConfig(
+        type="tool_calls",
+        name="tool_calls",
+        require=("raw", "tool.*", "tool.file_*", "mcp.*", "mcp.docs-api.get*", "mcp.docs-api.get-page", "Tool.shell"),
+    )
+    result = evaluate(
+        config,
+        {
+            "tool_calls": [
+                {"name": "raw", "canonical_name": "tool.file_change"},
+                {"name": "mcp__x", "canonical_name": "mcp.docs-api.get-page"},
+            ]
+        },
+    )
+    assert result.metadata is not None
+    assert result.metadata["failed_require"] == ["Tool.shell"]
+    assert result.metadata["canonical_names"] == ["mcp.docs-api.get-page", "tool.file_change"]
+    partial = evaluate(config, {"tool_calls": [{"name": "other", "canonical_name": "mcp.docs-api.*"}]})
+    assert partial.metadata is not None
+    failed = partial.metadata["failed_require"]
+    assert isinstance(failed, list)
+    assert "mcp.docs-api.get*" in failed
+    assert "mcp.docs-api.get-page" in failed
+    assert partial.metadata["canonical_names"] == ["mcp.docs-api.*"]
+
+
+def test_non_string_canonical_name_is_ignored():
+    config = ToolCallsEvaluatorConfig(type="tool_calls", name="tool_calls", require=("raw",))
+    result = evaluate(
+        config, {"tool_calls": [{"name": "raw", "canonical_name": 12}, {"name": None, "canonical_name": "bad"}]}
+    )
+    assert result.value == 1.0
+    assert result.metadata is not None
+    assert result.metadata["canonical_names"] == []
+
+
+def test_canonical_names_detail_has_at_most_50():
+    config = ToolCallsEvaluatorConfig(type="tool_calls", name="tool_calls", require=("*",))
+    result = evaluate(config, {"tool_calls": [{"name": "raw", "canonical_name": f"tool-{i:02}"} for i in range(60)]})
+    assert result.metadata is not None
+    assert result.metadata["canonical_names"] == [f"tool-{i:02}" for i in range(50)]
 
 
 def test_latency_and_missing_data():
