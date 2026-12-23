@@ -1561,7 +1561,8 @@ class _PiEventCollector:
             execution.result = event.get("result")
             execution.is_error = bool(event.get("isError"))
             if execution.is_error:
-                # Only the private report has the output of a failed tool (the error tag of its span has a fixed text).
+                # The private report keeps a bounded copy of the output of a failed tool. The output also stays in the row
+                # `result` and in the span output (experiment content); the row `error` and the span error tag have a fixed text.
                 output = tool_result_text(execution.result)
                 if output:
                     self.private_notes.append(
@@ -1948,7 +1949,7 @@ class _PiEventCollector:
     def _nested_call(self, execution: _ToolExecution) -> AgentToolCall:
         if execution.finished:
             result: Any = _tool_result_text(execution.result)
-            error = (result or "tool error") if execution.is_error else None
+            error = "tool call failed" if execution.is_error else None
         else:
             result, error = None, "tool did not finish"
         return AgentToolCall(
@@ -1972,7 +1973,7 @@ class _PiEventCollector:
             result: Any = None
         else:
             result = _tool_result_text(execution.result)
-            error = (result or "tool error") if execution.is_error else None
+            error = "tool call failed" if execution.is_error else None
         return AgentToolCall(
             name=name,
             arguments=block.get("arguments") if block.get("arguments") is not None else {},
