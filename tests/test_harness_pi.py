@@ -280,6 +280,22 @@ class TestToPiConfig:
 # Event collection
 # --------------------------------------------------------------------------- #
 class TestEventCollector:
+    @pytest.mark.parametrize(
+        ("details", "expected"),
+        [
+            ({"server": "docs-api", "tool": "get-page"}, ("docs-api", "get-page")),
+            ({}, None),
+            ("bad", None),
+            ({"server": 1, "tool": "get-page"}, None),
+            ({"server": "docs-api", "tool": ""}, None),
+        ],
+    )
+    def test_mcp_identity_from_result_details(self, details, expected):
+        events = _events_tool_run()
+        events[6]["result"]["details"] = details
+        result = _collect(events).result(model=MODEL, returncode=0, stderr_tail="")
+        assert result.tool_calls[0].mcp_identity == expected
+
     def test_tool_run_result(self):
         collector = _collect(_events_tool_run())
         result = collector.result(model=MODEL, returncode=0, stderr_tail="")

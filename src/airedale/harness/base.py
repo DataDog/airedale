@@ -46,9 +46,10 @@ from airedale.tracing import current_trace_headers
 from airedale.types import HarnessResult
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable
+    from collections.abc import Iterable, Sequence
     from pathlib import Path
 
+    from airedale.tool_names import ToolNameResolver
     from airedale.types import ModelSpec, UsageMetrics
 
 logger = logging.getLogger(__name__)
@@ -104,6 +105,7 @@ class AgentToolCall:
     result: Any = ""
     error: str | None = None
     metadata: dict[str, Any] = field(default_factory=dict)
+    mcp_identity: tuple[str, str] | None = None
 
     def to_record(self) -> dict[str, Any]:
         """Return a JSON-serializable tool-call record for experiment output."""
@@ -114,6 +116,11 @@ class AgentToolCall:
             "error": self.error,
             "metadata": json_safe(self.metadata),
         }
+
+
+def tool_call_records(calls: Sequence[AgentToolCall], resolver: ToolNameResolver) -> list[dict[str, Any]]:
+    """Keep raw records available for existing rules."""
+    return [call.to_record() | {"canonical_name": resolver.canonical(call.name, call.mcp_identity)} for call in calls]
 
 
 @dataclass

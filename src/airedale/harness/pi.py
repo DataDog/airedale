@@ -1951,8 +1951,13 @@ class _PiEventCollector:
             error = (result or "tool error") if execution.is_error else None
         else:
             result, error = None, "tool did not finish"
+        details = execution.result.get("details") if isinstance(execution.result, dict) else None
+        server = details.get("server") if isinstance(details, dict) else None
+        tool = details.get("tool") if isinstance(details, dict) else None
+        identity = (server, tool) if isinstance(server, str) and server and isinstance(tool, str) and tool else None
         return AgentToolCall(
             name=execution.tool_name,
+            mcp_identity=identity,
             arguments=execution.args if execution.args is not None else {},
             result=result,
             error=error,
@@ -1973,8 +1978,14 @@ class _PiEventCollector:
         else:
             result = _tool_result_text(execution.result)
             error = (result or "tool error") if execution.is_error else None
+        raw_result = execution.result if execution is not None else None
+        details = raw_result.get("details") if isinstance(raw_result, dict) else None
+        server = details.get("server") if isinstance(details, dict) else None
+        tool = details.get("tool") if isinstance(details, dict) else None
+        identity = (server, tool) if isinstance(server, str) and server and isinstance(tool, str) and tool else None
         return AgentToolCall(
             name=name,
+            mcp_identity=identity,
             arguments=block.get("arguments") if block.get("arguments") is not None else {},
             result=result,
             error=error,

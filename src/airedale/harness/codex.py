@@ -848,6 +848,7 @@ def _codex_mcp_tool_call(item: Any) -> AgentToolCall:
     error = getattr(item, "error", None)
     return AgentToolCall(
         name=f"mcp.{server}.{tool}",
+        mcp_identity=(server, tool) if server and tool else None,
         arguments=getattr(item, "arguments", {}) or {},
         result=getattr(item, "result", None),
         error=str(getattr(error, "message", error)) if error else None,

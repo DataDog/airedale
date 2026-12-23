@@ -980,6 +980,13 @@ class TestCodexOutputSegments:
     zero tool usage because ``commandExecution`` items were dropped.
     """
 
+    def test_mcp_tool_call_sets_the_identity(self):
+        item = _item(type="mcpToolCall", id="m1", server="docs-api", tool="get-page", status="completed")
+        (call,) = _codex_output_segments([item])
+        assert isinstance(call, AgentToolCall)
+        assert call.mcp_identity == ("docs-api", "get-page")
+        assert "mcp_identity" not in call.to_record()
+
     def test_command_execution_becomes_shell_tool_call(self):
         item = _item(
             type="commandExecution",

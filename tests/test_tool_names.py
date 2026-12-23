@@ -2,8 +2,6 @@
 #
 # This product includes software developed at Datadog (https://www.datadoghq.com/) Copyright 2026-present Datadog, Inc.
 
-"""Tests for canonical tool names."""
-
 from __future__ import annotations
 
 import json
@@ -83,6 +81,14 @@ def test_codex_mcp_identity():
     assert ToolNameResolver("codex").canonical("mcp.docs-api.get-page", ("docs-api", "get-page")) == (
         "mcp.docs-api.get-page"
     )
+
+
+def test_tool_call_records_adds_only_canonical_name():
+    from airedale.harness.base import AgentToolCall, tool_call_records
+
+    call = AgentToolCall(name="shell", mcp_identity=("server", "tool"))
+    assert tool_call_records([call], ToolNameResolver("codex")) == [call.to_record() | {"canonical_name": "tool.shell"}]
+    assert tool_call_records([], ToolNameResolver("codex")) == []
 
 
 def test_pi_report_gives_the_exact_name():
