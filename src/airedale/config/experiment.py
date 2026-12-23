@@ -17,6 +17,7 @@ from typing import Any
 from airedale.agent_env import DATADOG_PREFIXES, RESERVED_SET_NAMES, valid_entry
 from airedale.config import ConfigError, read_toml_file
 from airedale.config.gateway import _check_json_value
+from airedale.tool_names import CANONICAL_TOOL_NAMES, is_valid_tool_rule
 from airedale.types import ModelSpec
 
 
@@ -977,6 +978,12 @@ def _parse_evaluators(
                 value = item.get(key, [])
                 if not isinstance(value, list) or any(not isinstance(v, str) or not v or "*" in v[:-1] for v in value):
                     raise ConfigError(f"{prefix}: {key} must be a list of non-empty names with an optional trailing *")
+                for rule in value:
+                    if not is_valid_tool_rule(rule):
+                        names = ", ".join(sorted(CANONICAL_TOOL_NAMES))
+                        raise ConfigError(
+                            f"{prefix}: {key} entry '{rule}' is not a canonical tool name (canonical names: {names})"
+                        )
                 rules.append(tuple(value))
             if not any(rules):
                 raise ConfigError(f"{prefix}: forbid or require must be non-empty")
