@@ -452,6 +452,52 @@ def real_spans(monkeypatch, llmobs):
 
 
 class TestCodexRunSpans:
+    def test_codex_tool_errors_in_rows_and_tool_spans(self, real_spans, llmobs, fake_codex, tmp_path):
+        import asyncio
+        from types import SimpleNamespace
+
+        from airedale.harness.codex import CodexRunner
+
+        items = [
+            SimpleNamespace(type="commandExecution", id="shell", status="failed", aggregated_output="SHELL-OUT"),
+            SimpleNamespace(
+                type="mcpToolCall",
+                id="mcp1",
+                status="failed",
+                result=None,
+                error=SimpleNamespace(message="MCP-RAW-ERROR"),
+            ),
+            SimpleNamespace(
+                type="mcpToolCall", id="mcp2", status="failed", result={"content": "ISERR-OUTPUT"}, error=None
+            ),
+            SimpleNamespace(type="mcpToolCall", id="mcp3", status="completed", result={"content": "OK"}, error=None),
+        ]
+        fake_codex.handle.events = [
+            *(
+                SimpleNamespace(method="item/completed", payload=SimpleNamespace(turn_id="turn-1", item=item))
+                for item in items
+            ),
+            SimpleNamespace(
+                method="thread/tokenUsage/updated",
+                payload=SimpleNamespace(
+                    turn_id="turn-1", token_usage=SimpleNamespace(total=SimpleNamespace(total_tokens=1))
+                ),
+            ),
+            SimpleNamespace(
+                method="turn/completed", payload=SimpleNamespace(turn=SimpleNamespace(id="turn-1", status="completed"))
+            ),
+        ]
+        runner = CodexRunner(cwd=tmp_path, codex_factory=fake_codex.factory)
+        row = asyncio.run(runner.run(model=MODEL, system_prompt="S", user_prompt="Q", prompt_version="v", harness="h"))
+        assert [call["error"] for call in row.tool_calls] == ["failed", "mcp_tool_failed", "mcp_tool_failed", None]
+        spans = [
+            a for a in llmobs.annotations if a.get("metadata", {}).get("tool_id") in {"shell", "mcp1", "mcp2", "mcp3"}
+        ]
+        assert [s["metadata"].get("error") for s in spans] == ["failed", "mcp_tool_failed", "mcp_tool_failed", None]
+        assert [s["output_data"] for s in spans] == [c["result"] for c in row.tool_calls]
+        assert "MCP-RAW-ERROR" not in json.dumps(llmobs.annotations, default=str)
+        assert "MCP-RAW-ERROR" not in json.dumps(row.tool_calls)
+
     def test_thread_start_error_leaves_fixed_text_on_the_spans(self, real_spans, fake_codex, tmp_path):
         import asyncio
 
