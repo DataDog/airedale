@@ -70,6 +70,19 @@ def _feed(recorder: PiSpanRecorder, events: list[tuple[float, dict[str, Any]]]) 
     return recorder
 
 
+def test_close_tool_sends_only_a_marker():
+    recorder = _recorder()
+    event = {"type": "tool_execution_start", "toolCallId": "a", "toolName": "ls", "args": {}}
+    recorder.feed(event, received_ns=1)
+    recorder.close_tool("a", 1, error="RAW TEXT")
+    assert recorder.records[0].error == "tool_error"
+    assert recorder.records[0].metadata["error"] == "tool_error"
+    recorder.feed(event, received_ns=2)
+    recorder.close_tool("a", 2, error="tool started again before it ended")
+    assert recorder.records[1].error == "tool started again before it ended"
+    assert recorder.records[1].metadata["error"] == "tool started again before it ended"
+
+
 def _request(seq: int, t_ms: float, prefix: int, appended: list[Any], count: int | None = None, **extra: Any) -> dict:
     data = {
         "v": 1,

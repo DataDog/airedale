@@ -22,6 +22,7 @@ Everything runs offline against captured ``LLMObs.annotate`` calls.
 from __future__ import annotations
 
 import contextlib
+import json
 from typing import Any
 
 import pytest
@@ -74,6 +75,89 @@ def llmobs(monkeypatch):
     fake = _CapturingLLMObs()
     monkeypatch.setattr(base, "LLMObs", fake)
     return fake
+
+
+def test_readme_lists_every_tool_error_marker():
+    from pathlib import Path
+
+    readme = (Path(__file__).resolve().parents[1] / "README.md").read_text(encoding="utf-8")
+    section = readme.split("### Tool output and tool errors", 1)[1].split("\n#", 1)[0]
+    for marker in [*base.TOOL_ERROR_MARKERS, "exit_code=<n>"]:
+        assert f"`{marker}`" in section
+    assert "MCP tool error text can still appear" not in readme
+
+
+def test_tool_error_markers_are_the_documented_list():
+    expected = {
+        "tool_error",
+        "task_failed",
+        "failed",
+        "declined",
+        "mcp_tool_failed",
+        "collab_agent_failed",
+        "dynamic_tool_failed",
+        "tool call failed",
+        "tool did not run",
+        "tool did not finish",
+        "tool started again before it ended",
+    }
+    assert expected == base.TOOL_ERROR_MARKERS
+
+
+def test_tool_error_marker_keeps_known_markers():
+    for marker in [*base.TOOL_ERROR_MARKERS, "exit_code=1", "exit_code=-9", "exit_code=" + "9" * 20]:
+        assert base.tool_error_marker(marker) == marker
+    assert base.tool_error_marker(None) is None
+    assert base.tool_error_marker("") is None
+
+
+def test_tool_error_marker_replaces_other_values():
+    class StringSubclass(str):
+        pass
+
+    for value in [
+        "boom RAW-SECRET",
+        "exit_code=1; rm",
+        "exit_code=",
+        "exit_code=" + "9" * 21,
+        "Failed",
+        StringSubclass("failed"),
+        0,
+        False,
+        1,
+        {"message": "x"},
+        RuntimeError("x"),
+    ]:
+        assert base.tool_error_marker(value) == "tool_error"
+
+
+def test_row_and_tool_span_carry_only_the_marker(llmobs):
+    output = "x" * 100_000
+    call = AgentToolCall(name="test", result=output, error="RAW-ERROR-SECRET", metadata={"error": "META-SECRET"})
+    record = call.to_record()
+    base._emit_tool_span(call)
+    (annotation,) = llmobs.annotations
+    assert record["error"] == annotation["metadata"]["error"] == "tool_error"
+    assert record["result"] == annotation["output_data"] == output
+    for secret in ("RAW-ERROR-SECRET", "META-SECRET"):
+        assert secret not in json.dumps(record)
+        assert secret not in json.dumps(annotation, default=str)
+
+
+def test_successful_call_has_no_error_in_the_row_or_the_span(llmobs):
+    call = AgentToolCall(name="test", metadata={"error": "META-SECRET"})
+    assert call.to_record()["error"] is None
+    assert "error" not in call.to_record()["metadata"]
+    base._emit_tool_span(call)
+    assert "error" not in llmobs.annotations[0]["metadata"]
+
+
+def test_transcript_has_the_output_and_no_error_text():
+    call = AgentToolCall(name="test", result="OUT", error="RAW-ERROR-SECRET")
+    transcript = _agent_transcript_messages("done", [call])
+    assert transcript[1]["tool_results"][0]["result"] == "OUT"
+    assert "RAW-ERROR-SECRET" not in json.dumps(transcript)
+    assert "RAW-ERROR-SECRET" not in json.dumps(_llm_output_messages("done", [call]))
 
 
 # --------------------------------------------------------------------------- #
@@ -378,6 +462,52 @@ def real_spans(monkeypatch, llmobs):
 
 
 class TestCodexRunSpans:
+    def test_codex_tool_errors_in_rows_and_tool_spans(self, real_spans, llmobs, fake_codex, tmp_path):
+        import asyncio
+        from types import SimpleNamespace
+
+        from airedale.harness.codex import CodexRunner
+
+        items = [
+            SimpleNamespace(type="commandExecution", id="shell", status="failed", aggregated_output="SHELL-OUT"),
+            SimpleNamespace(
+                type="mcpToolCall",
+                id="mcp1",
+                status="failed",
+                result=None,
+                error=SimpleNamespace(message="MCP-RAW-ERROR"),
+            ),
+            SimpleNamespace(
+                type="mcpToolCall", id="mcp2", status="failed", result={"content": "ISERR-OUTPUT"}, error=None
+            ),
+            SimpleNamespace(type="mcpToolCall", id="mcp3", status="completed", result={"content": "OK"}, error=None),
+        ]
+        fake_codex.handle.events = [
+            *(
+                SimpleNamespace(method="item/completed", payload=SimpleNamespace(turn_id="turn-1", item=item))
+                for item in items
+            ),
+            SimpleNamespace(
+                method="thread/tokenUsage/updated",
+                payload=SimpleNamespace(
+                    turn_id="turn-1", token_usage=SimpleNamespace(total=SimpleNamespace(total_tokens=1))
+                ),
+            ),
+            SimpleNamespace(
+                method="turn/completed", payload=SimpleNamespace(turn=SimpleNamespace(id="turn-1", status="completed"))
+            ),
+        ]
+        runner = CodexRunner(cwd=tmp_path, codex_factory=fake_codex.factory)
+        row = asyncio.run(runner.run(model=MODEL, system_prompt="S", user_prompt="Q", prompt_version="v", harness="h"))
+        assert [call["error"] for call in row.tool_calls] == ["failed", "mcp_tool_failed", "mcp_tool_failed", None]
+        spans = [
+            a for a in llmobs.annotations if a.get("metadata", {}).get("tool_id") in {"shell", "mcp1", "mcp2", "mcp3"}
+        ]
+        assert [s["metadata"].get("error") for s in spans] == ["failed", "mcp_tool_failed", "mcp_tool_failed", None]
+        assert [s["output_data"] for s in spans] == [c["result"] for c in row.tool_calls]
+        assert "MCP-RAW-ERROR" not in json.dumps(llmobs.annotations, default=str)
+        assert "MCP-RAW-ERROR" not in json.dumps(row.tool_calls)
+
     def test_thread_start_error_leaves_fixed_text_on_the_spans(self, real_spans, fake_codex, tmp_path):
         import asyncio
 
@@ -636,6 +766,24 @@ class TestCodexRunSpans:
 
 
 class TestDefaultRunPath:
+    def test_rows_and_tool_spans_get_the_same_marker(self, span_tree, llmobs):
+        import asyncio
+
+        call = AgentToolCall(name="test", result="OUT", error="RAW-ERROR-SECRET")
+        result = base.AgentRunResult(
+            answer="done",
+            usage=UsageMetrics(input_tokens=1, output_tokens=2, total_tokens=3),
+            tool_calls=[call],
+            segments=[call],
+        )
+        row = asyncio.run(
+            _ScriptedRunner(result).run(
+                model=MODEL, system_prompt="S", user_prompt="Q", prompt_version="v", harness="h"
+            )
+        )
+        assert row.tool_calls[0]["error"] == "tool_error"
+        assert any(a.get("metadata", {}).get("error") == "tool_error" for a in llmobs.annotations)
+
     def test_single_llm_span_then_tool_spans(self, span_tree, llmobs):
         import asyncio
 

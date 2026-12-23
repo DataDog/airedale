@@ -845,12 +845,12 @@ def _codex_patch_change_kind(kind: Any) -> str:
 def _codex_mcp_tool_call(item: Any) -> AgentToolCall:
     server = str(getattr(item, "server", "unknown"))
     tool = str(getattr(item, "tool", "unknown"))
-    error = getattr(item, "error", None)
+    failed = getattr(item, "error", None) is not None or _enum_value(getattr(item, "status", None)) == "failed"
     return AgentToolCall(
         name=f"mcp.{server}.{tool}",
         arguments=getattr(item, "arguments", {}) or {},
         result=getattr(item, "result", None),
-        error=str(getattr(error, "message", error)) if error else None,
+        error="mcp_tool_failed" if failed else None,
         metadata={
             "source": SDK_NAME,
             "tool_id": getattr(item, "id", None),

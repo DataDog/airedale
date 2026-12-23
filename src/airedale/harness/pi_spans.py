@@ -87,6 +87,7 @@ from airedale.harness.base import (
     _llm_output_messages,
     json_dumps_compact,
     json_safe,
+    tool_error_marker,
 )
 from airedale.safe_log import exception_summary
 from airedale.types import UsageMetrics, is_valid_pi_usage
@@ -788,6 +789,7 @@ class PiSpanRecorder:
         self.close_tool(tool_id, end_ns, error=error)
 
     def close_tool(self, tool_id: str, end_ns: int, *, error: str | None = None) -> None:
+        error = tool_error_marker(error)
         open_tool = self._open_tools.pop(tool_id, None)
         if open_tool is None:
             return
