@@ -19,11 +19,11 @@ classifiers = [
     "Topic :: Software Development :: Testing",
 ]
 dependencies = [
-    "ddtrace==4.17.3",
-    "anthropic==2.20.0",
-    "openai==3.68.0",
-    "claude-agent-sdk==0.2.193",
-    "openai-codex==0.177.4",
+    "ddtrace==4.18.0",
+    "anthropic==2.23.0",
+    "openai==3.74.1",
+    "claude-agent-sdk==0.2.200",
+    "openai-codex==0.179.0",
     "mcp==1.30.0",
     "httpx==0.29.0",
     "rich==15.0.0",
