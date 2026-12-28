@@ -1301,6 +1301,35 @@ class TestCodexSandbox:
         assert load_experiment(write_toml(tmp_path, content)).scenarios[0].codex_network_access is False
 
 
+class TestCodexKeepSession:
+    def test_keep_session_is_off_by_default(self, tmp_path):
+        assert load_experiment(write_toml(tmp_path, MINIMAL)).scenarios[0].codex_keep_session is False
+
+    @pytest.mark.parametrize(("value", "expected"), [("true", True), ("false", False)])
+    def test_keep_session_scenario_value(self, tmp_path, value, expected):
+        content = _with_scenario(f"codex_keep_session = {value}")
+        assert load_experiment(write_toml(tmp_path, content)).scenarios[0].codex_keep_session is expected
+
+    def test_keep_session_default_applies(self, tmp_path):
+        content = _with_defaults("codex_keep_session = true")
+        assert load_experiment(write_toml(tmp_path, content)).scenarios[0].codex_keep_session is True
+
+    def test_scenario_overrides_keep_session_default(self, tmp_path):
+        content = _with_defaults("codex_keep_session = true", "codex_keep_session = false")
+        assert load_experiment(write_toml(tmp_path, content)).scenarios[0].codex_keep_session is False
+
+    @pytest.mark.parametrize("value", ['"true"', "1", "0"])
+    def test_invalid_keep_session_in_scenario_rejected(self, tmp_path, value):
+        with pytest.raises(ConfigError, match="Scenario 'default' codex_keep_session must be true or false"):
+            load_experiment(write_toml(tmp_path, _with_scenario(f"codex_keep_session = {value}")))
+
+    def test_invalid_keep_session_in_defaults_rejected(self, tmp_path):
+        # The scenario value replaces the default, so only the check of [defaults] sees the wrong value.
+        content = _with_defaults('codex_keep_session = "yes"', "codex_keep_session = true")
+        with pytest.raises(ConfigError, match=r"\[defaults\] codex_keep_session must be true or false"):
+            load_experiment(write_toml(tmp_path, content))
+
+
 class TestTaskEvaluators:
     def test_example_loads_evaluator_labels(self):
         from pathlib import Path

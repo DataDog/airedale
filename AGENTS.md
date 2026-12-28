@@ -147,6 +147,7 @@ effort = "medium"       # reasoning effort checked and sent by each engine
 # mcp_servers = ["apm"]
 # codex_sandbox = "read-only"         # Codex only; "read-only" (default) | "workspace-write" | "danger-full-access"
 # codex_network_access = false        # Codex only; true requires codex_sandbox = "workspace-write"
+# codex_keep_session = false          # Codex only; true keeps the session record during the run
 # A default workdir is also allowed; a scenario setting its own [scenarios.X.workdir]
 # replaces it entirely (no merge).
 # [defaults.workdir]
@@ -167,6 +168,7 @@ max_turns = 64                        # optional per-scenario override
 effort = "medium"                     # optional per-scenario override
 # codex_sandbox = "workspace-write"   # optional per-scenario override (Codex only)
 # codex_network_access = true         # optional per-scenario override (Codex only)
+# codex_keep_session = true           # optional per-scenario override (Codex only)
 
 # --- Working directory: where the agent runs (optional) ------------------
 # Without a `workdir` the cell runs in a fresh empty temp dir (hermetic
@@ -213,7 +215,8 @@ Notes:
   from the model provider) or `"pi"`. Any other value is a `ConfigError`.
 - `[defaults]` may set `harness`, `max_turns`, `timeout_seconds`, `effort`, `system_prompt`, `skills`,
   `allowed_builtin_tools`, `mcp_servers`, `codex_sandbox`, `codex_network_access`,
-  and `env`. A scenario value replaces the matching default entirely. For `env`,
+  `codex_keep_session`, and `env`. A scenario value replaces the matching default
+  entirely. For `env`,
   `allow`, `deny`, and `set` each fall back separately; their lists or tables are
   not merged. Agent CLI and child shell environments use these rules, but managed
   HTTP MCP servers and Airedale's own helpers do not. The filter is not an OS
@@ -296,6 +299,15 @@ Notes:
   `codex_network_access = false` (a `[defaults]` value of `true` would
   otherwise fail validation).
   Re-check on a Codex upgrade.
+- **Codex session record:** `codex_keep_session` (bool, default `false`) is a
+  scenario/`[defaults]` field, checked at load (`ConfigError`). Only Codex uses
+  it; Claude and pi ignore it. `CodexRunner` starts the thread with
+  `ephemeral=not keep_session`, so Codex writes
+  `sessions/YYYY/MM/DD/rollout-*.jsonl` in the isolated `CODEX_HOME` of the run.
+  Nothing copies the record out: it is deleted with the workdir. The span
+  metadata records `codex_keep_session` when on. `tests/test_codex_binary.py`
+  checks its place, an MCP call with its result, and that a command of the agent
+  finds it during the run. Re-check on a Codex upgrade.
 - A scenario need not reference any MCP server — scenarios with no MCP servers
   are valid (model answers from skills/builtins only).
 - `type` is optional; when omitted it is inferred ("http" if `url` is set,
