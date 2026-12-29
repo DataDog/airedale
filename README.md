@@ -312,6 +312,7 @@ list). The `env` table is an exception: each of its keys falls back separately.
 | `mcp_servers` | list of strings | Default MCP server names (from the `mcp_servers` registry) |
 | `codex_sandbox` | string | Default Codex sandbox: `"read-only"` (default), `"workspace-write"` or `"danger-full-access"`. Codex only; see [Codex sandbox](#codex-sandbox) |
 | `codex_network_access` | bool | Default network access of the `workspace-write` Codex sandbox (default `false`); see [Codex sandbox](#codex-sandbox) |
+| `codex_keep_session` | bool | Keep the Codex session record during each run (default `false`). Codex only; see [Codex session record](#codex-session-record) |
 | `env` | table | Default agent environment rules; see [Agent environment](#agent-environment) |
 | `evaluators` | array of tables | Default checks for tasks that do not set `evaluators`; a task list replaces this list. |
 
@@ -331,6 +332,7 @@ list). The `env` table is an exception: each of its keys falls back separately.
 | `workdir` | table | Optional working-directory config (see [Working directories](#working-directories)) |
 | `codex_sandbox` | string | Per-scenario override for `defaults.codex_sandbox`; see [Codex sandbox](#codex-sandbox) |
 | `codex_network_access` | bool | Per-scenario override for `defaults.codex_network_access`; `true` requires `codex_sandbox = "workspace-write"` |
+| `codex_keep_session` | bool | Per-scenario override for `defaults.codex_keep_session`; see [Codex session record](#codex-session-record) |
 | `env` | table | Agent environment rules; see [Agent environment](#agent-environment) |
 
 #### Agent environment
@@ -397,6 +399,7 @@ Experiment config records the `allow` and `deny` entries and `set` names. Each r
 |---|---|---|---|
 | `allowed_builtin_tools` | Tools are pre-approved under `dontAsk`; other built-in tools cannot run. Omitted means the full Claude built-in set. | Unlisted tool groups are turned off (see [Codex built-in tools](#codex-built-in-tools)). `apply_patch` cannot be removed; when file edits are not allowed, the read-only sandbox (the default `codex_sandbox`) and denied approvals prevent writes. `request_user_input` is always off. | The list becomes `--tools`; Claude names are mapped to pi names. |
 | `codex_sandbox`, `codex_network_access` | Ignored. Airedale turns on no sandbox for Claude (see [Codex sandbox](#codex-sandbox)). | Sandbox of the Codex thread and turn; network access only with `workspace-write`. | Ignored. |
+| `codex_keep_session` | Ignored. | Codex writes its session record in the workdir during the run (see [Codex session record](#codex-session-record)). | Ignored. |
 | `max_turns` | Counts SDK turns (`max_turns`). | Counts model requests from usage updates and interrupts above the cap; the run fails. The count needs usage in each response, so it is not an exact request limit. | Counts `turn_start` events and stops pi above the cap. |
 | `effort` | `low`, `medium`, `high`, `xhigh`, `max`. Other values fail the run. | `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, `ultra`. Other non-empty values stop the experiment before it starts, including with `--dry-run` (exit `2`). Codex can adjust a listed value the model does not support. | Sent as `--thinking`: `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`. Other values log a warning and pi uses its default. |
 
@@ -451,6 +454,18 @@ codex_network_access = false
 **Security.** `read-only` keeps the commands that stay in the sandbox from changing files; with automatic approvals, an approved command can change files and reach the network in any sandbox (see above). With `workspace-write`, the agent can change or delete any file of the workdir, including the run's isolated `CODEX_HOME` (it is inside the workdir) and its copy of `auth.json`. With `codex_network_access = true`, it can also reach every host that the machine can reach: the local servers of the evaluation, but also the internet, so it can send the files and credentials that it can read (in any sandbox) to another host. With `danger-full-access`, it has the files and the network of the OS user. In a writable sandbox, leaving the edit tools out of `allowed_builtin_tools` does not prevent writes: `apply_patch` (which Codex cannot remove) and the shell, when allowed, can write in the workdir without approval. Use a writable sandbox or network access only for tasks that need them, with repositories and prompts that you trust, on a machine that holds no credential the run must not reach.
 
 The setting applies to Codex only. The Claude and pi engines ignore it. Airedale turns on no sandbox for them: Claude's built-in tools are pre-approved under `dontAsk` (`allowed_builtin_tools` is the only gate), so `Bash` can write in the workdir and reach the network; pi tools also run as the OS user (see [Pi isolation](#pi-isolation)).
+
+#### Codex session record
+
+By default, Codex keeps no session record of a run. With `codex_keep_session = true`, it writes the record during the run, in the run's isolated `CODEX_HOME`:
+
+```text
+<workdir>/.dd-ai-devx-codex-home/sessions/YYYY/MM/DD/rollout-<time>-<thread id>.jsonl
+```
+
+Use it when the agent runs a script that reads the tool results of its own session, for example the raw answers of an MCP server. The commands of the agent have `CODEX_HOME` (unless a Codex `shell_environment_policy` removes it) and `CODEX_THREAD_ID`, so the script can find the file. Each line of the file is a JSON object. A completed MCP call is a line with `payload.type = "item_completed"` and a `payload.item` of type `McpToolCall`, with the server, the tool, the arguments and the result. Codex shortens a result above 64 KiB. The format belongs to Codex and can change with its version.
+
+Airedale does not copy the record: it is deleted with the workdir after the run. The record holds the prompts and the tool results as plain text. In a writable sandbox, the agent can change it, so do not use it as proof of what the agent did. The setting applies to Codex only, with every `codex_sandbox`. It can be set in `[defaults]`; a scenario value replaces the default. The span metadata of a Codex run records `codex_keep_session` when it is on.
 
 #### MCP server fields (`[mcp_servers.<name>]`)
 

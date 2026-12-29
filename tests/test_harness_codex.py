@@ -1015,6 +1015,29 @@ class TestCodexSandbox:
         assert plan.config_overrides == CODEX_NETWORK_ACCESS_OVERRIDES
 
 
+class TestCodexKeepSession:
+    def test_thread_is_ephemeral_without_keep_session(self, fake_codex, tmp_path):
+        fake_codex.handle.events = [_completed()]
+        runner = CodexRunner(cwd=tmp_path, codex_factory=fake_codex.factory)
+        _run_fake(runner)
+        assert fake_codex.start_kwargs["ephemeral"] is True
+        assert "codex_keep_session" not in runner._run_metadata()
+
+    def test_thread_is_not_ephemeral_with_keep_session(self, fake_codex, tmp_path):
+        fake_codex.handle.events = [_completed()]
+        runner = CodexRunner(cwd=tmp_path, keep_session=True, codex_factory=fake_codex.factory)
+        _run_fake(runner)
+        assert fake_codex.start_kwargs["ephemeral"] is False
+        assert runner._run_metadata()["codex_keep_session"] is True
+
+    @pytest.mark.parametrize("keep_session", [True, False])
+    def test_create_runner_passes_keep_session(self, tmp_path, keep_session):
+        scenario = ScenarioConfig(name="s", codex_keep_session=keep_session)
+        runner = create_runner(ModelSpec.parse("openai/gpt-5.5"), scenario=scenario, gateway=None, cwd=str(tmp_path))
+        assert isinstance(runner, CodexRunner)
+        assert runner.keep_session is keep_session
+
+
 class TestCodexOutputSegments:
     """The extraction must capture built-in tool activity, not just MCP calls.
 

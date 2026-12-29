@@ -29,6 +29,10 @@ The scenario ``codex_sandbox`` selects the Codex sandbox (default
 ``read-only``); ``codex_network_access`` turns on network access for the
 ``workspace-write`` sandbox (see ``codex_sandbox_plan``).
 
+The scenario ``codex_keep_session`` makes Codex write its session record under
+``sessions/`` in the isolated ``CODEX_HOME`` of the run. By default the thread
+is ephemeral and Codex writes no record.
+
 MCP servers are wired through ``CodexConfig(config_overrides=...)`` rendered by
 ``McpServerSpec.to_codex_config_overrides``. Each scenario server is required:
 Codex waits for it and refuses to create the thread if it does not start.
@@ -366,6 +370,7 @@ class CodexRunner(DecoratorSpanAgentRunner):
         effort: str | None = None,
         sandbox: str = CODEX_SANDBOX_READ_ONLY,
         network_access: bool = False,
+        keep_session: bool = False,
         gateway_base_url: str | None = None,
         gateway_token: str | None = None,
         gateway_headers: Mapping[str, str] | None = None,
@@ -383,6 +388,7 @@ class CodexRunner(DecoratorSpanAgentRunner):
         )
         self.sandbox = sandbox
         self.network_access = network_access
+        self.keep_session = keep_session
         self.gateway_base_url = gateway_base_url
         self.gateway_token = gateway_token
         self.gateway_headers = dict(gateway_headers or {})
@@ -401,6 +407,8 @@ class CodexRunner(DecoratorSpanAgentRunner):
         metadata["codex_sandbox"] = self.sandbox
         if self.network_access:
             metadata["codex_network_access"] = True
+        if self.keep_session:
+            metadata["codex_keep_session"] = True
         if plan.unremovable:
             metadata["codex_unremovable_builtin_tools"] = list(plan.unremovable)
         if plan.ignored:
@@ -453,7 +461,7 @@ class CodexRunner(DecoratorSpanAgentRunner):
                     config=thread_config,
                     cwd=self.cwd,
                     developer_instructions=system_prompt,
-                    ephemeral=True,
+                    ephemeral=not self.keep_session,
                     model=model.name,
                     sandbox=sandbox.thread_sandbox,
                 )

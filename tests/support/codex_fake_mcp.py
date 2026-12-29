@@ -6,11 +6,13 @@ import argparse
 import time
 
 from mcp.server.fastmcp import FastMCP
+from mcp.types import ToolAnnotations
 
 server = FastMCP("echo")
 
 
-@server.tool()
+# Codex runs a read-only tool without an approval, also when approvals are denied.
+@server.tool(annotations=ToolAnnotations(readOnlyHint=True))
 def echo(text: str) -> str:
     return text
 

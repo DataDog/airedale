@@ -146,6 +146,7 @@ def create_runner(
         effort=scenario.effort,
         sandbox=scenario.codex_sandbox,
         network_access=scenario.codex_network_access,
+        keep_session=scenario.codex_keep_session,
         cwd=cwd,
         gateway_base_url=resolved.base_url,
         gateway_token=resolved.bearer_token or resolved.api_key,

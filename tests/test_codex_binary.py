@@ -18,7 +18,7 @@ import pytest
 from openai_codex import AsyncCodex, Sandbox
 from support.env_markers import GATEWAY_NAME, assert_hidden, seed
 
-from airedale.harness.codex import CodexRunner
+from airedale.harness.codex import ISOLATED_CODEX_HOME_DIRNAME, CodexRunner
 from airedale.mcp import McpServerSpec
 from airedale.types import ModelSpec
 
@@ -89,6 +89,16 @@ def fake_responses():
                 }
             elif action == "shell":
                 item = self.shell_call(request, index)
+            elif action == "echo":
+                item = {
+                    "type": "function_call",
+                    "id": f"item_{index}",
+                    "call_id": f"call_{index}",
+                    "namespace": "mcp__echo",
+                    "name": "echo",
+                    "arguments": json.dumps({"text": "recorded text"}),
+                    "status": "completed",
+                }
             elif action == "search":
                 item = {
                     "type": "tool_search_call",
@@ -180,6 +190,7 @@ def run_binary(
     model="gpt-5.5",
     sandbox="read-only",
     network_access=False,
+    keep_session=False,
     codex_factory=None,
     env_record=None,
 ):
@@ -212,6 +223,7 @@ def run_binary(
         effort=effort,
         sandbox=sandbox,
         network_access=network_access,
+        keep_session=keep_session,
         mcp_servers=servers,
         gateway_base_url=url,
         gateway_api_key_envs=[GATEWAY_NAME],
@@ -482,6 +494,39 @@ def test_shell_and_mcp_receive_filtered_environment(tmp_path, fake_responses, mo
     records = [json.loads(line) for line in record.read_text().splitlines()]
     assert len(records) >= 1
     assert_hidden(records[-1], markers)
+
+
+def _session_records(tmp_path):
+    return list((tmp_path / ISOLATED_CODEX_HOME_DIRNAME).rglob("rollout-*.jsonl"))
+
+
+def test_keep_session_records_the_mcp_calls(tmp_path, fake_responses):
+    fake_responses[0].actions = ["echo", "answer"]
+    run_binary(tmp_path, fake_responses, allowed=[], mcp=True, keep_session=True)
+    (record,) = _session_records(tmp_path)
+    assert record.is_relative_to(tmp_path / ISOLATED_CODEX_HOME_DIRNAME / "sessions")
+    lines = [json.loads(line) for line in record.read_text().splitlines()]
+    items = [line["payload"]["item"] for line in lines if line["payload"].get("type") == "item_completed"]
+    (call,) = [item for item in items if item["type"] == "McpToolCall"]
+    assert (call["server"], call["tool"], call["arguments"]) == ("echo", "echo", {"text": "recorded text"})
+    assert call["result"]["content"] == [{"type": "text", "text": "recorded text"}]
+
+
+def test_agent_command_reads_the_keep_session_record(tmp_path, fake_responses):
+    record_path = '"$CODEX_HOME"/sessions/*/*/*/rollout-*-"$CODEX_THREAD_ID".jsonl'
+    fake_responses[0].shell_line = f'grep -l "recorded text" {record_path}'
+    fake_responses[0].actions = ["echo", "shell", "answer"]
+    run_binary(tmp_path, fake_responses, allowed=["Bash"], mcp=True, keep_session=True)
+    (record,) = _session_records(tmp_path)
+    outputs = [item for item in fake_responses[0].requests[2]["input"] if item.get("type") == "function_call_output"]
+    assert str(record) in outputs[-1]["output"]
+
+
+def test_no_record_without_keep_session(tmp_path, fake_responses):
+    fake_responses[0].actions = ["echo", "answer"]
+    run_binary(tmp_path, fake_responses, allowed=[], mcp=True)
+    assert len(fake_responses[0].requests) == 2
+    assert _session_records(tmp_path) == []
 
 
 def test_no_usage_fails_at_end(tmp_path, fake_responses):

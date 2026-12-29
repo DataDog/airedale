@@ -267,8 +267,8 @@ class ScenarioConfig:
     which means *all* built-in tools are allowed; an explicit empty tuple means
     no built-in tools are exposed.
 
-    ``codex_sandbox`` and ``codex_network_access`` apply to the Codex engine
-    only; the Claude and pi engines ignore them.
+    ``codex_sandbox``, ``codex_network_access`` and ``codex_keep_session`` apply
+    to the Codex engine only; the Claude and pi engines ignore them.
     """
 
     name: str
@@ -285,6 +285,7 @@ class ScenarioConfig:
     env: EnvConfig = field(default_factory=EnvConfig)
     codex_sandbox: str = CODEX_SANDBOX_READ_ONLY
     codex_network_access: bool = False
+    codex_keep_session: bool = False
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -465,6 +466,7 @@ _SCENARIO_KEYS = {
     "workdir",
     "codex_sandbox",
     "codex_network_access",
+    "codex_keep_session",
 }
 _DEFAULTS_KEYS = {
     "evaluators",
@@ -480,6 +482,7 @@ _DEFAULTS_KEYS = {
     "workdir",
     "codex_sandbox",
     "codex_network_access",
+    "codex_keep_session",
 }
 _WORKDIR_KEYS = {"repo", "ref", "steps", "capture"}
 _RESTORE_STEP_KEYS = {"op", "from", "paths"}
@@ -766,6 +769,12 @@ def _parse_codex_network_access(value: object, where: str) -> bool:
     return value
 
 
+def _parse_codex_keep_session(value: object, where: str) -> bool:
+    if not isinstance(value, bool):
+        raise ConfigError(f"{where} codex_keep_session must be true or false")
+    return value
+
+
 def _parse_env_table(raw: Any, where: str) -> dict[str, Any]:
     if not isinstance(raw, dict):
         raise ConfigError(f"{where} env must be a table")
@@ -886,6 +895,10 @@ def _parse_scenario(
             f'{where} sets codex_network_access = true, which requires codex_sandbox = "{CODEX_SANDBOX_WORKSPACE_WRITE}" '
             f'(got "{codex_sandbox}")'
         )
+    codex_keep_session = _parse_codex_keep_session(
+        config["codex_keep_session"] if "codex_keep_session" in config else defaults.get("codex_keep_session", False),
+        where,
+    )
 
     return ScenarioConfig(
         name=name,
@@ -901,6 +914,7 @@ def _parse_scenario(
         timeout_seconds=timeout_seconds,
         codex_sandbox=codex_sandbox,
         codex_network_access=codex_network_access,
+        codex_keep_session=codex_keep_session,
         env=env,
     )
 
@@ -1107,6 +1121,8 @@ def load_experiment(path: str | Path) -> ExperimentConfig:
         _parse_codex_sandbox(defaults["codex_sandbox"], "[defaults]")
     if "codex_network_access" in defaults:
         _parse_codex_network_access(defaults["codex_network_access"], "[defaults]")
+    if "codex_keep_session" in defaults:
+        _parse_codex_keep_session(defaults["codex_keep_session"], "[defaults]")
 
     # Parse the top-level shared registries referenced by name from scenarios.
     # Filesystem paths in the config (skill dirs) resolve relative to the config
